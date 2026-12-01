@@ -373,6 +373,10 @@ the interaction keeps the reason. Findings never approve or block a merge, and
 **Send to agent** leaves them out: they're the author's to answer. Your own
 comments work as before.
 
+**Reply** under an answered comment or a finding continues the thread: your
+reply reopens the comment, and the next **Send to agent** delivers it with the
+earlier replies, so the agent answers in context.
+
 The reviewer CLI is `CODEX_CLI_PATH` for Codex, otherwise the executable this
 repository's agents last ran from, such as a desktop app's bundled Codex, then
 `PATH`. If
@@ -493,6 +497,15 @@ page.
 The queue is one lock held from validation through cleanup. A waiting
 approval costs nothing until it is next: no agent run, rebase or tests start.
 A blocked worker moves to **Needs attention**, and the queue continues.
+
+**Push** sends `main` to its upstream (or the same branch on `origin`) from
+the shared review server once the queue is empty; the button names the
+destination. **Push after this** on a waiting approval pushes that approval's
+target as soon as it leaves the queue: the commit its merge produced, or the
+target as it is when the approval was blocked. One push is scheduled at a time;
+a new one replaces it. The push runs the repository's pre-push hooks without a
+terminal, so it needs credentials that work non-interactively. Its result and
+output stay on the page and in `review --queue`.
 
 - **Next in line prepares early.** While the approval ahead of it executes, the
   next approval is delivered to its conversation with instructions to prepare

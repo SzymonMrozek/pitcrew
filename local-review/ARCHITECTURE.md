@@ -34,6 +34,7 @@ originating agent. A single repository-wide queue serializes merges.
 | Demo recordings | `<git-common-dir>/<name>/demos/<review>/` | Large binaries stay out of the diff, the approval and Git objects, and outlive the worktree |
 | Last **Run** status and output | `<git-common-dir>/<name>/runs/` | Survives a server restart, so the page can still explain what happened |
 | Agent reviews: diff, report, log | `<git-common-dir>/<name>/agent-reviews/` | The detached reviewer writes them after the command that started it may have returned |
+| Scheduled push and its result | `<git-common-dir>/<name>/scheduled-push.json` | The shared server's scheduler and any queue page read one record; a restarted server resumes the schedule |
 
 ## Invariants
 

@@ -25,6 +25,37 @@ test('Swift tokens distinguish keywords, types, calls, strings, attributes and c
   assert.equal(line.map(token => token.text).join(''), '@MainActor final class Foo: Bar { let x = make("a\\"b", 42) // done');
 });
 
+test('Swift string interpolation is highlighted as code, including nested strings and multi-line strings', () => {
+  const [address, fallback, nested, unclosed, open, body, close, escaped] = highlightLines([
+    '"\\(hex.prefix(7))...\\(hex.suffix(5))"', 'let s = "a \\(name ?? "none") b"', '"\\(a("\\(b)")) end"', 'let u = "\\(name',
+    'let m = """', 'value \\(x.count) \\""" still', '""" + 1', 'let e = "esc \\\\(no)" // c',
+  ], 'swift');
+  assert.deepEqual(types(address), [['string', '"'], ['function', 'prefix'], ['number', '7'], ['string', '...'], ['function', 'suffix'], ['number', '5'], ['string', '"']]);
+  assert.deepEqual(address.filter(token => !token.type).map(token => token.text), ['\\(hex.', '(', '))', '\\(hex.', '(', '))']);
+  assert.deepEqual(types(fallback), [['keyword', 'let'], ['string', '"a'], ['string', '"none"'], ['string', 'b"']]);
+  assert.deepEqual(types(nested), [['string', '"'], ['function', 'a'], ['string', '"'], ['string', '"'], ['string', 'end"']]);
+  assert.deepEqual(unclosed.map(token => [token.type, token.text]), [['keyword', 'let'], [null, ' u = '], ['string', '"'], [null, '\\(name']]);
+  assert.deepEqual(types(open), [['keyword', 'let'], ['string', '"""']]);
+  assert.deepEqual(body.map(token => [token.type, token.text]), [['string', 'value '], [null, '\\(x.count)'], ['string', ' \\""" still']]);
+  assert.deepEqual(types(close), [['string', '"""'], ['number', '1']]);
+  assert.deepEqual(types(escaped), [['keyword', 'let'], ['string', '"esc \\\\(no)"'], ['comment', '// c']]);
+  const [members] = highlightLines(['let x = value.default.prefix(2) ?? .init(self.in)'], 'swift');
+  assert.deepEqual(types(members), [['keyword', 'let'], ['function', 'prefix'], ['number', '2'], ['function', 'init'], ['literal', 'self']]);
+  assert.deepEqual(types(highlightLines(['promise.catch(fail)'], 'javascript')[0]), [['keyword', 'catch']], 'Member names stay Swift-only');
+});
+
+test('Swift raw strings, comments in interpolations and interpolations across lines stay code', () => {
+  const [raw, comment] = highlightLines(['let body = #"{"token": "\\#(E2ETokens.api)", "raw": "\\(x)"}"# + y', '"\\(value /* ) */ + 1) end"'], 'swift');
+  assert.deepEqual(raw.map(token => [token.type, token.text]), [['keyword', 'let'], [null, ' body = '], ['string', '#"{"token": "'], [null, '\\#('],
+    ['type', 'E2ETokens'], [null, '.api)'], ['string', '", "raw": "\\(x)"}"#'], [null, ' + y']]);
+  assert.deepEqual(types(comment), [['string', '"'], ['comment', '/* ) */'], ['number', '1'], ['string', 'end"']]);
+  const [start, middle, end, after] = highlightLines(['let m = """', 'a \\(items.map {', '  format($0) }) b', '"""'], 'swift');
+  assert.deepEqual(types(start), [['keyword', 'let'], ['string', '"""']]);
+  assert.deepEqual(middle.map(token => [token.type, token.text]), [['string', 'a '], [null, '\\(items.map {']]);
+  assert.deepEqual(end.map(token => [token.type, token.text]), [[null, '  '], ['function', 'format'], [null, '($'], ['number', '0'], [null, ') })'], ['string', ' b']]);
+  assert.deepEqual(types(after), [['string', '"""']]);
+});
+
 test('Elixir tokens distinguish definitions, aliases, calls, atoms, keys and attributes', () => {
   const [definition, call, literals] = highlightLines([
     'defmodule Later.Articles do @moduledoc false',

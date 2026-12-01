@@ -42,9 +42,9 @@ test('saving a comment submits once and keeps failures editable', async () => {
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
   const handler = source.slice(source.indexOf("$('#comment-form').onsubmit"), source.indexOf('function feedbackDate('));
   const submit = {disabled: false}, form = {querySelector: () => submit, elements: {text: {value: 'Feedback'}}};
-  let pending, resolve, reject, closed = false, updated, calls = 0;
+  let pending, resolve, reject, closed = false, updated, calls = 0, sent;
   const context = vm.createContext({$: selector => selector === '#comment-form' ? form : {close() {closed = true;}}, commentTarget: {file: 'file', side: 'file'},
-    api: () => {calls++; return new Promise((yes, no) => {resolve = yes; reject = no;});}, run: action => {pending = action();}, updateFileComments: async file => {updated = file;},
+    api: (path, body) => {calls++; sent = [path, body]; return new Promise((yes, no) => {resolve = yes; reject = no;});}, run: action => {pending = action();}, updateFileComments: async file => {updated = file;},
   });
   vm.runInContext(handler, context);
   const event = {preventDefault() {}, target: form};
@@ -55,6 +55,10 @@ test('saving a comment submits once and keeps failures editable', async () => {
   closed = false; form.onsubmit(event); reject(new Error('Network error'));
   await assert.rejects(pending, /Network error/);
   assert.equal(closed, false); assert.equal(submit.disabled, false);
+  context.commentTarget = {reply: 'thread', file: 'other'};
+  form.onsubmit(event); resolve({}); await pending;
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)), ['comment/reply', {id: 'thread', text: 'Feedback'}]);
+  assert.equal(updated, 'other');
 });
 
 test('a late response cannot overwrite a more recently selected iteration', async () => {
@@ -143,8 +147,8 @@ test('switching between full review and an iteration retains the comparison sour
 test('range comments normalize reverse selection and keep file comments accessible', () => {
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
   const open = source.slice(source.indexOf('function openComment('), source.indexOf("document.addEventListener('pointerup'"));
-  const elements = {startLine: {}, endLine: {}, text: {focus() {}}};
-  const nodes = {'#comment-form': {elements, reset() {}}, '#comment-range': {}, '#comment-location': {}, '#comment-dialog': {showModal() {}}};
+  const elements = {startLine: {}, endLine: {}, text: {focus() {}, dataset: {commentPlaceholder: 'What needs attention?', replyPlaceholder: 'Your answer.'}}};
+  const nodes = {'#comment-form': {elements, dataset: {}, reset() {}}, '#comment-range': {}, '#comment-location': {}, '#comment-dialog': {showModal() {}}};
   const context = vm.createContext({$: selector => nodes[selector]});
   vm.runInContext(open, context);
   context.openComment({id: 'code', path: 'code.swift', fingerprint: 'current'}, 'old', 8, 3);
@@ -158,6 +162,16 @@ test('range comments normalize reverse selection and keep file comments accessib
   assert.equal(nodes['#comment-range'].hidden, true);
   assert.equal(elements.startLine.disabled, true);
   assert.equal(elements.endLine.disabled, true);
+  assert.equal(nodes['#comment-form'].dataset.mode, 'comment');
+  context.openReply({id: 'thread', file: 'code', path: 'code.swift', line: 4});
+  assert.deepEqual({...context.commentTarget}, {reply: 'thread', file: 'code'});
+  assert.equal(nodes['#comment-form'].dataset.mode, 'reply');
+  assert.equal(elements.text.placeholder, 'Your answer.');
+  assert.equal(nodes['#comment-location'].textContent, 'code.swift:4');
+  assert.equal(nodes['#comment-range'].hidden, true);
+  context.openComment({id: 'code', path: 'code.swift', fingerprint: 'current'}, 'new', 2);
+  assert.equal(nodes['#comment-form'].dataset.mode, 'comment');
+  assert.equal(elements.text.placeholder, 'What needs attention?');
 });
 
 

@@ -222,7 +222,7 @@
 <dialog id="comment-dialog">
 <form id="comment-form">
 <div class="dialog-heading">
-<h2>Add review comment</h2>
+<h2><span class="comment-only">Add review comment</span><span class="reply-only">Reply to the agent</span></h2>
 <button type="button" data-close>×</button>
 </div>
 <p id="comment-location">
@@ -231,11 +231,11 @@
 <label>Start line<input name="startLine" type="number" min="1" step="1" required></label>
 <label>End line<input name="endLine" type="number" min="1" step="1" required></label>
 </div>
-<textarea name="text" rows="6" placeholder="What needs attention?" required maxlength="10000">
+<textarea name="text" rows="6" placeholder="What needs attention?" data-comment-placeholder="What needs attention?" data-reply-placeholder="Your answer. Send the review to deliver it." required maxlength="10000">
 </textarea>
 <div class="dialog-footer">
 <button type="button" data-close>Cancel</button>
-<button class="primary" title="Save comment (⌘Enter or Ctrl+Enter)">Save comment <kbd>⌘Enter</kbd></button>
+<button class="primary" title="Save (⌘Enter or Ctrl+Enter)"><span class="comment-only">Save comment</span><span class="reply-only">Save reply</span> <kbd>⌘Enter</kbd></button>
 </div>
 </form>
 </dialog>
