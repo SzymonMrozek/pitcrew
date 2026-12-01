@@ -13,13 +13,16 @@ const SLASH_COMMENT = rule('comment', /\/\/.*/);
 const BLOCK_COMMENT = block('comment', '/*', '*/');
 // Elixir sigils: one lowercase letter or uppercase letters, any of the eight delimiters, then modifiers.
 const SIGIL = rule('string', /~(?:[a-z]|[A-Z][A-Z\d]*)(?:\/(?:[^\/\\]|\\.)*\/|\|(?:[^|\\]|\\.)*\||"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^)\\]|\\.)*\)|\[(?:[^\]\\]|\\.)*\]|\{(?:[^}\\]|\\.)*\}|<(?:[^>\\]|\\.)*>)[a-zA-Z]*/);
+// Swift strings, raw (#"…"#) and multi-line ones included; code inside "\(value)" is highlighted as code rather than as string text.
+const SWIFT_STRING = {type: 'string', swift: true};
+const SWIFT_QUOTE = /(#*)("""|")/y;
 const XML = {rules: [block('comment', '<!--', '-->'), rule('keyword', /<\/?[\w:.-]+|\/?>/), rule('property', /[\w:.-]+(?==)/), DOUBLE_STRING, SINGLE_STRING, rule('literal', /&#?\w+;/)]};
 
 export const LANGUAGES = {
   swift: {
-    rules: [BLOCK_COMMENT, SLASH_COMMENT, block('string', '"""', '"""'), DOUBLE_STRING, rule('attribute', /@\w+/), rule('keyword', /#\w+/), NUMBER, WORD],
+    rules: [BLOCK_COMMENT, SLASH_COMMENT, SWIFT_STRING, rule('attribute', /@\w+/), rule('keyword', /#\w+/), NUMBER, WORD],
     keywords: words('actor any as associatedtype async await break case catch class consume continue convenience default defer deinit didSet do dynamic else enum extension fallthrough fileprivate final for func get guard if import in indirect infix init inout internal is isolated lazy let macro mutating nonisolated nonmutating open operator optional override package postfix precedencegroup prefix private protocol public repeat required rethrows return sending set some static struct subscript switch throw throws try typealias unowned var weak where while willSet'),
-    literals: words('true false nil self Self super'), types: true, calls: true,
+    literals: words('true false nil self Self super'), types: true, calls: true, members: true,
   },
   javascript: {
     rules: [BLOCK_COMMENT, SLASH_COMMENT, block('string', '`', '`', true), DOUBLE_STRING, SINGLE_STRING, NUMBER, WORD],
@@ -110,8 +113,51 @@ function closing(text, from, open) {
   return -1;
 }
 
+// A Swift string opening at `from`, with the delimiters its number of # signs implies, or null.
+function swiftOpening(text, from) {
+  SWIFT_QUOTE.lastIndex = from;
+  const match = SWIFT_QUOTE.exec(text);
+  if (!match) return null;
+  const hashes = match[1];
+  return {type: 'string', swift: true, opener: match[0], end: match[2] + hashes, escape: '\\' + hashes, interpolation: '\\' + hashes + '(', multiline: match[2] === '"""', code: null};
+}
+
+// The index just past a Swift string nested in interpolated code, or -1 when the line ends first.
+function swiftStringEnd(text, open, from) {
+  for (let i = from; i < text.length; i++) {
+    if (text.startsWith(open.end, i)) return i + open.end.length;
+    if (text.startsWith(open.interpolation, i)) {
+      const code = codeEnd(text, i + open.interpolation.length, 0);
+      if (code.close === undefined) return -1;
+      i = code.close;
+    } else if (text.startsWith(open.escape, i)) i += open.escape.length;
+  }
+  return -1;
+}
+
+// Where interpolated code closes, past nested brackets, strings and comments; otherwise the bracket depth still open at the line's end.
+function codeEnd(text, from, depth) {
+  for (let i = from; i < text.length; i++) {
+    const nested = text[i] === '"' || text[i] === '#' ? swiftOpening(text, i) : null;
+    if (text.startsWith('//', i)) return {depth};
+    if (text.startsWith('/*', i)) {
+      const close = text.indexOf('*/', i + 2);
+      if (close < 0) return {depth};
+      i = close + 1;
+    } else if (nested) {
+      const end = swiftStringEnd(text, nested, i + nested.opener.length);
+      if (end < 0) return {depth};
+      i = end - 1;
+    } else if (text[i] === '(') depth++;
+    else if (text[i] === ')' && depth-- === 0) return {close: i};
+  }
+  return {depth};
+}
+
+// A name after a dot is a member, such as Swift's hex.prefix(7), even when it is spelled like a keyword.
 function classify(spec, token, text, end) {
-  if (spec.keywords?.has(token)) return 'keyword';
+  const member = spec.members && text[end - token.length - 1] === '.';
+  if (!member && spec.keywords?.has(token)) return 'keyword';
   if (spec.literals?.has(token)) return 'literal';
   if (spec.types && /^[A-Z]/.test(token)) return 'type';
   if (spec.calls && /^\s*\(/.test(text.slice(end))) return 'function';
@@ -128,8 +174,33 @@ export function createHighlighter(language) {
       if (!spec || text.length > MAX_LINE) return [{text, type: null}];
       const tokens = [];
       const push = (value, type) => {if (!value) return; const last = tokens.at(-1); if (last && last.type === type) last.text += value; else tokens.push({text: value, type});};
+      // Continues the open Swift string from `from`, either its text or interpolated code that may close on a later line; returns the next index.
+      const swiftString = from => {
+        if (open.code) {
+          const code = codeEnd(text, from, open.code.depth), stop = code.close ?? text.length;
+          for (const token of createHighlighter(language).line(text.slice(from, stop))) push(token.text, token.type);
+          if (code.close === undefined) {open.code.depth = code.depth; return text.length;}
+          push(')', null); open.code = null;
+          return stop + 1;
+        }
+        for (let i = from; i < text.length; i++) {
+          if (text.startsWith(open.end, i)) {
+            const next = i + open.end.length;
+            push(text.slice(from, next), open.type); open = null;
+            return next;
+          }
+          if (text.startsWith(open.interpolation, i)) {
+            push(text.slice(from, i), open.type); push(open.interpolation, null); open.code = {depth: 0};
+            return i + open.interpolation.length;
+          }
+          if (text.startsWith(open.escape, i)) i += open.escape.length;
+        }
+        push(text.slice(from), open.type);
+        return text.length;
+      };
       let i = 0;
       while (i < text.length) {
+        if (open?.swift) {i = swiftString(i); continue;}
         if (open) {
           const end = closing(text, i, open);
           if (end < 0) {push(text.slice(i), open.type); break;}
@@ -138,6 +209,11 @@ export function createHighlighter(language) {
         let matched = false;
         for (const candidate of spec.rules) {
           if (candidate.lineStart && text.slice(0, i).trim()) continue;
+          if (candidate.swift) {
+            const opening = swiftOpening(text, i);
+            if (!opening) continue;
+            push(opening.opener, opening.type); i += opening.opener.length; open = opening; matched = true; break;
+          }
           if (candidate.start) {
             const start = typeof candidate.start === 'string' ? text.startsWith(candidate.start, i) && candidate.start : (candidate.start.lastIndex = i, candidate.start.exec(text)?.[0]);
             if (!start) continue;
@@ -151,6 +227,7 @@ export function createHighlighter(language) {
         }
         if (!matched) push(text[i++], null);
       }
+      if (open?.swift && !open.multiline) open = null;
       return tokens;
     },
   };

@@ -4,8 +4,39 @@ export function queueLabel(entry) {
   return ({waiting: `Waiting · #${entry.position}`, preparing: 'Preparing', batching: 'Validating batch', merging: 'Validating & merging', merged: 'Merged', blocked: 'Needs attention'})[entry.phase] || entry.phase;
 }
 
-export function renderQueue(root, state, token) {
+function actionButton(text, action, title) {
+  const result = node('button', text); result.type = 'button'; result.onclick = action;
+  if (title) result.title = title;
+  return result;
+}
+
+function pushSection(state, actions) {
+  const push = state.push, section = node('section', undefined, 'queue-section queue-push');
+  const where = push && `${push.target} to ${push.remote}/${push.branch}`, at = push?.commit ? ` at ${push.commit.slice(0, 8)}` : '';
+  const when = value => value ? ` · ${new Date(value).toLocaleString()}` : '';
+  section.append(node('h3', 'Push'));
+  const status = !push || push.status === 'cancelled' ? 'No push scheduled. Push the target once the queue is empty, or after a waiting approval.'
+    : push.status === 'scheduled' ? `Pushes ${where} ${push.after ? `after ${push.afterTitle} leaves the queue` : 'once the queue is empty'}.`
+      : push.status === 'pushing' ? `Pushing ${where}${at}…`
+        : push.status === 'pushed' ? `Pushed ${where}${at}${when(push.finishedAt)}` : `Push of ${where} failed${when(push.finishedAt)}`;
+  section.append(node('p', status, 'muted'));
+  if (push?.status === 'failed' && push.log) section.append(node('pre', push.log, 'queue-summary'));
+  if (!actions || push?.status === 'pushing') return section;
+  const buttons = node('p', undefined, 'queue-actions');
+  const destination = state.pushDestinations?.main;
+  if (!(push?.status === 'scheduled' && !push.after)) {
+    const button = actionButton(`Push main to ${destination || 'origin'} ${state.pending.length ? 'when the queue is empty' : 'now'}`, () => actions.schedule(null, 'main'));
+    if (!destination) {button.disabled = true; button.title = 'main has no upstream and the repository has no origin remote.';}
+    buttons.append(button);
+  }
+  if (push?.status === 'scheduled') buttons.append(actionButton('Cancel scheduled push', () => actions.cancel()));
+  section.append(buttons);
+  return section;
+}
+
+export function renderQueue(root, state, token, pushActions = null) {
   const fragment = document.createDocumentFragment();
+  fragment.append(pushSection(state, pushActions));
   for (const [title, entries, empty] of [['Current queue', state.pending, 'Queue is empty.'], ['Needs attention', state.attention, 'No blocked merges.'], ['Recently merged', state.recent, 'No recorded merges yet.']]) {
     const section = node('section', undefined, 'queue-section');
     section.append(node('h3', `${title} · ${entries.length}`));
@@ -22,7 +53,12 @@ export function renderQueue(root, state, token) {
       if (entry.status === 'blocked') card.append(node('pre', entry.summary || 'Inspect the saved approval.', 'queue-summary'));
       const actions = node('p', undefined, 'queue-actions');
       const link = node('a', 'Review & agent output'); link.href = '/?merge=' + encodeURIComponent(entry.id) + (entry.sessionId ? '&review=' + encodeURIComponent(entry.sessionId) : '') + '#' + token;
-      actions.append(link, node('code', entry.id)); card.append(actions);
+      actions.append(link, node('code', entry.id));
+      if (entry.status !== 'merged' && entry.status !== 'blocked' && pushActions && state.push?.status !== 'pushing') {
+        actions.append(state.push?.status === 'scheduled' && state.push.after === entry.id ? node('span', 'Push scheduled after this', 'queue-push-marker')
+          : actionButton('Push after this', () => pushActions.schedule(entry.id), `Push ${entry.target} to ${state.pushDestinations?.[entry.target] || 'its upstream'} once this approval leaves the queue`));
+      }
+      card.append(actions);
       if (entry.status !== 'merged') {
         const paths = node('details'); paths.append(node('summary', `Changed paths · ${entry.changedPaths?.length ?? 'unknown'}`));
         paths.append(node('pre', entry.changedPaths?.join('\n') || 'Older approval: inspect its review for affected paths.', 'queue-paths'));
@@ -42,6 +78,16 @@ export function renderQueue(root, state, token) {
 
 export function mountQueue(root, token, onError) {
   let loading = false, rendered;
+  const post = async (path, body) => {
+    try {
+      const response = await fetch(path, {method: 'POST', headers: {'X-Review-Token': token || '', 'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      const state = await response.json();
+      if (!response.ok) throw new Error(state.error || 'Request failed');
+      renderQueue(root, state, token, pushActions); rendered = JSON.stringify(state);
+      onError(null);
+    } catch (error) {onError(error);}
+  };
+  const pushActions = {schedule: (after, target) => post('/api/queue/push', {after, ...(target ? {target} : {})}), cancel: () => post('/api/queue/push/cancel', {})};
   const refresh = async () => {
     if (loading) return;
     loading = true;
@@ -55,7 +101,7 @@ export function mountQueue(root, token, onError) {
         document.title = `Merge queue · ${state.tool.title} review`;
       }
       const revision = JSON.stringify(state);
-      if (revision !== rendered) {renderQueue(root, state, token); rendered = revision;}
+      if (revision !== rendered) {renderQueue(root, state, token, pushActions); rendered = revision;}
       onError(null);
     } catch (error) {onError(error);} finally {loading = false;}
   };

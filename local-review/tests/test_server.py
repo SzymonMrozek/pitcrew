@@ -2127,6 +2127,82 @@ class ReviewTests(unittest.TestCase):
         m.write_json(Path(first['path']), {**first, 'status': 'working', 'workerPid': exited.pid, 'mergePid': os.getpid()})
         self.assertEqual(self.review.merge_queue()['current'], first['id'])
 
+    def test_scheduled_push_waits_for_its_point_in_the_queue(self):
+        store = self.review.store
+        self.assertEqual(m.repository_root(store).resolve(), self.root.resolve())
+        with self.assertRaisesRegex(ValueError, 'no origin remote'):
+            m.schedule_push(store)
+        remote = Path(self.temp.name + '-remote.git')
+        self.addCleanup(shutil.rmtree, remote, True)
+        subprocess.run(['git', 'init', '--bare', '-b', 'main', str(remote)], capture_output=True, check=True)
+        self.git('remote', 'add', 'origin', str(remote))
+        self.git('push', 'origin', 'main:published')
+        self.git('config', 'branch.main.remote', 'origin')
+        self.git('config', 'branch.main.merge', 'refs/heads/published')
+        remote_head = lambda: subprocess.run(['git', '--git-dir', str(remote), 'rev-parse', 'published'], capture_output=True, text=True).stdout.strip()
+        def approval(name):
+            request = {'id': name, 'status': 'pending', 'branch': name, 'target': 'main', 'requestedAt': f'2026-12-01T10:00:0{len(list(store.glob("*-merge-request.json")))}Z'}
+            m.write_json(store / f'{name}-merge-request.json', request)
+            return request
+        first, second = approval('first'), approval('second')
+        self.git('update-ref', 'refs/heads/main', self.git('commit-tree', 'main^{tree}', '-p', 'main', '-m', 'merged first'))
+        with self.assertRaisesRegex(ValueError, 'no longer waiting'):
+            m.schedule_push(store, 'missing')
+        push = m.schedule_push(store, 'second')
+        self.assertEqual((push['remote'], push['branch'], push['target'], push['afterTitle']), ('origin', 'published', 'main', 'second'))
+        push = m.schedule_push(store, 'first')
+        self.assertEqual(m.merge_queue(store)['push']['after'], 'first', 'A new schedule replaces the earlier one')
+        self.assertIsNone(m.run_due_push(store))
+        m.write_json(store / 'first-merge-request.json', {**first, 'status': 'merged'})
+        published = remote_head()
+        pushed = m.run_due_push(store)
+        self.assertEqual((pushed['status'], pushed['commit'], remote_head()), ('pushed', self.git('rev-parse', 'main'), self.git('rev-parse', 'main')))
+        self.assertNotEqual(published, remote_head())
+        merged = self.git('rev-parse', 'main')
+        self.git('update-ref', 'refs/heads/main', self.git('commit-tree', 'main^{tree}', '-p', 'main', '-m', 'merged later'))
+        m.write_json(store / 'second-merge-request.json', {**second, 'status': 'pending'})
+        third = approval('third')
+        m.schedule_push(store, 'third')
+        m.write_json(store / 'third-merge-request.json', {**third, 'status': 'merged', 'mergedCommit': merged})
+        self.assertEqual((m.run_due_push(store)['commit'], remote_head()), (merged, merged), 'The approval\'s own merge is pushed, not a later one')
+        self.assertEqual(m.merge_queue(store)['pushDestinations'], {'main': 'origin/published'})
+        with self.assertRaisesRegex(ValueError, 'Choose a local branch'):
+            m.schedule_push(store, None, '--force')
+        self.assertNotIn('pid', m.merge_queue(store)['push'])
+        self.assertIsNone(m.run_due_push(store), 'A push runs once')
+        with self.assertRaisesRegex(ValueError, 'No push is scheduled'):
+            m.cancel_push(store)
+        m.schedule_push(store)
+        self.git('update-ref', 'refs/heads/main', self.git('commit-tree', 'main^{tree}', '-p', 'main', '-m', 'merged second'))
+        self.assertIsNone(m.run_due_push(store), 'The queue still holds an approval')
+        self.assertEqual(m.cancel_push(store)['status'], 'cancelled')
+        m.write_json(store / 'second-merge-request.json', {**second, 'status': 'blocked'})
+        self.assertIsNone(m.run_due_push(store), 'A cancelled push never runs')
+        m.schedule_push(store)
+        self.assertEqual(m.run_due_push(store)['status'], 'pushed', 'An empty queue pushes right away')
+        self.assertEqual(remote_head(), self.git('rev-parse', 'main'))
+        m.write_json(store / 'scheduled-push.json', {**m.schedule_push(store), 'status': 'pushing', 'pid': 2 ** 22 + 12345})
+        with self.assertRaisesRegex(ValueError, 'A push is running'):
+            m.schedule_push(store)
+        self.assertIsNone(m.run_due_push(store))
+        self.assertIn('server stopped', m.merge_queue(store)['push']['log'])
+        self.git('config', 'branch.main.merge', 'refs/heads/main')
+        self.git('remote', 'set-url', 'origin', str(remote) + '-missing')
+        m.schedule_push(store)
+        failed = m.run_due_push(store)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertTrue(failed['log'])
+        run = subprocess.run
+        def broken(command, *args, **kwargs):
+            if 'push' in command:
+                raise UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte')
+            return run(command, *args, **kwargs)
+        m.schedule_push(store)
+        with patch.object(m.subprocess, 'run', side_effect=broken):
+            self.assertEqual(m.run_due_push(store)['status'], 'failed')
+        self.assertIn('UnicodeDecodeError', m.merge_queue(store)['push']['log'])
+        m.schedule_push(store)
+
     def test_queue_worker_reservation_allows_only_its_execution_child(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
         with m.queue_slot(self.review.store, request['id']):
@@ -2622,6 +2698,43 @@ if '--output-last-message' in sys.argv:
             self.send_review('Again')
         m.write_json(Path(handoff['path']), {**handoff, 'workerPid': 2 ** 22 + 12345})
         self.assertEqual(self.review.review_handoff()['status'], 'failed', 'A dead worker cannot stay running')
+
+    def test_reviewer_replies_continue_a_thread_with_the_agent(self):
+        asked = self.comment('Should this live on Settings?')
+        handoff = self.send_review()
+        m.write_json(Path(handoff['path']), {**handoff, 'status': 'finished'})
+        self.review.reply_comment(asked['id'], 'Yes, it reads the Settings response.', resolve=True)
+        finding = {**self.comment('Unused import'), 'author': {'kind': 'agent-review', 'provider': 'claude', 'review': 'r'}}
+        self.review.session['comments'][-1] = finding
+        self.review.save_session()
+        self.review.reply_comment(finding['id'], 'Kept: the extension needs it.')
+        self.assertEqual(self.review.state()['handoff']['unsent'], 0, 'Answered threads wait for the reviewer')
+        with self.assertRaisesRegex(ValueError, 'Unknown comment'):
+            self.review.reply_as_person('missing', 'Text')
+        with self.assertRaisesRegex(ValueError, 'at most 10000'):
+            self.review.reply_as_person(asked['id'], ' ')
+        self.review.reply_as_person(asked['id'], 'Then draft the contract work item.')
+        self.review.reply_as_person(finding['id'], 'Which extension?')
+        saved = {c['id']: c for c in m.read_json(self.review.store / f'{self.review.session_id}.json', {})['comments']}
+        self.assertEqual((saved[asked['id']]['resolved'], saved[asked['id']]['replies'][-1]['author'], saved[asked['id']]['replies'][-1].get('sentAt')), (False, 'person', None))
+        self.review.session = {**self.review.session, 'comments': list(saved.values())}
+        self.assertEqual(self.review.state()['handoff']['unsent'], 2)
+        prompt = self.send_review()['prompt']
+        self.assertIn(f"- [{asked['id']}] Interactor.swift (new side, line 1)\n  Should this live on Settings?\n  You replied:\n    Yes, it reads the Settings response.\n"
+                      "  Reviewer replied:\n    Then draft the contract work item.", prompt)
+        self.assertIn(f"- [{finding['id']}] Interactor.swift (new side, line 1)\n  Agent review finding:\n    Unused import\n  You replied:\n"
+                      "    Kept: the extension needs it.\n  Reviewer replied:\n    Which extension?", prompt)
+        self.assertIn(' --base main --reply-comment <id>', prompt)
+        self.assertEqual(self.review.state()['handoff']['unsent'], 0)
+        handoff = m.read_json(self.review.store / f'{self.review.session_id}-review-handoff.json', {})
+        m.write_json(Path(handoff['path']), {**handoff, 'status': 'finished'})
+        self.review.reply_as_person(asked['id'], 'And link it here.')
+        self.review.reply_comment(asked['id'], 'Drafted the work item.', resolve=True)
+        self.review.session = m.read_json(self.review.store / f'{self.review.session_id}.json', {})
+        self.assertEqual(self.review.state()['handoff']['unsent'], 1, 'An older answer cannot hide a newer reply')
+        self.assertIn('And link it here.', self.send_review()['prompt'])
+        saved = {c['id']: c for c in m.read_json(self.review.store / f'{self.review.session_id}.json', {})['comments']}
+        self.assertFalse(saved[asked['id']]['resolved'], 'Sending a reply reopens the thread')
 
     def test_send_review_waits_for_the_agent_turn_and_a_known_conversation(self):
         self.comment('Please add a test.')

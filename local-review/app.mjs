@@ -562,10 +562,20 @@ function highlightCommentRange() {
 function openComment(file, side, line, endLine = line) {
   commentTarget = {file: file.id, fingerprint: file.fingerprint, side, line: Math.min(line, endLine), endLine: Math.max(line, endLine)};
   $('#comment-location').textContent = `${file.path}${side !== 'file' ? ` · ${side} lines` : ''}`;
-  const form = $('#comment-form'); form.reset();
+  const form = $('#comment-form'); form.reset(); form.dataset.mode = 'comment';
+  form.elements.text.placeholder = form.elements.text.dataset.commentPlaceholder;
   $('#comment-range').hidden = side === 'file';
   for (const key of ['startLine', 'endLine']) form.elements[key].disabled = side === 'file';
   form.elements.startLine.value = commentTarget.line; form.elements.endLine.value = commentTarget.endLine;
+  $('#comment-dialog').showModal(); form.elements.text.focus();
+}
+function openReply(comment) {
+  commentTarget = {reply: comment.id, file: comment.file};
+  $('#comment-location').textContent = `${comment.path}${comment.line ? `:${comment.line}` : ''}`;
+  const form = $('#comment-form'); form.reset(); form.dataset.mode = 'reply';
+  form.elements.text.placeholder = form.elements.text.dataset.replyPlaceholder;
+  $('#comment-range').hidden = true;
+  for (const key of ['startLine', 'endLine']) form.elements[key].disabled = true;
   $('#comment-dialog').showModal(); form.elements.text.focus();
 }
 document.addEventListener('pointerup', event => {if (event.button !== 0 || !lineSelection) return; const {file, side, start, end} = lineSelection; lineSelection = null; openComment(file, side, start, end);});
@@ -611,7 +621,12 @@ function commentNode(comment) {
   location.title = comment.sourceCommit ? 'Open this line at the reviewed submodule commit' : !file ? 'This file is no longer in the selected review scope' : stale ? 'Open the current file; the comment refers to an outdated revision' : 'Show this comment’s location in the diff';
   node.append(location);
   node.append(el('small', '', `${finding ? `${speaker(comment.author.provider)} · ${comment.severity} · ${comment.category} · ` : ''}${comment.side}${comment.line ? ` line${(comment.endLine ?? comment.line) !== comment.line ? 's' : ''} ${comment.line}${(comment.endLine ?? comment.line) !== comment.line ? `–${comment.endLine}` : ''}` : ''}${!file ? ' · not in this diff' : stale ? ' · outdated revision' : ''}${comment.sentAt ? ' · sent to agent' : ''}`), el('p', '', comment.text));
-  for (const reply of comment.replies || []) {const answer = el('div', 'comment-reply'); answer.append(el('small', '', `${speaker(reply.provider)} replied`), el('p', '', reply.text)); node.append(answer);}
+  for (const reply of comment.replies || []) {const answer = el('div', 'comment-reply' + (reply.author === 'person' ? ' person' : '')); answer.append(el('small', '', reply.author === 'person' ? 'You replied' : `${speaker(reply.provider)} replied`), el('p', '', reply.text)); node.append(answer);}
+  if (finding || comment.replies?.length) {
+    const reply = button('Reply', () => openReply(comment), 'comment-reply-button');
+    reply.title = 'Answer in this thread. Send the review to deliver your reply to the agent.';
+    node.append(reply);
+  }
   return node;
 }
 function renderComments() {
@@ -1128,7 +1143,8 @@ $('#comment-form').onsubmit = event => {
   const target = {...commentTarget};
   run(async () => {
     try {
-      state = await api('comment', {...target, ...(target.side === 'file' ? {} : {line: Number(form.elements.startLine.value), endLine: Number(form.elements.endLine.value)}), text: form.elements.text.value});
+      state = target.reply ? await api('comment/reply', {id: target.reply, text: form.elements.text.value})
+        : await api('comment', {...target, ...(target.side === 'file' ? {} : {line: Number(form.elements.startLine.value), endLine: Number(form.elements.endLine.value)}), text: form.elements.text.value});
       $('#comment-dialog').close();
       await updateFileComments(target.file);
     } finally {submit.disabled = false;}

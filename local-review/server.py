@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.21.0'
+RELEASE = '0.22.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -278,9 +278,20 @@ def load_config(root, strict=None):
     return config
 
 
+def unsent_replies(comment):
+    """The person's replies in a comment's thread that no handoff has delivered yet."""
+    return [reply for reply in comment.get('replies') or [] if reply.get('author') == 'person' and not reply.get('sentAt')]
+
+
+def agent_answered(comment):
+    return any(reply.get('author') != 'person' for reply in comment.get('replies') or [])
+
+
 def sendable(comment):
-    """A person's unresolved comment not yet sent; the authoring agent already answered agent review findings."""
-    return not comment['resolved'] and not comment.get('sentAt') and (comment.get('author') or {}).get('kind') != 'agent-review'
+    """A person's unresolved comment not yet sent, or any comment with a reply of theirs not yet sent. The authoring agent
+    already answered agent review findings, so those go back only with a reply; an answer that arrives later never hides it."""
+    return bool(unsent_replies(comment)) or (not comment['resolved'] and not comment.get('sentAt')
+                                             and (comment.get('author') or {}).get('kind') != 'agent-review')
 
 
 def reviewable(files):
@@ -751,6 +762,105 @@ def validated_batch_env(store, config, request_id, tree):
     return None, {}
 
 
+def repository_root(store):
+    """The checkout that owns the review store, where repository hooks expect to run."""
+    common = store.parent
+    return common.parent if common.name == '.git' else common
+
+
+def push_destination(root, target):
+    """The remote and branch a target pushes to: its configured upstream, otherwise the same branch on origin."""
+    def config(key):
+        result = subprocess.run([git_executable(), 'config', '--get', key], cwd=root, capture_output=True, text=True, timeout=30)
+        return result.stdout.strip() if result.returncode == 0 else ''
+    remote, merge = config(f'branch.{target}.remote'), config(f'branch.{target}.merge')
+    if remote and remote != '.' and merge.startswith('refs/heads/'):
+        return remote, merge.removeprefix('refs/heads/')
+    if config('remote.origin.url'):
+        return 'origin', target
+    raise ValueError(f'{target} has no upstream and the repository has no origin remote to push to.')
+
+
+def schedule_push(store, after=None, target='main'):
+    """Push `target` once the queue is empty, or the target of the approval `after` once it leaves the queue; replaces an earlier schedule."""
+    with (store / 'scheduled-push.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = read_json(store / 'scheduled-push.json', None)
+        if current and current['status'] == 'pushing':
+            raise ValueError('A push is running. Schedule the next one after it finishes.')
+        active = active_requests(store)
+        if after is not None:
+            entry = next((r for r in active if r['id'] == after), None)
+            if entry is None:
+                raise ValueError('That approval is no longer waiting in the queue')
+            target = entry['target']
+        elif not isinstance(target, str) or target.startswith('-') or not re.fullmatch(r'[A-Za-z0-9_./-]+', target):
+            raise ValueError('Choose a local branch to push')
+        remote, branch = push_destination(repository_root(store), target)
+        push = {'id': secrets.token_hex(8), 'status': 'scheduled', 'after': after, 'afterTitle': (entry.get('title') or entry['branch']) if after else None,
+                'target': target, 'remote': remote, 'branch': branch, 'requestedAt': datetime.now(timezone.utc).isoformat()}
+        write_json(store / 'scheduled-push.json', push)
+        return push
+
+
+def cancel_push(store):
+    with (store / 'scheduled-push.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        push = read_json(store / 'scheduled-push.json', None)
+        if not push or push['status'] != 'scheduled':
+            raise ValueError('No push is scheduled')
+        push.update(status='cancelled', finishedAt=datetime.now(timezone.utc).isoformat())
+        write_json(store / 'scheduled-push.json', push)
+        return push
+
+
+def run_due_push(store):
+    """Push the target when its scheduled point in the queue has passed; returns the record when it ran."""
+    with (store / 'scheduled-push.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = store / 'scheduled-push.json'
+        push = read_json(path, None)
+        if push and push['status'] == 'pushing' and not process_alive(push.get('pid')):
+            push.update(status='failed', log='The review server stopped during the push. Schedule it again.', finishedAt=datetime.now(timezone.utc).isoformat())
+            write_json(path, push)
+        if not push or push['status'] != 'scheduled':
+            return None
+        active = [r['id'] for r in active_requests(store)]
+        if (push['after'] in active) if push['after'] else active:
+            return None
+        root = repository_root(store)
+        # The approval's own merge commit, so a later merge that already landed is not published with it.
+        merged = next((r.get('mergedCommit') for r in queue_requests(store) if push['after'] and r['id'] == push['after']), None)
+        commit = merged or subprocess.run([git_executable(), 'rev-parse', '--verify', push['target'] + '^{commit}'], cwd=root, capture_output=True, text=True, timeout=30).stdout.strip()
+        if not commit:
+            # An empty source would make the refspec delete the remote branch.
+            push.update(status='failed', log=f'{push["target"]} does not exist.', finishedAt=datetime.now(timezone.utc).isoformat())
+            write_json(path, push)
+            return push
+        push.update(status='pushing', pid=os.getpid(), commit=commit, startedAt=datetime.now(timezone.utc).isoformat())
+        write_json(path, push)
+    status, log = 'failed', ''
+    try:
+        result = subprocess.run([git_executable(), 'push', push['remote'], f'{commit}:refs/heads/{push["branch"]}'], cwd=root, capture_output=True,
+                                text=True, encoding='utf-8', errors='replace', stdin=subprocess.DEVNULL, timeout=900, env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+        status, log = ('pushed' if result.returncode == 0 else 'failed'), (result.stdout + result.stderr).strip()
+    except Exception as error:  # Any failure must still leave a finished record, or the schedule stays stuck at pushing.
+        log = f'{type(error).__name__}: {error}'
+    finally:
+        push.update(status=status, log=log[-4000:], finishedAt=datetime.now(timezone.utc).isoformat())
+        write_json(path, push)
+    return push
+
+
+def push_scheduler(store, interval=2.0):
+    while True:
+        try:
+            run_due_push(store)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f'Scheduled push check failed: {error}', file=sys.stderr, flush=True)
+        time.sleep(interval)
+
+
 def merge_queue(store):
     owner = read_json(store / 'queue-owner.json', {})
     entries = []
@@ -772,7 +882,21 @@ def merge_queue(store):
             'recent': sorted([r for r in entries if r['status'] == 'merged'],
                              key=lambda r: r['finishedAt'] or r['requestedAt'], reverse=True)[:20],
             'current': next((r['id'] for r in pending if r['phase'] != 'waiting'), None),
-            'next': pending[0]['id'] if pending else None}
+            'next': pending[0]['id'] if pending else None,
+            'push': {k: v for k, v in push.items() if k != 'pid'} if (push := read_json(store / 'scheduled-push.json', None)) else None,
+            'pushDestinations': push_destinations(store, {'main', *(r['target'] for r in pending)})}
+
+
+def push_destinations(store, targets):
+    """Where each target would be pushed, shown before anyone schedules a push."""
+    destinations = {}
+    for target in sorted(targets):
+        try:
+            remote, branch = push_destination(repository_root(store), target)
+            destinations[target] = f'{remote}/{branch}'
+        except (OSError, ValueError, subprocess.SubprocessError):
+            destinations[target] = None
+    return destinations
 
 
 def parent_agent(with_cli=False):
@@ -2640,6 +2764,19 @@ class Review:
             return comment
         return self.edit_session(reply)
 
+    def reply_as_person(self, comment_id, text):
+        """Record the person's answer to a comment's thread, which reopens it and makes it sendable again."""
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 10000:
+            raise ValueError('Provide a reply of at most 10000 characters')
+        def reply(session):
+            comment = next((c for c in session.get('comments', []) if c['id'] == comment_id), None)
+            if comment is None:
+                raise ValueError('Unknown comment')
+            comment.setdefault('replies', []).append({'author': 'person', 'text': text.strip(),
+                                                      'at': datetime.now(timezone.utc).isoformat()})
+            comment['resolved'] = False
+        self.edit_session(reply)
+
     def require_agent_review(self, pending, after):
         """Finishing waits for running agent reviews and an answer to each finding. With review instructions in the
         repository, an interaction that changed files also needs a finished review or a reason it has none."""
@@ -2647,7 +2784,7 @@ class Review:
         if running := [r['id'] for r in reviews if r['status'] == 'running']:
             raise ValueError(f'Agent review {", ".join(running)} is still running. Wait for it with --agent-review, then answer its findings.')
         comments = read_json(self.store / f'{self.session_id}.json', self.session).get('comments', [])
-        if open_findings := [c['id'] for c in comments if (c.get('author') or {}).get('kind') == 'agent-review' and not c['resolved'] and not c.get('replies')]:
+        if open_findings := [c['id'] for c in comments if (c.get('author') or {}).get('kind') == 'agent-review' and not c['resolved'] and not agent_answered(c)]:
             raise ValueError(f'Answer agent review findings {", ".join(open_findings)} first: fix them, then reply with '
                              f'{launcher(self.config)} --reply-comment <id> --reply "<what changed>" --resolve, '
                              'or reply without --resolve to explain why not.')
@@ -3124,10 +3261,11 @@ class Review:
         if handoff and handoff['status'] == 'failed':
             comments = read_json(self.store / f'{self.session_id}.json', self.session).get('comments', [])
             retry = [c for c in comments if c.get('handoff') == handoff['id'] and c.get('sentAt')]
-            if retry:
-                for comment in retry:
-                    comment.pop('sentAt', None)
-                    comment.pop('handoff', None)
+            replies = [r for c in comments for r in c.get('replies') or [] if r.get('handoff') == handoff['id'] and r.get('sentAt')]
+            if retry or replies:
+                for item in retry + replies:
+                    item.pop('sentAt', None)
+                    item.pop('handoff', None)
                 self.session['comments'] = comments
                 self.save_session('comments')
         return handoff
@@ -3195,7 +3333,12 @@ class Review:
                 where += ', reviewed in ' + ({'thread': 'this thread', 'branch-start': 'branch start', 'target': f'latest local {self.target}'}.get(comment['scope']) or f"interaction {comment['scope']}")
             if current.get(comment['path']) != comment['fingerprint']:
                 where += ', written against an earlier version of the file'
-            return f"- [{comment['id']}] {comment['path']} ({where})\n" + '\n'.join('  ' + line for line in comment['text'].splitlines())
+            finding = (comment.get('author') or {}).get('kind') == 'agent-review'
+            thread = [('Agent review finding:' if finding else None, comment['text'])] + [
+                ('Reviewer replied:' if reply.get('author') == 'person' else 'You replied:', reply['text']) for reply in comment.get('replies') or []]
+            return f"- [{comment['id']}] {comment['path']} ({where})\n" + '\n'.join(
+                '\n'.join((['  ' + speaker] if speaker else []) + ['  ' + ('  ' if speaker else '') + line for line in text.splitlines()])
+                for speaker, text in thread)
         cli = launcher(self.config)
         agent = self.origin_agent()
         handoff = {'id': secrets.token_hex(12), 'status': 'running', 'sentAt': datetime.now(timezone.utc).isoformat(),
@@ -3207,8 +3350,10 @@ class Review:
             f'{cli} --base {self.target} --begin-iteration <new id> --request "<summary>" before changing files, the usual validation, and '
             f'{cli} --base {self.target} --finish-iteration <same id> with an updated title and description afterwards. '
             'Line numbers refer to the old or new side of the reviewed diff. If a comment asks a question or you disagree with it, '
-            'answer it instead of changing code. Do not merge, approve or request a merge, and do not open review or queue pages '
-            'in any browser; the user opens them. End with a short reply to each comment, by its ID.\n\n'
+            'answer it instead of changing code. A comment with replies is a conversation: answer its latest reviewer reply. '
+            'Do not merge, approve or request a merge, and do not open review or queue pages in any browser; the user opens them. '
+            f'Record a short reply to each comment with {cli} --base {self.target} --reply-comment <id> --reply "<reply>", adding --resolve '
+            'when it is fully addressed, so the reviewer can answer it on the page, and end with the same replies by comment ID.\n\n'
             + (f'Reviewer note:\n{note.strip()}\n\n' if note.strip() else '')
             + ('Review comments:\n' + '\n'.join(location(c) for c in comments) if comments else 'No line comments.') + '\n')
         path = self.store / f'{self.session_id}-review-handoff.json'
@@ -3223,6 +3368,10 @@ class Review:
             write_json(path, handoff)
         if handoff['status'] == 'running':
             for comment in comments:
+                if replies := unsent_replies(comment):
+                    comment['resolved'] = False
+                    for reply in replies:
+                        reply.update(sentAt=handoff['sentAt'], handoff=handoff['id'])
                 comment.update(sentAt=handoff['sentAt'], handoff=handoff['id'])
             self.save_session('comments')
         return handoff
@@ -3307,7 +3456,9 @@ class Review:
             if request['status'] == 'pending':
                 request['mergePid'] = None
             if request['status'] == 'merged':
-                request.update(finishedAt=datetime.now(timezone.utc).isoformat(), title=title, description=description)
+                # The queue lock is still held, so the target is exactly this merge; a scheduled push publishes this commit.
+                request.update(finishedAt=datetime.now(timezone.utc).isoformat(), title=title, description=description,
+                               mergedCommit=self.git('rev-parse', self.target).strip())
             write_json(Path(request['path']), request)
         if request['status'] != 'merged':
             raise ValueError('Merge attempt failed; fix the cause and retry the same request: ' + request['summary'])
@@ -3646,9 +3797,23 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('Expected an object')
             url = urlparse(self.path)
             route = url.path
+            if route in ('/api/queue/push', '/api/queue/push/cancel'):
+                if not hasattr(self.server, 'registry'):
+                    raise ValueError('Scheduling a push needs the shared review server')
+                store = self.server.registry.store
+                if route == '/api/queue/push':
+                    if body.get('after') is not None and not isinstance(body['after'], str):
+                        raise ValueError('Choose an approval in the queue')
+                    schedule_push(store, body.get('after'), body.get('target', 'main'))
+                else:
+                    cancel_push(store)
+                self.send(200, {**merge_queue(store), 'tool': self.server.tool})
+                return
             if route == '/api/shutdown' and hasattr(self.server, 'registry'):
                 if any(r.job['status'] == 'running' for r in self.server.registry.reviews.values()):
                     raise ValueError('Wait for the merge to finish')
+                if (read_json(self.server.registry.store / 'scheduled-push.json', None) or {}).get('status') == 'pushing':
+                    raise ValueError('Wait for the scheduled push to finish')
                 self.send(200, {'status': 'stopping'})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
@@ -3735,6 +3900,8 @@ class Handler(BaseHTTPRequestHandler):
                     comment = {'id': secrets.token_hex(8), 'file': file['id'], 'path': file['path'], 'side': side, 'line': line,
                                'endLine': end_line, 'text': text.strip(), 'resolved': False, 'fingerprint': file['fingerprint'], 'scope': scope}
                     review.edit_session(lambda session: session.setdefault('comments', []).append(comment))
+                elif route == '/api/comment/reply':
+                    review.reply_as_person(body.get('id'), body.get('text'))
                 elif route == '/api/resolve':
                     def resolve(session):
                         comment = next((c for c in session.get('comments', []) if c['id'] == body.get('id')), None)
@@ -4008,6 +4175,7 @@ def main():
                 raise ValueError(f'Review port {port} is occupied. Stop its owner and restart; saved links keep this port.')
             time.sleep(.1)
     server.registry = ReviewRegistry(store)
+    threading.Thread(target=push_scheduler, args=(store,), daemon=True).start()
     server.tool = {'title': config['title'], 'launcher': launcher(config)}
     server.token = parsed.fragment or secrets.token_urlsafe(32)
     server.version = version
