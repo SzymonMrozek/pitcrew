@@ -106,9 +106,12 @@ public final class HostMonitor {
             }
         }
         guard result == KERN_SUCCESS else { return nil }
-        let pages = UInt64(stats.free_count) + UInt64(stats.inactive_count) + UInt64(stats.purgeable_count)
-            + UInt64(stats.speculative_count)
-        return Double(pages) * Double(vm_kernel_page_size)
+        return availableMemory(stats, pageSize: Double(vm_kernel_page_size))
+    }
+
+    /// Free pages, which already include speculative ones, plus inactive pages the kernel can reclaim.
+    static func availableMemory(_ stats: vm_statistics64, pageSize: Double) -> Double {
+        Double(UInt64(stats.free_count) + UInt64(stats.inactive_count)) * pageSize
     }
 
     static func swapUsed() -> UInt64? {

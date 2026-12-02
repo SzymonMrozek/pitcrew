@@ -44,7 +44,7 @@ public final class Broker {
         let root: String
         let command: [String]
         let clientPID: pid_t
-        let queuedAt = Clock.monotonic()
+        var queuedAt = Clock.monotonic()
         weak var client: Client?
         var commandPID: pid_t?
         var commandSource: DispatchSourceProcess?
@@ -55,7 +55,7 @@ public final class Broker {
         var reportedReason: WaitReason?
 
         init(id: Int, sequence: Int, name: String, directory: String, kind: Demand.Kind, weight: Double, weightLabel: String,
-             memory: Double, priority: Int, root: String, command: [String], clientPID: pid_t, client: Client) {
+             memory: Double, priority: Int, root: String, command: [String], clientPID: pid_t, client: Client?) {
             self.id = id
             self.sequence = sequence
             self.name = name
@@ -74,7 +74,8 @@ public final class Broker {
         var key: String { directory.isEmpty ? name : "\(directory)/\(name)" }
 
         var demand: Demand {
-            Demand(id: id, key: key, kind: kind, weight: weight, memory: memory, priority: priority, sequence: sequence)
+            Demand(id: id, key: key, kind: kind, weight: weight, memory: memory, priority: priority, sequence: sequence,
+                   queuedAt: queuedAt)
         }
 
         var grant: Grant? {
@@ -129,9 +130,11 @@ public final class Broker {
                 _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
                 let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
                 source.setEventHandler { [weak self] in self?.accept(fd) }
+                source.setCancelHandler { close(fd) }
                 source.activate()
                 listeners.append(source)
             }
+            recover()
             startTimer()
         }
     }
@@ -212,9 +215,13 @@ public final class Broker {
         schedule()
     }
 
+    /// The command's process group outlives its leader while anything it started in the group still runs.
     func commandIsRunning(_ request: Request) -> Bool {
-        guard let pid = request.commandPID else { return false }
-        return Processes.isRunning(pid)
+        request.commandPID.map(Broker.isRunning(command:)) ?? false
+    }
+
+    static func isRunning(command pid: pid_t) -> Bool {
+        Processes.isRunning(pid) || !Processes.groupMembers(pid).isEmpty
     }
 
     func handle(_ message: Message, from client: Client) {
@@ -266,8 +273,16 @@ public final class Broker {
         requests[request.id] = request
         client.requestID = request.id
         if message["reclaim"] == "1" {
+            let pid = pid_t(message["pid"] ?? "")
+            if let recovered = requests.values.first(where: { $0.client == nil && $0.grantedAt != nil && $0.commandPID == pid && pid != nil }) {
+                requests.removeValue(forKey: request.id)
+                recovered.client = client
+                client.requestID = recovered.id
+                client.connection.send(Message("granted"))
+                return
+            }
             grant(request, slot: Int(message["slot"] ?? ""), force: true)
-            if let pid = pid_t(message["pid"] ?? "") { track(request, commandPID: pid) }
+            if let pid { track(request, commandPID: pid) }
             return
         }
         schedule()
@@ -279,6 +294,7 @@ public final class Broker {
     func started(_ message: Message, from client: Client) {
         guard let id = client.requestID, let request = requests[id], let pid = pid_t(message["pid"] ?? "") else { return }
         track(request, commandPID: pid)
+        client.connection.send(Message("tracking"))
     }
 
     func track(_ request: Request, commandPID pid: pid_t) {
@@ -288,7 +304,7 @@ public final class Broker {
         source.setEventHandler { [weak self, weak request] in
             guard let self, let request else { return }
             source.cancel()
-            if request.client == nil {
+            if request.client == nil, !self.commandIsRunning(request) {
                 self.release(request)
                 self.schedule()
             }
@@ -296,6 +312,58 @@ public final class Broker {
         source.activate()
         request.commandSource = source
         writeHolder(request)
+        persist()
+    }
+
+    var statePath: String { socketPath + ".state" }
+
+    /// Records live grants so a replacement broker knows them before it admits anything.
+    func persist() {
+        let granted = requests.values.filter { $0.grantedAt != nil }.sorted { $0.sequence < $1.sequence }
+        guard !granted.isEmpty else {
+            unlink(statePath)
+            return
+        }
+        let entries = granted.map { request -> String in
+            let (kind, slots): (String, Int) = switch request.kind {
+            case .exclusive: ("lock", 1)
+            case let .slots(count): ("slot", count)
+            case .shared: ("share", 1)
+            }
+            return Netstring.encodeList([
+                kind, String(slots), request.name, request.directory, request.slot.map(String.init) ?? "", request.weightLabel,
+                String(request.priority), request.root, Netstring.encodeList(request.command), String(request.clientPID),
+                request.commandPID.map(String.init) ?? "", String(request.startedAtWall ?? Clock.wall()),
+            ])
+        }
+        FileLocks.write(statePath, Netstring.encodeList(entries))
+    }
+
+    /// Takes over the grants a previous broker recorded whose commands still run; their clients reclaim them.
+    func recover() {
+        guard let text = FileLocks.read(statePath) else { return }
+        for entry in Netstring.decodeList(text).map(Netstring.decodeList) where entry.count == 12 {
+            guard let commandPID = pid_t(entry[10]), Broker.isRunning(command: commandPID) else { continue }
+            let kind: Demand.Kind = switch entry[0] {
+            case "lock": .exclusive
+            case "slot": .slots(Int(entry[1]) ?? 1)
+            default: .shared
+            }
+            let weight = Weights.cores(entry[5], capacity: host.capacity) ?? 0
+            let request = Request(
+                id: nextID, sequence: nextID, name: entry[2], directory: entry[3], kind: kind, weight: weight,
+                weightLabel: entry[5], memory: Weights.memory(weight: weight, capacity: host.capacity),
+                priority: Int(entry[6]) ?? 0, root: entry[7], command: Netstring.decodeList(entry[8]),
+                clientPID: pid_t(entry[9]) ?? 0, client: nil)
+            nextID += 1
+            requests[request.id] = request
+            grant(request, slot: Int(entry[4]), force: true)
+            request.grantedAt = Clock.monotonic() - scheduler.policy.rampSeconds
+            track(request, commandPID: commandPID)
+            request.startedAtWall = Double(entry[11]) ?? Clock.wall()
+            options.log("recovered \(request.name) held by \(request.root) for pid \(commandPID)")
+        }
+        persist()
     }
 
     func writeHolder(_ request: Request) {
@@ -312,22 +380,30 @@ public final class Broker {
         if let token = request.token { releaseToken(token) }
         request.token = nil
         if requests.isEmpty { idleSince = Clock.monotonic() }
+        if request.grantedAt != nil { persist() }
     }
 
-    func acquireToken(_ path: String) -> Bool {
+    enum TokenResult: Equatable {
+        case acquired
+        case busy
+        case failed(String)
+    }
+
+    func acquireToken(_ path: String) -> TokenResult {
         if var token = tokens[path] {
             token.users += 1
             tokens[path] = token
-            return true
+            return .acquired
         }
         let fd = FileLocks.open(path, inheritable: false)
-        guard fd >= 0 else { return true }
+        guard fd >= 0 else { return .failed("\(path): \(String(cString: strerror(errno)))") }
         guard FileLocks.tryLock(fd) else {
+            let error = errno
             close(fd)
-            return false
+            return error == EWOULDBLOCK ? .busy : .failed("\(path): \(String(cString: strerror(error)))")
         }
         tokens[path] = (fd, 1)
-        return true
+        return .acquired
     }
 
     func releaseToken(_ path: String) {
@@ -405,11 +481,18 @@ public final class Broker {
 
     func grant(_ request: Request, slot: Int?, force: Bool) {
         if let path = request.tokenPath(slot: slot) {
-            if acquireToken(path) {
+            switch acquireToken(path) {
+            case .acquired:
                 request.token = path
-            } else if !force {
+            case .busy where !force:
                 waitingReasons[request.id] = .externallyHeld
                 return
+            case let .failed(reason) where !force:
+                request.client?.connection.send(Message("error", ["text": "cannot lock \(reason)"]))
+                release(request)
+                return
+            case .busy, .failed:
+                break
             }
         }
         request.slot = slot
@@ -419,6 +502,7 @@ public final class Broker {
         if let slot { reply["slot"] = String(slot) }
         reply["weight"] = format(request.weight)
         request.client?.connection.send(reply)
+        persist()
     }
 
     func reportWaiting(_ request: Request) {
@@ -474,7 +558,7 @@ public final class Broker {
         let entries = matching.map { request in
             Netstring.encodeList([
                 request.name, request.root, String(request.clientPID), String(request.commandPID ?? 0),
-                request.command.joined(separator: " "), request.client == nil ? "0" : "1",
+                request.command.joined(separator: " "), request.client == nil ? "0" : "1", request.token ?? "",
             ])
         }
         return Message("holders", ["holders": Netstring.encodeList(entries)])
@@ -547,6 +631,7 @@ public enum Weights {
     public static let heavyShare = 0.5
     public static let mediumShare = 1.0 / 6
     public static let heavyMemory = 4.0 * 1_073_741_824
+    public static let maximumCores = 4096.0
 
     public static func cores(_ label: String, capacity: Double) -> Double? {
         switch label {
@@ -554,7 +639,7 @@ public enum Weights {
         case "medium": return capacity * mediumShare
         case "light", "": return 0
         default:
-            guard let value = Double(label), value >= 0, value.isFinite else { return nil }
+            guard let value = Double(label), value >= 0, value <= maximumCores else { return nil }
             return value
         }
     }

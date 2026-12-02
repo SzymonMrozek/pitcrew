@@ -2,7 +2,7 @@ import Darwin
 
 public enum Processes {
     /// Starts `arguments` in its own session with default SIGINT and SIGTERM handling; inherits file descriptors without FD_CLOEXEC.
-    public static func spawn(_ arguments: [String]) throws -> pid_t {
+    public static func spawn(_ arguments: [String], suspended: Bool = false) throws -> pid_t {
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
@@ -15,7 +15,8 @@ public enum Processes {
         var mask = sigset_t()
         sigemptyset(&mask)
         posix_spawnattr_setsigmask(&attributes, &mask)
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+        let flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | (suspended ? POSIX_SPAWN_START_SUSPENDED : 0)
+        posix_spawnattr_setflags(&attributes, Int16(flags))
         let cArguments = arguments.map { strdup($0) } + [nil]
         defer { cArguments.forEach { free($0) } }
         var pid: pid_t = 0
@@ -61,6 +62,20 @@ public enum Processes {
 
     public static func parent(of pid: pid_t) -> pid_t? {
         info(pid).map { $0.kp_eproc.e_ppid }
+    }
+
+    /// Live processes in process group `group`, zombies excluded.
+    public static func groupMembers(_ group: pid_t) -> [pid_t] {
+        guard group > 0 else { return [] }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PGRP, group]
+        var size = 0
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return [] }
+        size += MemoryLayout<kinfo_proc>.stride * 8
+        var processes = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride)
+        guard sysctl(&mib, 4, &processes, &size, nil, 0) == 0 else { return [] }
+        return processes.prefix(size / MemoryLayout<kinfo_proc>.stride)
+            .filter { $0.kp_proc.p_stat != SZOMB }
+            .map { $0.kp_proc.p_pid }
     }
 
     /// `pid` and every process it started, parents before children.

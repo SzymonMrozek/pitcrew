@@ -147,9 +147,12 @@ public final class Client {
             self.slot = slot
         }
 
+        /// Returns once the broker tracks the command, so the command never runs untracked.
         func started(pid: pid_t) {
             self.pid = pid
-            connection.send(Message("started", ["pid": String(pid)]))
+            if connection.send(Message("started", ["pid": String(pid)])) {
+                while let reply = connection.receive(timeout: client.connectTimeout), reply.type != "tracking" {}
+            }
             watch()
         }
 
@@ -243,13 +246,14 @@ public final class Client {
         defer { sources.forEach { $0.cancel() } }
         let pid: pid_t
         do {
-            pid = try Processes.spawn(request.command)
+            pid = try Processes.spawn(request.command, suspended: true)
         } catch {
             warn("error: \(error)")
             session.finished()
             return 127
         }
         session.started(pid: pid)
+        kill(pid, SIGCONT)
         signalQueue.sync {
             child = pid
             if let signal = pending { forward(signal) }
@@ -257,6 +261,9 @@ public final class Client {
         let status = Processes.wait(pid)
         signalQueue.sync {}
         reaper.wait()
+        while !Processes.groupMembers(pid).isEmpty {
+            usleep(100_000)
+        }
         session.finished()
         return status
     }
@@ -276,6 +283,10 @@ public final class Client {
                 return 1
             }
             if !FileLocks.tryLock(fd) {
+                guard errno == EWOULDBLOCK else {
+                    warn("error: \(path): \(String(cString: strerror(errno)))")
+                    return 1
+                }
                 let holder = HolderRecord.read(lockPath: path).map { " (held for \($0.summary))" } ?? ""
                 output("Waiting for shared lock: \(request.name)\(holder)")
                 guard FileLocks.lock(fd) else {
@@ -290,11 +301,19 @@ public final class Client {
                 for index in 0..<request.slots {
                     let path = FileLocks.lockPath(directory: lockDirectory, name: "\(request.name)-\(index)")
                     let fd = FileLocks.open(path, inheritable: true)
-                    guard fd >= 0 else { continue }
+                    guard fd >= 0 else {
+                        warn("error: \(path): \(String(cString: strerror(errno)))")
+                        return 1
+                    }
                     if FileLocks.tryLock(fd) {
                         return execute(request, session: FileSession(path: path, fd: fd, record: record))
                     }
+                    let error = errno
                     close(fd)
+                    guard error == EWOULDBLOCK else {
+                        warn("error: \(path): \(String(cString: strerror(error)))")
+                        return 1
+                    }
                 }
                 if !announced {
                     announced = true
@@ -321,18 +340,19 @@ public final class Client {
         if let connection = SocketConnection.connect(path: socketPath),
            connection.send(Message("holders", ["names": Netstring.encodeList(names)])),
            let reply = connection.receive(timeout: connectTimeout), reply.type == "holders" {
-            for entry in Netstring.decodeList(reply["holders"] ?? "").map(Netstring.decodeList) where entry.count == 6 {
+            for entry in Netstring.decodeList(reply["holders"] ?? "").map(Netstring.decodeList) where entry.count >= 7 {
                 brokerHolders[entry[0], default: []].append(entry)
             }
         }
+        let brokerFiles = Set(brokerHolders.values.joined().map { $0[6] })
         for name in names {
-            if let entries = brokerHolders[name] {
-                outcomes += entries.map(stopBrokerHolder)
-                continue
-            }
+            outcomes += (brokerHolders[name] ?? []).map(stopBrokerHolder)
             let slots = FileLocks.slotNames(directory: lockDirectory, name: name)
-            for slot in slots.isEmpty ? [name] : slots {
-                outcomes.append(stopFileHolder(name: slot, path: FileLocks.lockPath(directory: lockDirectory, name: slot)))
+            let files = (slots.isEmpty ? [name] : slots).map { ($0, FileLocks.lockPath(directory: lockDirectory, name: $0)) }
+                .filter { !brokerFiles.contains($0.1) }
+            if brokerHolders[name] != nil, files.allSatisfy({ !FileLocks.isHeld($0.1) }) { continue }
+            for (file, path) in files {
+                outcomes.append(stopFileHolder(name: file, path: path))
             }
         }
         return outcomes.contains(.stopped) || outcomes.allSatisfy({ $0 == .free }) ? 0 : 1

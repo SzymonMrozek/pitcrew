@@ -1,3 +1,4 @@
+import Darwin
 import Testing
 @testable import ResourceBroker
 
@@ -7,8 +8,8 @@ struct SchedulerTests {
     let now = 1000.0
 
     func demand(_ id: Int, key: String = "build", kind: Demand.Kind = .shared, weight: Double = 6, memory: Double = 0,
-                priority: Int = 0) -> Demand {
-        Demand(id: id, key: key, kind: kind, weight: weight, memory: memory, priority: priority, sequence: id)
+                priority: Int = 0, waited: Double = 0) -> Demand {
+        Demand(id: id, key: key, kind: kind, weight: weight, memory: memory, priority: priority, sequence: id, queuedAt: now - waited)
     }
 
     func grant(_ id: Int, key: String = "build", kind: Demand.Kind = .shared, weight: Double = 6, slot: Int? = nil,
@@ -114,6 +115,23 @@ struct SchedulerTests {
         #expect(result.waiting[3] == .behind(2))
     }
 
+    @Test func stopsBackfillBehindAHighPriorityOrLongWaitingDemand() {
+        let busy = HostState(capacity: 12, idleCores: 0)
+        let tests = [demand(3, key: "test", kind: .slots(2), weight: 2)]
+        #expect(admitted([demand(2, priority: 1)] + tests, grants: [grant(1, weight: 8)], host: busy) == [])
+        #expect(admitted([demand(2, waited: 61)] + tests, grants: [grant(1, weight: 8)], host: busy) == [])
+        #expect(admitted([demand(2, waited: 10)] + tests, grants: [grant(1, weight: 8)], host: busy) == [.admit(id: 3, slot: 0)])
+    }
+
+    @Test func countsFreePagesOnceWithTheirSpeculativeShare() {
+        var stats = vm_statistics64()
+        stats.free_count = 100
+        stats.speculative_count = 40
+        stats.inactive_count = 50
+        stats.purgeable_count = 30
+        #expect(HostMonitor.availableMemory(stats, pageSize: 16384) == 150 * 16384)
+    }
+
     @Test func lightDemandsIgnoreTheBudget() {
         let strained = HostState(capacity: 12, idleCores: 0, memoryPressure: .critical)
         #expect(admitted([demand(2, key: "sim", kind: .exclusive, weight: 0)], grants: [grant(1, weight: 24)], host: strained)
@@ -126,6 +144,7 @@ struct SchedulerTests {
         #expect(Weights.cores("light", capacity: 12) == 0)
         #expect(Weights.cores("3.5", capacity: 12) == 3.5)
         #expect(Weights.cores("lots", capacity: 12) == nil)
+        #expect(Weights.cores("1e20", capacity: 12) == nil)
         #expect(Weights.memory(weight: 6, capacity: 12) == 4 * 1_073_741_824)
     }
 }

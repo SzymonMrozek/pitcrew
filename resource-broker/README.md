@@ -88,15 +88,16 @@ Capacity counts a performance core as 1 and an efficiency core as 0.5
 - **Burst.** Up to twice the capacity, a waiter starts when the CPU idle time
   sampled every second (`host_statistics`) covers its weight, after
   subtracting grants from the last 15 seconds that the samples can't show yet.
-- **Memory.** A waiter needs free memory (`vm_statistics64`) for its share of
-  4 GiB per heavy weight, beyond what recent grants will still take. Elevated
+- **Memory.** A waiter needs available memory (free plus inactive pages,
+  `vm_statistics64`) for its share of
+4 GiB per heavy weight, beyond what recent grants will still take. Elevated
   memory pressure (`DispatchSource.makeMemoryPressureSource`) or growing swap
   stops bursts; critical pressure runs one budgeted command at a time.
 - **Heat.** Heavy thermal pressure (`OSThermalNotification`) stops bursts;
   throttling runs one budgeted command at a time.
 - **Order.** High priority first, then arrival. A waiter the budget refuses
   holds back later waiters of the same or greater weight; lighter ones may
-  pass it.
+  pass it, unless it has high priority or has waited a minute.
 
 ## Measured
 
@@ -114,17 +115,17 @@ pressure elevated, thermal pressure moderate to heavy):
 `round-trips 2000`: median 1.1 ms, p90 3.4 ms, p99 8.9 ms.
 
 [benchmarks/simulate-builds.sh](benchmarks/simulate-builds.sh) starts six
-synthetic builds at once, each keeping six cores busy for 4 s and then one core
-for 6 s:
+synthetic builds at once. Each does a fixed amount of work: six workers each run
+4 s worth of a loop, then one worker runs 6 s worth. The loop rate is calibrated
+once, so both runs do the same work.
 
 | Six builds at once | Batch | Queued, mean | Queued, max | Queued, total |
 | --- | --- | --- | --- | --- |
-| one exclusive file lock | 60.2 s | 25.3 s | 50.2 s | 151.8 s |
-| broker, `--weight heavy` | 30.2 s | 10.0 s | 20.1 s | 60.1 s |
+| one exclusive file lock | 85.8 s | 34.7 s | 68.2 s | 208.0 s |
+| broker, `--weight heavy` | 39.4 s | 10.8 s | 21.5 s | 64.6 s |
 
-The other agents kept the CPU busy and thermal pressure stayed heavy, so the
-broker never burst past its base of two heavy builds; on a quieter host it
-admits up to four.
+The other agents kept the load average above 40, so the broker never burst past
+its base of two heavy builds; on a quieter host it admits up to four.
 
 ## Tests
 
@@ -133,5 +134,7 @@ swift test
 ```
 
 Admission rules, the wire format, holder records, and an in-process broker:
-crashed and killed holders, reclaiming after a restart, lock files held outside
-the broker, priorities, and the command-line client end to end.
+crashed and killed holders, commands that leave background workers, recovering
+grants after a restart, lock files held outside the broker, priorities, and the
+command-line client end to end. `serve --ignore-host-signals` admits on core
+counts alone, for tests that need the same admissions on a busy host.

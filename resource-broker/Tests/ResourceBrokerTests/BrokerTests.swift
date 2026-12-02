@@ -105,6 +105,53 @@ struct BrokerTests {
         #expect(reclaiming.receive(timeout: 2000)?.type == "granted")
     }
 
+    @Test func aReplacementBrokerKeepsRunningGrantsUntilTheirClientsReclaimThem() throws {
+        let broker = try TestBroker()
+        let (holder, granted) = try broker.hold("lock", "sim")
+        #expect(granted?.type == "granted")
+        let command = try spawnSleeper()
+        defer { reap(command) }
+        holder.send(Message("started", ["pid": String(command)]))
+        #expect(holder.receive(timeout: 2000)?.type == "tracking")
+        try broker.restart()
+
+        let (waiter, queued) = try broker.hold("lock", "sim")
+        #expect(queued?.type == "queued")
+        #expect(FileLocks.isHeld(FileLocks.lockPath(directory: broker.locks, name: "sim")))
+        let reclaiming = try broker.connect()
+        reclaiming.send(Message("hold", ["kind": "lock", "name": "sim", "dir": broker.locks, "reclaim": "1", "pid": String(command)]))
+        #expect(reclaiming.receive(timeout: 2000)?.type == "granted")
+        #expect(waiter.receive(timeout: 300) == nil)
+        reclaiming.send(Message("release"))
+        #expect(waiter.receive(timeout: 2000)?.type == "granted")
+    }
+
+    @Test func keepsAGrantWhileTheCommandsProcessGroupOutlivesItsLeader() throws {
+        let broker = try TestBroker()
+        var holder: SocketConnection? = try broker.hold("lock", "sim").0
+        let leader = try Processes.spawn(["/bin/sh", "-c", "/bin/sleep 30 & exit 0"])
+        holder?.send(Message("started", ["pid": String(leader)]))
+        #expect(holder?.receive(timeout: 2000)?.type == "tracking")
+        _ = Processes.wait(leader)
+        let worker = Processes.groupMembers(leader)
+        defer { worker.forEach { kill($0, SIGKILL) } }
+        #expect(worker.count == 1)
+        holder = nil
+        let (waiter, queued) = try broker.hold("lock", "sim")
+        #expect(queued?.type == "queued")
+        worker.forEach { kill($0, SIGKILL) }
+        #expect(waiter.receive(timeout: 3000)?.type == "granted")
+    }
+
+    @Test func startsCommandsSuspendedUntilTheyAreTracked() throws {
+        let pid = try Processes.spawn(["/bin/sleep", "30"], suspended: true)
+        defer { reap(pid) }
+        #expect(Processes.info(pid)?.kp_proc.p_stat == CChar(SSTOP))
+        kill(pid, SIGCONT)
+        Thread.sleep(forTimeInterval: 0.1)
+        #expect(Processes.info(pid)?.kp_proc.p_stat != CChar(SSTOP))
+    }
+
     @Test func listsHoldersForStop() throws {
         let broker = try TestBroker()
         let (holder, _) = try broker.hold("slot", "test", slots: 2, root: "/work/b")
@@ -187,6 +234,19 @@ struct ClientProcessTests {
         let process = try client(["slot", "test", "2", "sh", "-c", "exit 7"], broker: broker, root: broker.directory.path)
         process.waitUntilExit()
         #expect(process.terminationStatus == 7)
+    }
+
+    @Test func holdsTheLockUntilABackgroundWorkerTheCommandLeftBehindExits() throws {
+        let broker = try TestBroker()
+        let work = broker.directory.path
+        let holder = try client(["lock", "sim", "sh", "-c", "(sleep 1; touch \(work)/worker-done) & exit 0"], broker: broker, root: work)
+        Thread.sleep(forTimeInterval: 0.3)
+        let follower = try client(["lock", "sim", "sh", "-c", "test -f \(work)/worker-done && touch \(work)/after-worker"],
+                                  broker: broker, root: work)
+        holder.waitUntilExit()
+        follower.waitUntilExit()
+        #expect(holder.terminationStatus == 0)
+        #expect(FileManager.default.fileExists(atPath: work + "/after-worker"))
     }
 
     @Test func stopEndsThisDirectorysHolderAndLeavesOthers() throws {

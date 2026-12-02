@@ -18,8 +18,10 @@ public struct Demand: Equatable {
     public var memory: Double
     public var priority: Int
     public var sequence: Int
+    public var queuedAt: Double
 
-    public init(id: Int, key: String, kind: Kind, weight: Double, memory: Double = 0, priority: Int = 0, sequence: Int) {
+    public init(id: Int, key: String, kind: Kind, weight: Double, memory: Double = 0, priority: Int = 0, sequence: Int,
+                queuedAt: Double = 0) {
         self.id = id
         self.key = key
         self.kind = kind
@@ -27,6 +29,7 @@ public struct Demand: Equatable {
         self.memory = memory
         self.priority = priority
         self.sequence = sequence
+        self.queuedAt = queuedAt
     }
 }
 
@@ -83,6 +86,8 @@ public struct Policy: Equatable {
     public var burstShare = 2.0
     /// Seconds a new grant is assumed to use its full weight before the samples show it.
     public var rampSeconds = 15.0
+    /// Seconds a refused normal-priority waiter lets lighter ones pass it; a high-priority waiter never does.
+    public var backfillSeconds = 60.0
 
     public init() {}
 }
@@ -140,7 +145,8 @@ public struct Scheduler {
                 }
                 if let reason = budgetRefusal(demand, grants: grants, host: host, now: now) {
                     waiting[demand.id] = .budget(reason)
-                    blockedWeight = min(blockedWeight ?? .infinity, demand.weight)
+                    let allowsBackfill = demand.priority == 0 && now - demand.queuedAt < policy.backfillSeconds
+                    blockedWeight = min(blockedWeight ?? .infinity, allowsBackfill ? demand.weight : .leastNonzeroMagnitude)
                     blockedBy = blockedBy ?? demand.id
                     continue
                 }

@@ -10,7 +10,7 @@ public enum CLI {
       resource-broker stop <name...>
       resource-broker status
       resource-broker round-trips [count]
-      resource-broker serve [--socket PATH] [--launchd] [--idle-exit SECONDS] [--capacity CORES]
+      resource-broker serve [--socket PATH] [--launchd] [--idle-exit SECONDS] [--capacity CORES] [--ignore-host-signals]
       resource-broker install | uninstall | version
 
     W is heavy, medium, light or a number of cores; P is normal or high.
@@ -98,6 +98,10 @@ public enum CLI {
             switch arguments[index] {
             case "--launchd":
                 launchd = true
+                index += 1
+                continue
+            case "--ignore-host-signals":
+                options.hostState = { HostState(capacity: $0) }
                 index += 1
                 continue
             case "--socket": socket = value ?? socket

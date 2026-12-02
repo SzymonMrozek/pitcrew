@@ -29,11 +29,14 @@ A per-user service that hands out named resources and a share of the host:
 ## Invariants
 
 1. **A grant ends exactly when its holder is gone.** The holder is the client
-   connection plus the command it reported. A closed connection releases a
-   waiting request at once, and a granted one as soon as its command has
-   exited too: a killed client must not let the next build start while its
-   `xcodebuild` still runs. No timeouts or heartbeats decide this; the kernel
-   reports both events.
+   connection plus the command it reported, with every process left in the
+   command's process group. A closed connection releases a waiting request at
+   once, and a granted one as soon as its command's group is empty too: a
+   killed client must not let the next build start while its `xcodebuild`, or
+   a worker it backgrounded, still runs. No timeouts or heartbeats decide
+   this; the kernel reports the events and `KERN_PROC_PGRP` the survivors.
+   Processes that start their own session escape this, as they escape the
+   shell's job control.
 2. **Never block on the broker.** No socket or no first reply means the
    client takes the same `flock` files instead. Waiting for a grant can be
    long; waiting for the broker to answer cannot.
@@ -52,14 +55,18 @@ A per-user service that hands out named resources and a share of the host:
    seconds to ramp up; without discounting recent grants, one idle sample
    would admit a stampede.
 7. **Equal or heavier waiters keep their order.** Lighter ones may pass a
-   refused waiter (a test run past a build that needs more idle cores), which
-   can't starve the heavier one because the lighter ones are bounded by their
-   slots.
+   refused waiter (a test run past a build that needs more idle cores), but
+   not one with high priority or one that has waited a minute, so a stream of
+   light work can't starve a merge or a heavy build.
 8. **`stop` only stops its own directory's runs.** An agent can end its stale
    build; it can't end another worktree's.
 9. **Signals reach the whole run.** Commands start in their own session;
    SIGINT and SIGTERM go to the process group, and survivors get SIGKILL after
    a grace period. The resource stays held until all of them are gone.
+10. **A command runs only once the broker tracks it.** The client spawns it
+   suspended, reports its PID, and sends SIGCONT after the broker
+   acknowledges. Otherwise a client killed in between would leave a running
+   build the broker has never seen.
 
 ## Incidental choices
 
@@ -86,10 +93,12 @@ A per-user service that hands out named resources and a share of the host:
 - **launchd's socket path has a 104-byte limit.** Long home directories plus
   Application Support get close; `install` refuses a path that doesn't fit
   instead of failing at bootstrap.
-- **Replacing the LaunchAgent kills the running broker.** Granted clients
-  reconnect and reclaim their grant without queueing (`reclaim`); waiting
-  clients queue again. Without reclaim, an upgrade would let a second build
-  start beside every running one.
+- **Replacing the LaunchAgent kills the running broker.** The broker writes
+  its live grants to `<socket>.state` whenever they change; a new broker
+  restores those whose commands still run, with their lock files, before it
+  admits anything. Granted clients reconnect and reclaim their grant without
+  queueing (`reclaim`); waiting clients queue again. Without both, an upgrade
+  or crash would let a second build start beside every running one.
 - **A child inherits ignored signals.** The client ignores SIGINT and SIGTERM
   to forward them, so it must reset them to default for the command with
   `POSIX_SPAWN_SETSIGDEF`, or Ctrl-C would stop only the wrapper.

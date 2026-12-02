@@ -24,7 +24,8 @@ final class TemporaryDirectory {
 /// A broker in this process, on its own socket, lock directory and capacity.
 final class TestBroker {
     let directory: TemporaryDirectory
-    let broker: Broker
+    var broker: Broker
+    let options: Broker.Options
     let socket: String
     let locks: String
 
@@ -39,6 +40,14 @@ final class TestBroker {
         options.sampleInterval = sampleInterval
         options.log = { _ in }
         options.hostState = { HostState(capacity: $0) }
+        self.options = options
+        broker = Broker(socketPath: socket, options: options)
+        try broker.start(launchd: false)
+    }
+
+    /// Replaces the broker the way a crash or an upgrade does: no goodbye, a new process on the same socket.
+    func restart() throws {
+        broker.stop()
         broker = Broker(socketPath: socket, options: options)
         try broker.start(launchd: false)
     }
