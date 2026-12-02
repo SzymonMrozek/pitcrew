@@ -481,8 +481,11 @@ Delivery failures keep the same approval available for retry with
 `review --resume-merge-request <id>`. Older approvals retain their saved worker
 behavior and logs.
 
-You can withdraw an approval while it's pending. Any preparation the agent
-already did stays in the worktree.
+You can withdraw an approval while it's pending, and while its merge batch
+validates. A withdrawal during the batch stops the execution before the merge
+command runs, and the approval keeps the queue until that execution exits. You
+can approve the worktree again once it has. Any preparation the agent already
+did stays in the worktree.
 
 ## Merge queue
 
@@ -532,7 +535,12 @@ output stay on the page and in `review --queue`.
   added (`{batch}` is the batch ID), for example to skip a test suite the batch
   already ran. Any other tree, a withdrawn member, a failed batch or one that
   could not run merges with full validation. The leader merges only if its
-  branch, commit, files and target are unchanged after the batch. Batches and
+  branch, commit, files and target are unchanged after the batch and its
+  approval wasn't withdrawn meanwhile. `command` runs in its own process group.
+  When the execution running a batch exits before it finishes, the batch's
+  validator group is stopped and the batch is recorded as failed and
+  interrupted. It then no longer shows as validating, and resuming the
+  approval can form a new batch. Batches and
   their logs live in the state directory's
   `batches/`, and the stacked commit at `refs/<name>/batch/<id>`.
 
