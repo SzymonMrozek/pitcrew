@@ -19,6 +19,7 @@ self-contained and optional.
 | [local-review](local-review) | Agents write changes faster than you can review and merge them. A local review page ranks the diff and tracks each agent turn. Approving hands the merge back to the agent that wrote the change, through one merge queue. |
 | [repository-lint](repository-lint) | Custom Swift rules need syntax-aware checks, changed-line filtering and a cached runner outside the app dependency graph. |
 | [build-distro](build-distro) | Ad hoc build distribution services cost money or keep your builds on their servers. A small self-hosted server takes IPAs from CI in resumable parallel parts and gives testers a live install page. |
+| [resource-broker](resource-broker) | One global build lock makes every agent wait for every other agent's build, even while the Mac sits half idle. A native LaunchAgent admits as many builds as the cores, memory and thermal state allow, and releases a crashed holder the moment it exits. |
 | [worktree-simulator](worktree-simulator) | Worktrees that share a simulator overwrite each other's app, Keychain and data. Each worktree gets its own device, created and deleted with it. |
 | [design-canvas](design-canvas) | Design tools draw pictures of an iOS app and leave code to guess. An early canvas where every screen is a SwiftUI tree built from tokens and components, drawn with iOS's own look and inspectable by people and agents. |
 
