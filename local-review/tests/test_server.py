@@ -2657,6 +2657,55 @@ if '--output-last-message' in sys.argv:
         self.assertEqual(calls[-1], (['wt', 'merge', 'main'], {'SKIP_TESTS': '1', 'BATCH': batch['id']}))
         self.assertIn(f'Merge batch {batch["id"]} with feature-0 passed', self.review.job['log'])
 
+    def batched_execution(self, batch_command, during_batch=None):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        (follower,) = self.queued_batch(('b.txt', 'b\n'))
+        m.write_json(Path(follower['path']), {**follower, 'requestedAt': '9999-01-01T00:00:00+00:00'})
+        self.review.merge_request_id = request['id']
+        self.review.config = self.batch_config(batch_command)
+        self.review.config['merge']['command'] = ['wt', 'merge', '{target}']
+        calls = []
+        def command(args, **kwargs):
+            calls.append((args, kwargs.get('env')))
+            if args[0] == 'git':
+                self.git(*args[1:])
+        real_validate = m.validate_batch
+        def validate(*args, **kwargs):
+            batch = real_validate(*args, **kwargs)
+            if during_batch:
+                during_batch()
+            return batch
+        with patch.object(self.review, 'command', side_effect=command), patch.object(m, 'validate_batch', side_effect=validate):
+            self.review.start_merge(self.review.revision, 'fix(test): batched', 'Validated with the queue.')
+            for _ in range(200):
+                if self.review.job['status'] != 'running':
+                    break
+                time.sleep(.05)
+        return request, calls
+
+    def test_a_batch_that_cannot_run_leaves_the_execution_to_full_validation(self):
+        request, calls = self.batched_execution(['/nonexistent/validate-batch', '{commit}'])
+        self.assertEqual(self.review.job['status'], 'merged', self.review.job)
+        self.assertEqual(calls[-1], (['wt', 'merge', 'main'], None), 'Without a passed batch the merge runs its own tests')
+        self.assertEqual(next(m.batch_for(self.review.store, request['id']))['status'], 'failed')
+        with patch.object(m, 'validate_batch', side_effect=RuntimeError('store unreadable')):
+            self.review.job = {'status': 'running', 'log': ''}
+            self.review.validate_merge_batch(request['id'])
+        self.assertIn('could not run (store unreadable); merging with full validation', self.review.job['log'])
+
+    def test_execution_refuses_a_branch_or_target_that_moved_during_batch_validation(self):
+        def advance_target():
+            self.git('update-ref', 'refs/heads/main', self.approved_commit(self.git('rev-parse', 'main'), 'other.txt', 'landed meanwhile\n'))
+        _, calls = self.batched_execution(['true', '{commit}'], during_batch=advance_target)
+        self.assertEqual(self.review.job['status'], 'failed', self.review.job)
+        self.assertIn('changed during batch validation', self.review.job['log'])
+        self.assertNotIn(['wt', 'merge', 'main'], [args for args, _ in calls])
+
+    def test_execution_refuses_files_changed_during_batch_validation(self):
+        _, calls = self.batched_execution(['true', '{commit}'], during_batch=lambda: self.write('Interactor.swift', 'let value = 8\n'))
+        self.assertEqual(self.review.job['status'], 'failed', self.review.job)
+        self.assertNotIn(['wt', 'merge', 'main'], [args for args, _ in calls])
+
     def test_execution_without_waiting_approvals_merges_without_a_batch(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
         self.review.merge_request_id = request['id']

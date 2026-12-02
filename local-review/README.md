@@ -530,8 +530,10 @@ output stay on the page and in `review --queue`.
   merges as usual; when the batch passed and a member's final commit has the
   exact tree validated for its position, the merge command runs with `env`
   added (`{batch}` is the batch ID), for example to skip a test suite the batch
-  already ran. Any other tree, a withdrawn member or a failed batch merges with
-  full validation. Batches and their logs live in the state directory's
+  already ran. Any other tree, a withdrawn member, a failed batch or one that
+  could not run merges with full validation. The leader merges only if its
+  branch, commit, files and target are unchanged after the batch. Batches and
+  their logs live in the state directory's
   `batches/`, and the stacked commit at `refs/<name>/batch/<id>`.
 
 ```toml

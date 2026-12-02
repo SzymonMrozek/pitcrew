@@ -60,7 +60,9 @@ Keep these, whatever your stack.
    only the checks the batch ran, and only when its final tree is the one the
    batch validated for it. The batch forms when an execution holds its turn,
    on its prepared commit, not when the turn is taken: approvals that arrive
-   during preparation join, and the first member always matches.
+   during preparation join, and the first member always matches. A batch is
+   only an optimization: one that cannot run leaves full validation, and the
+   leader rechecks its frozen commit and target after the batch.
 5. **The worker belongs to the conversation that wrote the change.** The
    provider, session and CLI path are recorded when the agent starts the review
    or an iteration. The approval freezes that choice. The tool never falls back

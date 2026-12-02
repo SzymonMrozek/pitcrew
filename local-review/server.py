@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.23.0'
+RELEASE = '0.23.1'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -745,7 +745,7 @@ def validate_batch(store, root, config, leader_id, leader=None):
         log.flush()
         try:
             status = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT).returncode
-        except OSError as error:
+        except Exception as error:
             log.write(f'{error}\n')
             status = 1
     batch.update(status='passed' if status == 0 else 'failed', finishedAt=datetime.now(timezone.utc).isoformat())
@@ -3418,8 +3418,12 @@ class Review:
     def validate_merge_batch(self, request_id):
         """With the prepared commit frozen and the queue turn held, validate it once together with the approvals waiting behind it."""
         head = self.git('rev-parse', 'HEAD').strip()
-        batch = validate_batch(self.store, repository_root(self.store), self.config, request_id,
-                               leader={'snapshotCommit': head, 'snapshotBase': self.target_head})
+        try:
+            batch = validate_batch(self.store, repository_root(self.store), self.config, request_id,
+                                   leader={'snapshotCommit': head, 'snapshotBase': self.target_head})
+        except Exception as error:
+            self.log_merge(f'Merge batch validation could not run ({error}); merging with full validation.\n')
+            return
         if batch:
             others = ', '.join(member['branch'] for member in batch['members'][1:])
             self.log_merge(f'Merge batch {batch["id"]} with {others} {batch["status"]}; its log is {batch["log"]}\n')
@@ -3557,15 +3561,21 @@ class Review:
             self.command(['git', 'update-ref', 'refs/wt-backup/' + self.branch, getattr(self, 'merge_backup_head', self.head)])
             self.command(['git', 'reset', '--soft', self.target_head])
             self.command(['git', 'commit', '--file', str(message)])
-            now = self.capture()
-            if [(f['path'], f['fingerprint']) for f in now[3]] != [(f['path'], f['fingerprint']) for f in sorted(self.files, key=lambda f: f['path'])]:
+            prepared_files = [(f['path'], f['fingerprint']) for f in sorted(self.files, key=lambda f: f['path'])]
+            if [(f['path'], f['fingerprint']) for f in self.capture()[3]] != prepared_files:
                 raise ValueError('Commit hooks changed prepared files. Inspect the changes, validate and retry the same request.')
+            committed = self.git('rev-parse', 'HEAD').strip()
             # The agent prepares rebases; Worktrunk runs validation and cleanup on the frozen attempt.
             if self.git('rev-parse', self.target).strip() != self.target_head:
                 raise ValueError('Target moved during validation. Rebase, validate and retry the same request.')
             request_id = getattr(self, 'merge_request_id', None)
             if request_id and self.config['merge']['batch']['max'] > 1:
                 self.validate_merge_batch(request_id)
+                # Batch validation takes minutes; merge only the commit, files and target frozen before it.
+                if self.git('branch', '--show-current').strip() != self.branch or self.git('rev-parse', 'HEAD').strip() != committed or \
+                        [(f['path'], f['fingerprint']) for f in self.capture()[3]] != prepared_files or \
+                        self.git('rev-parse', self.target).strip() != self.target_head:
+                    raise ValueError('The branch, its files or the target changed during batch validation. Inspect, validate and retry the same request.')
             batch_id, env = validated_batch_env(self.store, self.config, request_id, self.git('rev-parse', 'HEAD^{tree}').strip()) if request_id else (None, {})
             if batch_id:
                 self.log_merge(f'Merge batch {batch_id} validated this exact tree; merging with {", ".join(sorted(env)) or "no extra environment"}.\n')
