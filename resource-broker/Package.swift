@@ -6,13 +6,11 @@ let package = Package(
     platforms: [.macOS(.v13)],
     products: [
         .executable(name: "resource-broker", targets: ["resource-broker"]),
-        .library(name: "ResourceBroker", targets: ["ResourceBroker"]),
     ],
     targets: [
-        .target(name: "CDarwinShim"),
-        .target(name: "ResourceBroker", dependencies: ["CDarwinShim"]),
-        .executableTarget(name: "resource-broker", dependencies: ["ResourceBroker"]),
-        .testTarget(name: "ResourceBrokerTests", dependencies: ["ResourceBroker"]),
+        .target(name: "ResourceBrokerCore"),
+        .executableTarget(name: "resource-broker", dependencies: ["ResourceBrokerCore"]),
+        .testTarget(name: "ResourceBrokerTests", dependencies: ["ResourceBrokerCore"]),
     ],
-    swiftLanguageModes: [.v5]
+    cLanguageStandard: .c17
 )

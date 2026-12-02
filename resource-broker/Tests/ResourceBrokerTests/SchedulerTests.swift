@@ -1,150 +1,216 @@
 import Darwin
+import ResourceBrokerCore
 import Testing
-@testable import ResourceBroker
+
+private let gib = 1_073_741_824.0
+
+struct Admit: Equatable {
+    let id: Int32
+    let slot: Int32
+}
+
+enum Wait: Equatable {
+    case nameHeld, slotsFull, budget(String), behind(Int32), externallyHeld
+}
+
+struct Decision {
+    var admitted: [Admit] = []
+    var waiting: [Int32: Wait] = [:]
+}
+
+private final class HeldBox {
+    let held: (rb_demand, Int32) -> Bool
+    init(_ held: @escaping (rb_demand, Int32) -> Bool) { self.held = held }
+}
+
+func reasonText(_ reason: rb_wait_reason) -> String {
+    withUnsafeBytes(of: reason.text) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+}
+
+func host(capacity: Double = 12, idle: Double = -1, memory: Double = -1, pressure: rb_pressure = RB_PRESSURE_NORMAL,
+          thermal: rb_thermal = RB_THERMAL_NOMINAL, swapping: Bool = false) -> rb_host_state {
+    var state = rb_host_state_make(capacity)
+    state.idle_cores = idle
+    state.available_memory = memory
+    state.pressure = pressure
+    state.thermal = thermal
+    state.swapping = swapping
+    return state
+}
 
 struct SchedulerTests {
-    let scheduler = Scheduler()
-    let host = HostState(capacity: 12)
+    let policy = rb_default_policy()
     let now = 1000.0
 
-    func demand(_ id: Int, key: String = "build", kind: Demand.Kind = .shared, weight: Double = 6, memory: Double = 0,
-                priority: Int = 0, waited: Double = 0) -> Demand {
-        Demand(id: id, key: key, kind: kind, weight: weight, memory: memory, priority: priority, sequence: id, queuedAt: now - waited)
+    func demand(_ id: Int32, key: String = "build", kind: rb_kind = RB_SHARED, slots: Int32 = 1, weight: Double = 6,
+                memory: Double = 0, priority: Int32 = 0, waited: Double = 0) -> rb_demand {
+        rb_demand(id: id, key: cString(key), kind: kind, slots: slots, weight: weight, memory: memory, priority: priority,
+                  sequence: id, queued_at: now - waited)
     }
 
-    func grant(_ id: Int, key: String = "build", kind: Demand.Kind = .shared, weight: Double = 6, slot: Int? = nil,
-               age: Double = 60) -> Grant {
-        Grant(id: id, key: key, kind: kind, weight: weight, slot: slot, grantedAt: now - age)
+    func grant(_ id: Int32, key: String = "build", kind: rb_kind = RB_SHARED, weight: Double = 6, memory: Double = 0,
+               slot: Int32 = -1, age: Double = 60, peakCores: Double = -1, footprint: Double = -1) -> rb_grant {
+        rb_grant(id: id, key: cString(key), kind: kind, weight: weight, memory: memory, slot: slot, granted_at: now - age,
+                 peak_cores: peakCores, footprint: footprint)
     }
 
-    func admitted(_ queue: [Demand], grants: [Grant] = [], host: HostState? = nil,
-                  externallyHeld: @escaping (Demand, Int?) -> Bool = { _, _ in false }) -> [Admission] {
-        scheduler.admissions(queue: queue, grants: grants, host: host ?? self.host, now: now, externallyHeld: externallyHeld).admitted
+    func decide(_ queue: [rb_demand], grants: [rb_grant] = [], host state: rb_host_state = host(),
+                held: ((rb_demand, Int32) -> Bool)? = nil) -> Decision {
+        var policy = self.policy
+        var state = state
+        var outcomes = [rb_outcome](repeating: rb_outcome(), count: queue.count)
+        let box = held.map(HeldBox.init)
+        let context = box.map { Unmanaged.passUnretained($0).toOpaque() }
+        let callback: rb_held_function? = held == nil ? nil : { context, demand, slot in
+            Unmanaged<HeldBox>.fromOpaque(context!).takeUnretainedValue().held(demand!.pointee, slot)
+        }
+        withExtendedLifetime(box) {
+            rb_admissions(&policy, queue, queue.count, grants, grants.count, &state, now, callback, context, &outcomes)
+        }
+        var order = [Int](repeating: 0, count: queue.count)
+        rb_order(queue, queue.count, &order)
+        var decision = Decision()
+        for index in order {
+            let outcome = outcomes[index]
+            let id = queue[index].id
+            if outcome.admitted {
+                decision.admitted.append(Admit(id: id, slot: outcome.slot))
+                continue
+            }
+            switch outcome.wait.kind {
+            case RB_WAIT_NAME_HELD: decision.waiting[id] = .nameHeld
+            case RB_WAIT_SLOTS_FULL: decision.waiting[id] = .slotsFull
+            case RB_WAIT_BUDGET: decision.waiting[id] = .budget(reasonText(outcome.wait))
+            case RB_WAIT_BEHIND: decision.waiting[id] = .behind(outcome.wait.behind)
+            case RB_WAIT_EXTERNALLY_HELD: decision.waiting[id] = .externallyHeld
+            default: break
+            }
+        }
+        return decision
+    }
+
+    func admitted(_ queue: [rb_demand], grants: [rb_grant] = [], host state: rb_host_state = host()) -> [Admit] {
+        decide(queue, grants: grants, host: state).admitted
     }
 
     @Test func admitsTheFirstBudgetedDemandWhateverTheHostState() {
-        let strained = HostState(capacity: 12, idleCores: 0, availableMemory: 0, memoryPressure: .critical, thermal: .trapping)
-        #expect(admitted([demand(1, weight: 50, memory: 1e12)], host: strained) == [.admit(id: 1, slot: nil)])
+        let strained = host(idle: 0, memory: 0, pressure: RB_PRESSURE_CRITICAL, thermal: RB_THERMAL_TRAPPING)
+        #expect(admitted([demand(1, weight: 50, memory: 1e12)], host: strained) == [Admit(id: 1, slot: -1)])
     }
 
     @Test func admitsHeavyDemandsUpToTheBaseBeforeAnyCPUSample() {
-        let result = scheduler.admissions(queue: (1...3).map { demand($0) }, grants: [], host: host, now: now)
-        #expect(result.admitted == [.admit(id: 1, slot: nil), .admit(id: 2, slot: nil)])
+        let result = decide((1...3).map { demand($0) })
+        #expect(result.admitted == [Admit(id: 1, slot: -1), Admit(id: 2, slot: -1)])
         #expect(result.waiting[3] == .budget("waiting for the first CPU sample"))
     }
 
     @Test func burstsPastTheBaseWhileIdleCoresCoverTheDemand() {
         let grants = [grant(1), grant(2)]
-        #expect(admitted([demand(3)], grants: grants, host: HostState(capacity: 12, idleCores: 7)) == [.admit(id: 3, slot: nil)])
-        #expect(admitted([demand(3)], grants: grants, host: HostState(capacity: 12, idleCores: 5)) == [])
+        #expect(admitted([demand(3)], grants: grants, host: host(idle: 7)) == [Admit(id: 3, slot: -1)])
+        #expect(admitted([demand(3)], grants: grants, host: host(idle: 5)) == [])
     }
 
     @Test func countsRecentGrantsAsBusyUntilTheSamplesShowThem() {
         let grants = [grant(1), grant(2), grant(3, age: 2)]
-        #expect(admitted([demand(4)], grants: grants, host: HostState(capacity: 12, idleCores: 10)) == [])
-        #expect(admitted([demand(4)], grants: grants, host: HostState(capacity: 12, idleCores: 13)) == [.admit(id: 4, slot: nil)])
+        #expect(admitted([demand(4)], grants: grants, host: host(idle: 10)) == [])
+        #expect(admitted([demand(4)], grants: grants, host: host(idle: 13)) == [Admit(id: 4, slot: -1)])
+    }
+
+    @Test func endsTheRampOnceTheGrantsOwnSamplesShowItsLoad() {
+        let quiet = [grant(1), grant(2), grant(3, age: 2, peakCores: 1)]
+        let loaded = [grant(1), grant(2), grant(3, age: 2, peakCores: 4)]
+        #expect(admitted([demand(4)], grants: quiet, host: host(idle: 10)) == [])
+        #expect(admitted([demand(4)], grants: loaded, host: host(idle: 10)) == [Admit(id: 4, slot: -1)])
     }
 
     @Test func neverCommitsMoreThanTheBurstCeiling() {
-        let grants = (1...4).map { grant($0) }
-        #expect(admitted([demand(5)], grants: grants, host: HostState(capacity: 12, idleCores: 12)) == [])
+        #expect(admitted([demand(5)], grants: (1...4).map { grant($0) }, host: host(idle: 12)) == [])
     }
 
     @Test func elevatedMemoryPressureOrSwappingKeepsToTheBase() {
         let grants = [grant(1), grant(2)]
-        #expect(admitted([demand(3)], grants: grants, host: HostState(capacity: 12, idleCores: 12, memoryPressure: .warning)) == [])
-        #expect(admitted([demand(3)], grants: grants, host: HostState(capacity: 12, idleCores: 12, swapping: true)) == [])
-        #expect(admitted([demand(2)], grants: [grant(1)], host: HostState(capacity: 12, memoryPressure: .warning)) == [.admit(id: 2, slot: nil)])
+        #expect(admitted([demand(3)], grants: grants, host: host(idle: 12, pressure: RB_PRESSURE_WARNING)) == [])
+        #expect(admitted([demand(3)], grants: grants, host: host(idle: 12, swapping: true)) == [])
+        #expect(admitted([demand(2)], grants: [grant(1)], host: host(pressure: RB_PRESSURE_WARNING)) == [Admit(id: 2, slot: -1)])
     }
 
     @Test func criticalMemoryPressureRunsOneBudgetedConsumerAtATime() {
-        let critical = HostState(capacity: 12, idleCores: 12, memoryPressure: .critical)
-        #expect(admitted([demand(2, weight: 1)], grants: [grant(1)], host: critical) == [])
+        #expect(admitted([demand(2, weight: 1)], grants: [grant(1)], host: host(idle: 12, pressure: RB_PRESSURE_CRITICAL)) == [])
     }
 
-    @Test func waitsForMemoryTheRunningDemandsHaveNotTakenYet() {
-        let gib = 1_073_741_824.0
-        let grants = [Grant(id: 1, key: "build", kind: .shared, weight: 6, memory: 4 * gib, grantedAt: now - 1)]
-        let host = HostState(capacity: 12, availableMemory: 7 * gib)
-        #expect(admitted([demand(2, memory: 4 * gib)], grants: grants, host: host) == [])
-        let settled = [Grant(id: 1, key: "build", kind: .shared, weight: 6, memory: 4 * gib, grantedAt: now - 60)]
-        #expect(admitted([demand(2, memory: 4 * gib)], grants: settled, host: host) == [.admit(id: 2, slot: nil)])
+    @Test func waitsForMemoryRunningCommandsHaveNotTakenYet() {
+        let state = host(memory: 7 * gib)
+        let next = demand(2, memory: 4 * gib)
+        #expect(admitted([next], grants: [grant(1, memory: 4 * gib)], host: state) == [])
+        #expect(admitted([next], grants: [grant(1, memory: 4 * gib, footprint: 0.5 * gib)], host: state) == [])
+        #expect(admitted([next], grants: [grant(1, memory: 4 * gib, footprint: 1 * gib)], host: state) == [Admit(id: 2, slot: -1)])
+        #expect(admitted([next], grants: [grant(1, memory: 4 * gib, footprint: 6 * gib)], host: state) == [Admit(id: 2, slot: -1)])
     }
 
     @Test func heavyThermalPressureKeepsToTheBaseAndThrottlingSerializes() {
-        let hot = HostState(capacity: 12, idleCores: 12, thermal: .heavy)
-        #expect(admitted([demand(2)], grants: [grant(1)], host: hot) == [.admit(id: 2, slot: nil)])
+        let hot = host(idle: 12, thermal: RB_THERMAL_HEAVY)
+        #expect(admitted([demand(2)], grants: [grant(1)], host: hot) == [Admit(id: 2, slot: -1)])
         #expect(admitted([demand(3)], grants: [grant(1), grant(2)], host: hot) == [])
-        #expect(admitted([demand(2, weight: 1)], grants: [grant(1, weight: 1)], host: HostState(capacity: 12, thermal: .trapping)) == [])
+        #expect(admitted([demand(2, weight: 1)], grants: [grant(1, weight: 1)], host: host(thermal: RB_THERMAL_TRAPPING)) == [])
     }
 
     @Test func keepsExclusiveNamesExclusiveWithoutBlockingOthers() {
-        let result = scheduler.admissions(queue: [demand(2, key: "sim-A", kind: .exclusive, weight: 0),
-                                                  demand(3, key: "sim-B", kind: .exclusive, weight: 0)],
-                                          grants: [grant(1, key: "sim-A", kind: .exclusive, weight: 0)], host: host, now: now)
-        #expect(result.admitted == [.admit(id: 3, slot: nil)])
+        let result = decide([demand(2, key: "sim-A", kind: RB_EXCLUSIVE, weight: 0), demand(3, key: "sim-B", kind: RB_EXCLUSIVE, weight: 0)],
+                            grants: [grant(1, key: "sim-A", kind: RB_EXCLUSIVE, weight: 0)])
+        #expect(result.admitted == [Admit(id: 3, slot: -1)])
         #expect(result.waiting[2] == .nameHeld)
     }
 
     @Test func handsOutNumberedSlotsUpToTheirCount() {
-        let queue = (1...3).map { demand($0, key: "test", kind: .slots(2), weight: 0) }
-        let result = scheduler.admissions(queue: queue, grants: [], host: host, now: now)
-        #expect(result.admitted == [.admit(id: 1, slot: 0), .admit(id: 2, slot: 1)])
+        let result = decide((1...3).map { demand($0, key: "test", kind: RB_SLOTS, slots: 2, weight: 0) })
+        #expect(result.admitted == [Admit(id: 1, slot: 0), Admit(id: 2, slot: 1)])
         #expect(result.waiting[3] == .slotsFull)
     }
 
     @Test func skipsLockFilesHeldOutsideTheBroker() {
-        let queue = [demand(1, key: "test", kind: .slots(2), weight: 0), demand(2, key: "sim", kind: .exclusive, weight: 0)]
-        let result = scheduler.admissions(queue: queue, grants: [], host: host, now: now) { demand, slot in
-            demand.key == "sim" || slot == 0
-        }
-        #expect(result.admitted == [.admit(id: 1, slot: 1)])
+        let queue = [demand(1, key: "test", kind: RB_SLOTS, slots: 2, weight: 0), demand(2, key: "sim", kind: RB_EXCLUSIVE, weight: 0)]
+        let result = decide(queue) { demand, slot in String(cString: demand.key) == "sim" || slot == 0 }
+        #expect(result.admitted == [Admit(id: 1, slot: 1)])
         #expect(result.waiting[2] == .externallyHeld)
     }
 
     @Test func admitsHighPriorityDemandsFirst() {
-        let queue = [demand(1), demand(2), demand(3, priority: 1)]
-        #expect(admitted(queue, grants: [grant(9)]) == [.admit(id: 3, slot: nil)])
+        #expect(admitted([demand(1), demand(2), demand(3, priority: 1)], grants: [grant(9)]) == [Admit(id: 3, slot: -1)])
     }
 
     @Test func keepsEqualOrHeavierDemandsInArrivalOrderButLetsLighterOnesBackfill() {
         let queue = [demand(2), demand(3), demand(4, weight: 2), demand(5, weight: 0)]
-        let result = scheduler.admissions(queue: queue, grants: [grant(1, weight: 8)], host: HostState(capacity: 12, idleCores: 0), now: now)
-        #expect(result.admitted == [.admit(id: 4, slot: nil), .admit(id: 5, slot: nil)])
+        let result = decide(queue, grants: [grant(1, weight: 8)], host: host(idle: 0))
+        #expect(result.admitted == [Admit(id: 4, slot: -1), Admit(id: 5, slot: -1)])
         #expect(result.waiting[2] == .budget("0.0 cores are idle, it needs 6.0"))
         #expect(result.waiting[3] == .behind(2))
     }
 
     @Test func stopsBackfillBehindAHighPriorityOrLongWaitingDemand() {
-        let busy = HostState(capacity: 12, idleCores: 0)
-        let tests = [demand(3, key: "test", kind: .slots(2), weight: 2)]
+        let busy = host(idle: 0)
+        let tests = [demand(3, key: "test", kind: RB_SLOTS, slots: 2, weight: 2)]
         #expect(admitted([demand(2, priority: 1)] + tests, grants: [grant(1, weight: 8)], host: busy) == [])
         #expect(admitted([demand(2, waited: 61)] + tests, grants: [grant(1, weight: 8)], host: busy) == [])
-        #expect(admitted([demand(2, waited: 10)] + tests, grants: [grant(1, weight: 8)], host: busy) == [.admit(id: 3, slot: 0)])
-    }
-
-    @Test func countsFreePagesOnceWithTheirSpeculativeShare() {
-        var stats = vm_statistics64()
-        stats.free_count = 100
-        stats.speculative_count = 40
-        stats.inactive_count = 50
-        stats.purgeable_count = 30
-        #expect(HostMonitor.availableMemory(stats, pageSize: 16384) == 150 * 16384)
+        #expect(admitted([demand(2, waited: 10)] + tests, grants: [grant(1, weight: 8)], host: busy) == [Admit(id: 3, slot: 0)])
     }
 
     @Test func lightDemandsIgnoreTheBudget() {
-        let strained = HostState(capacity: 12, idleCores: 0, memoryPressure: .critical)
-        #expect(admitted([demand(2, key: "sim", kind: .exclusive, weight: 0)], grants: [grant(1, weight: 24)], host: strained)
-            == [.admit(id: 2, slot: nil)])
+        let strained = host(idle: 0, pressure: RB_PRESSURE_CRITICAL)
+        #expect(admitted([demand(2, key: "sim", kind: RB_EXCLUSIVE, weight: 0)], grants: [grant(1, weight: 24)], host: strained)
+            == [Admit(id: 2, slot: -1)])
     }
 
     @Test func namedWeightsScaleWithCapacity() {
-        #expect(Weights.cores("heavy", capacity: 12) == 6)
-        #expect(Weights.cores("medium", capacity: 12) == 2)
-        #expect(Weights.cores("light", capacity: 12) == 0)
-        #expect(Weights.cores("3.5", capacity: 12) == 3.5)
-        #expect(Weights.cores("lots", capacity: 12) == nil)
-        #expect(Weights.cores("1e20", capacity: 12) == nil)
-        #expect(Weights.memory(weight: 6, capacity: 12) == 4 * 1_073_741_824)
+        func cores(_ label: String) -> Double? {
+            var value = 0.0
+            return rb_weight_cores(label, 18, &value) ? value : nil
+        }
+        #expect(cores("heavy") == 9)
+        #expect(cores("medium") == 3)
+        #expect(cores("light") == 0)
+        #expect(cores("3.5") == 3.5)
+        #expect(cores("lots") == nil)
+        #expect(cores("1e20") == nil)
+        #expect(rb_weight_memory(9, 18) == 4 * gib)
     }
 }

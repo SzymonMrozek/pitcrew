@@ -20,8 +20,9 @@ A per-user service that hands out named resources and a share of the host:
   lease.
 - **Broker** (`serve`): one serial dispatch queue. Read sources for the
   listener and each connection, an `EVFILT_PROC` source per running command,
-  a memory pressure source, and a one-second timer that samples the CPU and
-  reschedules while anything waits or runs.
+  a memory pressure source, and a one-second timer that samples each CPU and
+  each running command's process group, then reschedules while anything waits
+  or runs.
 - **LaunchAgent**: launchd owns the socket and starts the broker on demand
   (`launch_activate_socket`). Clients connect before the broker exists, during
   an upgrade, or after a crash; launchd queues them.
@@ -53,36 +54,61 @@ A per-user service that hands out named resources and a share of the host:
    swapping and heavy thermal pressure only take away the burst.
 6. **New grants count as busy until the samples see them.** A build takes
    seconds to ramp up; without discounting recent grants, one idle sample
-   would admit a stampede.
-7. **Equal or heavier waiters keep their order.** Lighter ones may pass a
+   would admit a stampede. A grant stops counting once its own processes
+   have used half its weight, or after 15 seconds. Measured cores count at
+   the lowest level's weight, because the broker can't tell which level ran
+   them.
+7. **Running commands keep the memory they're expected to take.** A grant
+   reserves what its name took at most in its last five runs, less what its
+   processes already use, so a build that hasn't reached its peak yet
+   still holds the rest.
+8. **Equal or heavier waiters keep their order.** Lighter ones may pass a
    refused waiter (a test run past a build that needs more idle cores), but
    not one with high priority or one that has waited a minute, so a stream of
    light work can't starve a merge or a heavy build.
-8. **`stop` only stops its own directory's runs.** An agent can end its stale
+9. **`stop` only stops its own directory's runs.** An agent can end its stale
    build; it can't end another worktree's.
-9. **Signals reach the whole run.** Commands start in their own session;
+10. **Signals reach the whole run.** Commands start in their own session;
    SIGINT and SIGTERM go to the process group, and survivors get SIGKILL after
    a grace period. The resource stays held until all of them are gone.
-10. **A command runs only once the broker tracks it.** The client spawns it
+11. **A command runs only once the broker tracks it.** The client spawns it
    suspended, reports its PID, and sends SIGCONT after the broker
    acknowledges. Otherwise a client killed in between would leave a running
-   build the broker has never seen.
+   build the broker has never seen. Without an acknowledgement it reclaims the
+   grant on a new connection, and if no broker confirms, it kills the
+   suspended command and exits 75.
 
 ## Incidental choices
 
-- **Swift without Foundation.** Foundation roughly doubles a small binary's
-  launch time, and every build and test pays the client's launch. Dispatch,
-  `posix_spawn`, `sysctl` and Mach host statistics cover everything; a small C
-  target exposes `launch_activate_socket`, `notify` and `_NSGetExecutablePath`.
+- **C on libSystem.** Everything the broker observes and manages is a C
+  interface: kqueue, libdispatch, libproc, Mach host and processor
+  statistics, `sysctl`, `notify`, `launch_activate_socket` and `posix_spawn`.
+  C reaches them without a runtime or bridging, starts as fast as
+  `/usr/bin/true`, and builds with `make` and the Command Line Tools. Tests
+  stay in Swift Testing, which builds the same sources as a SwiftPM C target.
+- **Levels from the kernel, not from names.** `hw.perflevelN` reports each
+  core level with its name and size; only a level named Efficiency counts
+  half. The kernel numbers CPUs from the slowest level up, which
+  `host_processor_info` relies on to attribute idle time to a level; the
+  tests check that numbering against the device tree's cluster types.
+- **Commands keep the caller's QoS.** Starting budgeted commands at
+  `utility` (`posix_spawnattr_set_qos_class_np`) was meant to leave the fast
+  cores to Xcode and the terminal. Measured, it made six synthetic builds take
+  3.4 times as long (86.7 s against 25.7 s, then 103.5 s against 30.6 s),
+  slower than one exclusive lock: utility threads drop from priority 31 to 20,
+  lose every core to other sessions' default-QoS work, and lean on the slower
+  cluster. `user-initiated` runs at 31 like the default and changes nothing.
 - **A Unix socket with netstring frames, not XPC.** Clients are short-lived
   command-line processes; a socket gives them a connect-or-fallback decision,
   peer PIDs (`LOCAL_PEERPID`), and works under launchd socket activation and in
   tests without a bundle or a registered Mach service.
-- **Weights in cores, memory derived from weight.** Named weights are shares of
-  capacity so the same wrapper fits different Macs. Per-command memory
-  estimates would be more precise and much harder to keep honest.
-- **The numbers.** Base 1x and burst 2x capacity, a 15 s ramp, 4 GiB per heavy
-  build, 256 MiB of swap growth per minute. Tune them to your builds.
+- **Weights in cores, memory measured.** Named weights are shares of capacity
+  so the same wrapper fits different Macs. Memory starts as 4 GiB per heavy
+  weight and becomes each name's measured peak footprint once it has run,
+  kept in `<socket>.profiles` across restarts.
+- **The numbers.** Base 1x and burst 2x capacity, a 15 s ramp at most, five
+  remembered peaks, 256 MiB of swap growth per minute. Tune them to your
+  builds.
 
 ## Pitfalls
 
@@ -115,3 +141,23 @@ A per-user service that hands out named resources and a share of the host:
 - **Load average is the wrong signal.** It lags by a minute and counts threads
   blocked on I/O. CPU tick deltas over one second track what a new build would
   actually get.
+- **`proc_pid_rusage` CPU times are Mach ticks, not nanoseconds.** On Apple
+  silicon a tick is 125/3 ns; convert with `mach_timebase_info`, or every
+  measured load reads about 42 times too low.
+- **Build services start their own process group.** `xcodebuild` runs
+  `SWBBuildService`, which runs the compilers, each in a new group, so the
+  command's group alone measured a whole build as 16 MB. Usage covers the
+  group and every descendant of its members.
+- **Compiler jobs often start and exit between samples.** Their CPU time
+  shows up in the parent's reaped-children time (`ri_child_user_time`), which
+  the sample adds, after subtracting what was already counted for a child
+  that disappeared under a parent still in the tree. `exec` resets that
+  counter, which build services don't do.
+- **`status` must not move the sampling baseline.** It samples the host only
+  while nothing is queued or granted; otherwise it reports the timer's last
+  sample, so admission always compares host and holder CPU over the same
+  second.
+- **A process group changes between samples.** Members exit and new ones
+  start. Usage is the delta per PID, and a PID seen for the first time counts
+  all its CPU time only if it started after the previous sample, so a reused
+  PID or an old process joining the group can't add a spike.
