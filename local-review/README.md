@@ -519,11 +519,14 @@ output stay on the page and in `review --queue`.
   approval with `--merge-request <id>` after `merge.pickup-timeout` seconds
   (600 by default, 0 waits forever) moves to **Needs attention**, and the queue
   continues. Resuming keeps its position.
-- **Batches.** With `[merge.batch] max` above 1, the approval taking its turn
-  stacks the approvals waiting behind it onto the target in queue order with
-  `git merge-tree`, up to `max` and stopping at the first conflict. When at
-  least two stack, `command` validates the stacked commit once (`{commit}`,
-  `{target}`) while the queue shows **Validating batch**. Each member then
+- **Batches.** With `[merge.batch] max` above 1, an execution that holds its
+  turn, after its prepare checks and final commit, stacks the approvals
+  waiting behind it onto that prepared commit in queue order with
+  `git merge-tree`, up to `max` and stopping at the first conflict. Approvals
+  that arrive while the agent prepares therefore join, and the first member's
+  tree is exactly the one it merges. When at least two stack, `command`
+  validates the stacked commit once (`{commit}`, `{target}`) while the queue
+  shows **Validating batch**. Each member then
   merges as usual; when the batch passed and a member's final commit has the
   exact tree validated for its position, the merge command runs with `env`
   added (`{batch}` is the batch ID), for example to skip a test suite the batch

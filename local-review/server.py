@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.22.0'
+RELEASE = '0.23.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -587,7 +587,7 @@ def queue_requests(store):
 
 
 @contextmanager
-def queue_slot(store, request_id, wait=False, conversation=None, waiting=None, claim=None):
+def queue_slot(store, request_id, wait=False, conversation=None, waiting=None):
     """Reserve preparation through cleanup, before launching any expensive work; call waiting while queued."""
     owner_path = store / 'queue-owner.json'
     owner = read_json(owner_path, {})
@@ -620,7 +620,7 @@ def queue_slot(store, request_id, wait=False, conversation=None, waiting=None, c
             if waiting:
                 waiting()
             time.sleep(.5)
-        write_json(owner_path, {'id': request_id, 'pid': os.getpid(), 'conversation': conversation, **(claim or {})})
+        write_json(owner_path, {'id': request_id, 'pid': os.getpid(), 'conversation': conversation})
         try:
             yield
         finally:
@@ -663,18 +663,11 @@ def next_while_merging(store, request_id):
     return len(active) > 1 and active[1]['id'] == request_id and active[0]['status'] == 'working'
 
 
-def update_queue_owner(store, request_id, **fields):
-    path = store / 'queue-owner.json'
-    owner = read_json(path, {})
-    if owner.get('id') == request_id:
-        write_json(path, {**owner, **fields})
-
-
 def wait_for_queue_turn(store, request_id, poll=1.0):
-    """Block an execution prepared early until its delivery process owns the queue and finished any batch."""
+    """Block an execution prepared early until its delivery process owns the queue."""
     while True:
         owner = read_json(store / 'queue-owner.json', {})
-        if owner.get('id') == request_id and process_alive(owner.get('pid')) and not owner.get('batching'):
+        if owner.get('id') == request_id and process_alive(owner.get('pid')):
             return
         request = next((r for r in queue_requests(store) if r['id'] == request_id), None)
         if request and request['status'] in ('pending', 'blocked') and not process_alive(request.get('workerPid')):
@@ -715,15 +708,22 @@ def batch_for(store, request_id):
             yield batch
 
 
-def validate_batch(store, root, config, leader_id):
-    """Validate the leader and the approvals waiting behind it as one stacked commit; record which trees passed."""
+def validating_batch(store, request_id):
+    return any(batch['status'] == 'validating' and batch['members'][0]['id'] == request_id for batch in batch_for(store, request_id))
+
+
+def validate_batch(store, root, config, leader_id, leader=None):
+    """Validate the leader and the approvals waiting behind it as one stacked commit; record which trees passed.
+
+    leader replaces the leader's approved snapshot with its prepared commit ({snapshotCommit, snapshotBase}),
+    so the batch validates exactly the tree the leader is about to merge."""
     settings = config['merge']['batch']
     if settings['max'] < 2 or any(batch_for(store, leader_id)):
         return None
     queue = active_requests(store)
     if not queue or queue[0]['id'] != leader_id:
         return None
-    waiting = [queue[0]]
+    waiting = [{**queue[0], **(leader or {})}]
     for request in queue[1:]:
         if request['status'] != 'pending' or any(batch_for(store, request['id'])):
             break
@@ -867,10 +867,12 @@ def merge_queue(store):
     for request in queue_requests(store):
         active = request['status'] in ('pending', 'working')
         phase = 'waiting' if active else request['status']
-        if active and ((owner.get('id') == request['id'] and process_alive(owner.get('pid')))
+        if active and validating_batch(store, request['id']):
+            phase = 'batching'
+        elif active and ((owner.get('id') == request['id'] and process_alive(owner.get('pid')))
                        or request['status'] == 'working' or (request.get('delivery') == 'started' and not request.get('workerPid'))
                        or request.get('deliveredEarly')):
-            phase = 'merging' if request['status'] == 'working' else 'batching' if owner.get('batching') and owner.get('id') == request['id'] else 'preparing'
+            phase = 'merging' if request['status'] == 'working' else 'preparing'
         entries.append({key: request.get(key) for key in ('id', 'branch', 'target', 'repo', 'requestedAt', 'finishedAt',
                         'title', 'sessionId', 'snapshotRef', 'snapshotCommit', 'snapshotBase', 'changedPaths')} |
                        {'status': request['status'], 'phase': phase, 'provider': request.get('agent', {}).get('provider'),
@@ -3413,6 +3415,15 @@ class Review:
             write_json(Path(request['path']), request)
             return {key: request[key] for key in ('id', 'status', 'mergePid', 'executionLog')}
 
+    def validate_merge_batch(self, request_id):
+        """With the prepared commit frozen and the queue turn held, validate it once together with the approvals waiting behind it."""
+        head = self.git('rev-parse', 'HEAD').strip()
+        batch = validate_batch(self.store, repository_root(self.store), self.config, request_id,
+                               leader={'snapshotCommit': head, 'snapshotBase': self.target_head})
+        if batch:
+            others = ', '.join(member['branch'] for member in batch['members'][1:])
+            self.log_merge(f'Merge batch {batch["id"]} with {others} {batch["status"]}; its log is {batch["log"]}\n')
+
     def execute_merge_request(self, request_id, title, description, wait=False):
         with self.merge_request_lock():
             request = self.recover_interrupted_merge(self.merge_request())
@@ -3423,7 +3434,7 @@ class Review:
                 write_json(Path(request['path']), request)
         if wait:
             owner = read_json(self.store / 'queue-owner.json', {})
-            if owner.get('id') != request_id or owner.get('batching'):
+            if owner.get('id') != request_id:
                 self.update_request(request_id, summary='Prepared. The execution waits for this request\'s merge queue turn.')
             wait_for_queue_turn(self.store, request_id)
         with queue_slot(self.store, request_id):
@@ -3553,6 +3564,8 @@ class Review:
             if self.git('rev-parse', self.target).strip() != self.target_head:
                 raise ValueError('Target moved during validation. Rebase, validate and retry the same request.')
             request_id = getattr(self, 'merge_request_id', None)
+            if request_id and self.config['merge']['batch']['max'] > 1:
+                self.validate_merge_batch(request_id)
             batch_id, env = validated_batch_env(self.store, self.config, request_id, self.git('rev-parse', 'HEAD^{tree}').strip()) if request_id else (None, {})
             if batch_id:
                 self.log_merge(f'Merge batch {batch_id} validated this exact tree; merging with {", ".join(sorted(env)) or "no extra environment"}.\n')

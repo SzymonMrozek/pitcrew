@@ -13,8 +13,8 @@ import uuid
 
 import threading
 
-from server import (AGENT_LABELS, ANTIGRAVITY_DATA_DIR, ORIGIN_PROVIDERS, clean_env, early_prompt, env_prefix, load_config,
-                    next_while_merging, process_alive, queue_slot, read_json, update_queue_owner, validate_batch, write_json)
+from server import (AGENT_LABELS, ANTIGRAVITY_DATA_DIR, ORIGIN_PROVIDERS, clean_env, early_prompt, env_prefix,
+                    next_while_merging, process_alive, queue_slot, read_json, write_json)
 
 CLAUDE_TOOLS = ('Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash')
 # These conversations take the message and reply on their own; delivery confirms receipt, not the reply.
@@ -99,13 +99,9 @@ def deliver(path):
         early[0].start()
 
     conversation = request.get('agent') if request.get('deliveryMode') == 'conversation' else None
-    batching = batches(request)
     try:
-        # Claimed with the turn, so no execution starts between taking the queue and validating the batch.
         with queue_slot(path.parent, request['id'], wait=True, conversation=conversation,
-                        waiting=deliver_early if conversation else None, claim={'batching': True} if batching else None):
-            if batching:
-                run_batch(path, request, batching)
+                        waiting=deliver_early if conversation else None):
             if early:
                 early[0].join()
                 hold_until_finished(path)
@@ -113,25 +109,6 @@ def deliver(path):
             deliver_reserved(path)
     except ValueError:
         return  # A withdrawn approval leaves the queue without launching an agent.
-
-
-def batches(request):
-    """The repository configuration when it batches approvals, else None."""
-    try:
-        config = load_config(request['mergeRoot'], strict=False)
-    except (OSError, ValueError):
-        return None
-    return config if config['merge']['batch']['max'] > 1 else None
-
-
-def run_batch(path, request, config):
-    """Validate this approval together with those waiting behind it before its agent starts."""
-    try:
-        validate_batch(path.parent, request['mergeRoot'], config, request['id'])
-    except Exception as error:
-        print(f'Merge batch validation failed to run: {error}', file=sys.stderr, flush=True)
-    finally:
-        update_queue_owner(path.parent, request['id'], batching=False)
 
 
 def hold_until_finished(path):

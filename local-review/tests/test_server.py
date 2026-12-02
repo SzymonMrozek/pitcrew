@@ -2550,10 +2550,7 @@ if '--output-last-message' in sys.argv:
             waiter.start()
             time.sleep(.3)
             self.assertFalse(started)
-        m.write_json(self.review.store / 'queue-owner.json', {'id': second['id'], 'pid': os.getpid(), 'batching': True})
-        time.sleep(.3)
-        self.assertFalse(started, 'Execution waits for the batch validation of its turn')
-        m.update_queue_owner(self.review.store, second['id'], batching=False)
+        m.write_json(self.review.store / 'queue-owner.json', {'id': second['id'], 'pid': os.getpid()})
         waiter.join(timeout=5)
         self.assertEqual(started, [True])
         exited = subprocess.Popen([sys.executable, '-c', 'pass'])
@@ -2623,27 +2620,62 @@ if '--output-last-message' in sys.argv:
         self.assertEqual(self.git('rev-parse', 'HEAD^'), advanced)
         self.assertEqual(self.review.target_head, advanced)
 
-    def test_delivery_validates_a_batch_before_the_leader_starts(self):
-        first = self.review.request_merge(self.review.approval_revision(), '', '')
-        _, second = self.queued_batch(('unused.txt', '\n'), ('b.txt', 'b\n'))
-        m.write_json(Path(second['path']), {**second, 'requestedAt': '9999-01-01T00:00:00+00:00', 'target': 'main'})
-        (self.review.store / 'session-0-merge-request.json').unlink()
-        marker = self.root / '.git' / 'batch-ran'
-        settings = self.root / '.git' / 'review.toml'
-        owner = self.review.store / 'queue-owner.json'
-        settings.write_text(f'[merge.batch]\nmax = 2\ncommand = ["sh", "-c", "cat {owner} > {marker}.owner; echo {{commit}} > {marker}"]\n')
-        os.environ['LOCAL_REVIEW_CONFIG'] = str(settings)
-        order = []
-        def delivered(path, request, *args):
-            order.append(('delivered', marker.exists(), m.read_json(self.review.store / 'queue-owner.json', {}).get('batching')))
-            m.write_json(Path(path), {**m.read_json(Path(path), {}), 'status': 'merged'})
-        with patch('agent.deliver_merge_conversation', side_effect=delivered):
-            deliver(first['path'])
-        self.assertEqual(order, [('delivered', True, False)])
-        batch = next(m.batch_for(self.review.store, first['id']))
-        self.assertEqual((batch['status'], [member['id'] for member in batch['members']]), ('passed', [first['id'], second['id']]))
-        self.assertEqual(marker.read_text().strip(), batch['commit'])
-        self.assertTrue(json.loads(Path(f'{marker}.owner').read_text())['batching'], 'Executions wait while the batch validates')
+    def test_execution_validates_its_prepared_commit_with_the_approvals_waiting_behind_it(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        (follower,) = self.queued_batch(('b.txt', 'b\n'))
+        m.write_json(Path(follower['path']), {**follower, 'requestedAt': '9999-01-01T00:00:00+00:00'})
+        record = self.root / '.git' / 'validated'
+        self.review.merge_request_id = request['id']
+        self.review.config = self.batch_config(['sh', '-c', f'git ls-tree --name-only {{commit}} > {record}'])
+        self.review.config['merge']['command'] = ['wt', 'merge', '{target}']
+        phases = []
+        calls = []
+        def command(args, **kwargs):
+            calls.append((args, kwargs.get('env')))
+            if args[0] == 'git':
+                self.git(*args[1:])
+        real_validate, real_run = m.validate_batch, subprocess.run
+        def validate(*args, **kwargs):
+            def observe(*command, **options):
+                if 'batch' in (options.get('stdout') and Path(options['stdout'].name).parent.name or ''):
+                    phases.append(next(e['phase'] for e in m.merge_queue(self.review.store)['pending'] if e['id'] == request['id']))
+                return real_run(*command, **options)
+            with patch.object(m.subprocess, 'run', side_effect=observe):
+                return real_validate(*args, **kwargs)
+        with patch.object(self.review, 'command', side_effect=command), patch.object(m, 'validate_batch', side_effect=validate):
+            self.review.start_merge(self.review.revision, 'fix(test): batched', 'Validated with the queue.')
+            for _ in range(200):
+                if self.review.job['status'] != 'running':
+                    break
+                time.sleep(.05)
+        self.assertEqual(self.review.job['status'], 'merged', self.review.job)
+        batch = next(m.batch_for(self.review.store, request['id']))
+        self.assertEqual((batch['status'], [member['id'] for member in batch['members']]), ('passed', [request['id'], follower['id']]))
+        self.assertEqual(batch['members'][0]['tree'], self.git('rev-parse', 'HEAD^{tree}'), 'The batch validates the prepared commit, not the approved snapshot')
+        self.assertIn('b.txt', record.read_text())
+        self.assertIn('batching', phases, 'The queue shows the batch while it validates')
+        self.assertEqual(calls[-1], (['wt', 'merge', 'main'], {'SKIP_TESTS': '1', 'BATCH': batch['id']}))
+        self.assertIn(f'Merge batch {batch["id"]} with feature-0 passed', self.review.job['log'])
+
+    def test_execution_without_waiting_approvals_merges_without_a_batch(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        self.review.merge_request_id = request['id']
+        self.review.config = self.batch_config(['false', '{commit}'])
+        self.review.config['merge']['command'] = ['wt', 'merge', '{target}']
+        calls = []
+        def command(args, **kwargs):
+            calls.append((args, kwargs.get('env')))
+            if args[0] == 'git':
+                self.git(*args[1:])
+        with patch.object(self.review, 'command', side_effect=command):
+            self.review.start_merge(self.review.revision, 'fix(test): alone', 'Nothing waits behind it.')
+            for _ in range(200):
+                if self.review.job['status'] != 'running':
+                    break
+                time.sleep(.05)
+        self.assertEqual(self.review.job['status'], 'merged', self.review.job)
+        self.assertEqual(calls[-1], (['wt', 'merge', 'main'], None))
+        self.assertEqual(list(m.batch_for(self.review.store, request['id'])), [])
 
     def test_claude_turn_that_ends_during_execution_keeps_the_queue_until_it_finishes(self):
         with patch.dict(os.environ, {'CLAUDECODE': '1', 'CLAUDE_CODE_SESSION_ID': 'claude-chat'}), patch.object(m.shutil, 'which', return_value='/fake/claude'):
