@@ -321,6 +321,23 @@ test('send to agent reflects blockers, unsent comments and the last delivery', (
   assert.deepEqual([send.hidden, send.disabled], [true, true], 'Saved merge views cannot send');
 });
 
+test('withdraw approval shows while pending and while the leader\'s merge batch validates', () => {
+  const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
+  const render = source.slice(source.indexOf('function renderMergeRequest('), source.indexOf('function agentName('));
+  const box = {hidden: false, children: [], replaceChildren() {this.children = [];}, append(...items) {this.children.push(...items);}};
+  const context = vm.createContext({
+    $: () => box, watchedMerge: null, el: (tag, className, text) => ({tag, className, textContent: text, append() {}, setAttribute() {}}),
+    button: text => ({tag: 'button', textContent: text}), state: {},
+  });
+  vm.runInContext(render, context);
+  const buttons = request => {context.state.mergeRequest = request; context.renderMergeRequest(); return box.children.filter(child => child.tag === 'button').map(child => child.textContent);};
+  assert.deepEqual(buttons({id: 'r', status: 'pending', withdrawable: true, summary: '', prompt: ''}), ['Copy request', 'Withdraw approval']);
+  assert.deepEqual(buttons({id: 'r', status: 'working', withdrawable: true, summary: ''}), ['Withdraw approval'], 'The leader can withdraw while its batch validates');
+  assert.deepEqual(buttons({id: 'r', status: 'working', withdrawable: false, summary: ''}), [], 'Once the merge command can run, withdrawal is gone');
+  context.watchedMerge = 'r';
+  assert.deepEqual(buttons({id: 'r', status: 'working', withdrawable: true, summary: ''}), [], 'Saved merge views cannot withdraw');
+});
+
 test('approve & merge shows the server reason beside the button whenever it is disabled', () => {
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
   const start = source.indexOf('  const requested = state.mergeRequest');

@@ -224,10 +224,11 @@ function renderMergeRequest() {
   if (!watchedMerge && ['pending', 'blocked'].includes(request.status)) {
     if (request.threadId && (!request.agent || request.agent.provider === 'codex')) {const link = el('a', '', 'Open agent chat'); link.href = 'codex://threads/' + encodeURIComponent(request.threadId); box.append(link);}
     box.append(button('Copy request', async () => {await navigator.clipboard.writeText(request.prompt); notice('Copied request. Paste it in the agent chat.');}));
-    if (request.status === 'pending') box.append(button('Withdraw approval', async () => {state = await api('merge/cancel', {id: request.id}); updateChrome();}));
+    if (request.withdrawable) box.append(withdrawButton(request));
     const details = el('details'), prompt = el('textarea'); prompt.readOnly = true; prompt.value = request.prompt; prompt.rows = 4; prompt.setAttribute('aria-label', 'Request for agent'); details.append(el('summary', '', 'Request for agent'), prompt); box.append(details);
-  }
+  } else if (!watchedMerge && request.status === 'working' && request.withdrawable) box.append(withdrawButton(request));
 }
+function withdrawButton(request) {return button('Withdraw approval', async () => {state = await api('merge/cancel', {id: request.id}); updateChrome();});}
 function agentName(agent, fallback = 'Codex') {return {claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity'}[agent?.provider] || fallback;}
 function queuesMessages(agent) {return ['codex', 'antigravity'].includes(agent?.provider);}
 function renderHandoff() {

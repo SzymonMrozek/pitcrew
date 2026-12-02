@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.23.1'
+RELEASE = '0.23.2'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -701,15 +701,46 @@ def stack_batch(root, requests, target, limit):
     return target_head, members
 
 
+def settle_batch(path, batch):
+    """A batch still validating after the execution attempt running it exited: stop its validator, whose result
+    nobody records, and once that is gone record the batch as failed and interrupted."""
+    if batch['status'] != 'validating' or process_alive(batch.get('pid')):
+        return batch
+    # The attempt may have recorded its result just before exiting.
+    batch = read_json(path, None) or batch
+    if batch['status'] != 'validating':
+        return batch
+    if process_alive(batch.get('validatorPid')):
+        try:
+            os.killpg(batch['validatorPid'], signal.SIGTERM)
+        except OSError:
+            pass
+        return batch
+    batch.update(status='failed', interrupted=True, finishedAt=datetime.now(timezone.utc).isoformat())
+    write_json(path, batch)
+    return batch
+
+
 def batch_for(store, request_id):
+    """Batches this approval is a member of; an interrupted batch neither shows as validating nor counts as a result."""
     for path in sorted((store / 'batches').glob('*.json')):
         batch = read_json(path, None)
         if batch and any(member['id'] == request_id for member in batch['members']):
-            yield batch
+            yield settle_batch(path, batch)
+
+
+def batched(store, request_id):
+    """An approval joins one batch that reached a result; an interrupted batch validated nothing."""
+    return any(not batch.get('interrupted') for batch in batch_for(store, request_id))
 
 
 def validating_batch(store, request_id):
     return any(batch['status'] == 'validating' and batch['members'][0]['id'] == request_id for batch in batch_for(store, request_id))
+
+
+def withdrawable(store, request):
+    """Withdrawal stays possible until the merge command can start: while pending, and while the leader's batch validates."""
+    return request['status'] == 'pending' or request['status'] == 'working' and validating_batch(store, request['id'])
 
 
 def validate_batch(store, root, config, leader_id, leader=None):
@@ -718,14 +749,14 @@ def validate_batch(store, root, config, leader_id, leader=None):
     leader replaces the leader's approved snapshot with its prepared commit ({snapshotCommit, snapshotBase}),
     so the batch validates exactly the tree the leader is about to merge."""
     settings = config['merge']['batch']
-    if settings['max'] < 2 or any(batch_for(store, leader_id)):
+    if settings['max'] < 2 or batched(store, leader_id):
         return None
     queue = active_requests(store)
     if not queue or queue[0]['id'] != leader_id:
         return None
     waiting = [{**queue[0], **(leader or {})}]
     for request in queue[1:]:
-        if request['status'] != 'pending' or any(batch_for(store, request['id'])):
+        if request['status'] != 'pending' or batched(store, request['id']):
             break
         waiting.append(request)
     target_head, members = stack_batch(root, waiting, queue[0]['target'], settings['max'])
@@ -737,19 +768,32 @@ def validate_batch(store, root, config, leader_id, leader=None):
     path = store / 'batches' / f'{batch_id}.json'
     log_path = store / 'batches' / f'{batch_id}.log'
     batch = {'id': batch_id, 'status': 'validating', 'target': queue[0]['target'], 'targetHead': target_head, 'commit': tip,
-             'members': members, 'log': str(log_path), 'startedAt': datetime.now(timezone.utc).isoformat()}
+             'members': members, 'log': str(log_path), 'pid': os.getpid(), 'startedAt': datetime.now(timezone.utc).isoformat()}
     write_json(path, batch)
-    command = [arg.replace('{commit}', tip).replace('{target}', batch['target']) for arg in settings['command']]
-    with log_path.open('w') as log:
-        log.write(f'Validating merge batch {batch_id} at {tip}: {", ".join(m["branch"] for m in members)}\n')
-        log.flush()
-        try:
-            status = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT).returncode
-        except Exception as error:
-            log.write(f'{error}\n')
-            status = 1
-    batch.update(status='passed' if status == 0 else 'failed', finishedAt=datetime.now(timezone.utc).isoformat())
-    write_json(path, batch)
+    status = validator = None
+    try:
+        command = [arg.replace('{commit}', tip).replace('{target}', batch['target']) for arg in settings['command']]
+        with log_path.open('w') as log:
+            log.write(f'Validating merge batch {batch_id} at {tip}: {", ".join(m["branch"] for m in members)}\n')
+            log.flush()
+            try:
+                # Its own process group, so a validator left behind by an exited attempt can be stopped as a whole.
+                validator = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                batch['validatorPid'] = validator.pid
+                write_json(path, batch)
+                status = validator.wait()
+            except Exception as error:
+                log.write(f'{error}\n')
+                status = 1
+    finally:
+        if status is None and validator and validator.poll() is None:
+            try:
+                os.killpg(validator.pid, signal.SIGTERM)
+            except OSError:
+                pass
+        batch.update(status='passed' if status == 0 else 'failed', finishedAt=datetime.now(timezone.utc).isoformat(),
+                     **({'interrupted': True} if status is None else {}))
+        write_json(path, batch)
     return batch
 
 
@@ -1783,7 +1827,7 @@ class Review:
                     'threadId': self.session.get('threadId'),
                     'agent': agent,
                     'threadTitle': thread_title(agent) or self.session['mergeDraft'].get('title') or None,
-                    'mergeRequest': self.merge_request(merge_id),
+                    'mergeRequest': (request := self.merge_request(merge_id)) and {**request, 'withdrawable': withdrawable(self.store, request)},
                     'handoff': None if merge_id else self.handoff_state(),
                     'merge': {'revision': self.approval_revision(), 'fileCount': len(self.files), 'unresolved': sum(not c['resolved'] for c in self.session['comments']), 'draft': self.session['mergeDraft']},
                     'dirty': not clean, 'jevAvailable': bool(os.environ.get('JEV_API_KEY')),
@@ -3163,6 +3207,8 @@ class Review:
         if not isinstance(instructions, str) or len(instructions) > 10000:
             raise ValueError('Invalid merge instructions')
         previous = self.merge_request()
+        if previous and previous['status'] == 'cancelled' and process_alive(previous.get('mergePid')):
+            raise ValueError('The withdrawn approval\'s merge attempt is still stopping. Approve again once it ends.')
         if previous and previous['status'] in ('pending', 'working'):
             expected = revision if 'reviewedRevision' in previous else self.revision
             if previous.get('reviewedRevision', previous['revision']) != expected:
@@ -3251,8 +3297,8 @@ class Review:
     def cancel_merge_request(self, request_id):
         with self.merge_request_lock():
             request = self.merge_request()
-            if not request or request['id'] != request_id or request['status'] != 'pending':
-                raise ValueError('Only a pending approval can be withdrawn')
+            if not request or request['id'] != request_id or not withdrawable(self.store, request):
+                raise ValueError('Only a pending approval, or one whose merge batch still validates, can be withdrawn')
             request.update(status='cancelled', summary='Approval withdrawn. The agent must not merge this request.')
             write_json(Path(request['path']), request)
 
@@ -3466,6 +3512,11 @@ class Review:
             time.sleep(.1)
         with self.merge_request_lock():
             request = self.merge_request()
+            if not request or request['id'] != request_id or request['status'] == 'cancelled':
+                if request and request['id'] == request_id:
+                    request.update(preparedRevision=self.revision, mergePid=None)
+                    write_json(Path(request['path']), request)
+                raise ValueError('Approval withdrawn during merge batch validation; the merge stopped before its command ran.')
             request.update(status='merged' if self.job['status'] == 'merged' else 'pending',
                            preparedRevision=self.revision, summary=self.job['log'][-10000:])
             if request['status'] == 'pending':
@@ -3576,6 +3627,11 @@ class Review:
                         [(f['path'], f['fingerprint']) for f in self.capture()[3]] != prepared_files or \
                         self.git('rev-parse', self.target).strip() != self.target_head:
                     raise ValueError('The branch, its files or the target changed during batch validation. Inspect, validate and retry the same request.')
+                # The batch no longer validates, so a withdrawal either landed before this check or is refused after it.
+                with self.merge_request_lock():
+                    approval = self.merge_request()
+                    if not approval or approval['id'] != request_id or approval['status'] not in ('pending', 'working'):
+                        raise ValueError('The approval was withdrawn during batch validation. The merge stopped before its command ran.')
             batch_id, env = validated_batch_env(self.store, self.config, request_id, self.git('rev-parse', 'HEAD^{tree}').strip()) if request_id else (None, {})
             if batch_id:
                 self.log_merge(f'Merge batch {batch_id} validated this exact tree; merging with {", ".join(sorted(env)) or "no extra environment"}.\n')

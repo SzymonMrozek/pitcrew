@@ -237,7 +237,8 @@ def deliver_merge_conversation(path, request, provider, label, cli, update):
     delivered = time.monotonic()
     timeout = request.get('pickupTimeout') or 0
     # Queueing confirms delivery, not completion. The original chat executes the saved request.
-    while (current := read_json(path, None)) and current['status'] in ('pending', 'working'):
+    # A withdrawal can land while the detached execution still validates its batch; the queue stays held until it exits.
+    while (current := read_json(path, None)) and (current['status'] in ('pending', 'working') or process_alive(current.get('mergePid'))):
         if timeout and time.monotonic() - delivered > timeout and not current.get('pickedUpAt') and not current.get('mergePid'):
             minutes = round(timeout / 60)
             if update(lambda latest: not latest.get('pickedUpAt') and not latest.get('mergePid'), status='blocked',

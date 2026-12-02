@@ -49,7 +49,9 @@ Keep these, whatever your stack.
    the merge checks run, after staging and after committing. Any drift stops
    the attempt. Files can change while a long validation runs.
 3. **A withdrawn approval never merges.** Every attempt rereads the request
-   status under a lock before touching the index.
+   status under a lock before touching the index, and again before the merge
+   command after a batch, because the leader can withdraw while its batch
+   validates.
 4. **The queue lock is held from validation through cleanup.** It isn't just
    held around the merge. Testing against a target that's about to move is
    wasted work. Waiting runs nothing, with one exception: the approval next in
@@ -62,7 +64,12 @@ Keep these, whatever your stack.
    on its prepared commit, not when the turn is taken: approvals that arrive
    during preparation join, and the first member always matches. A batch is
    only an optimization: one that cannot run leaves full validation, and the
-   leader rechecks its frozen commit and target after the batch.
+   leader rechecks its frozen commit and target after the batch. A batch
+   belongs to the process validating it. Once that process exits, the
+   validator's process group is stopped first, because it may still hold a
+   shared worktree. A record still validating then becomes failed and
+   interrupted, and doesn't keep the approval from batching again. A
+   withdrawal during the batch keeps the queue until the execution exits.
 5. **The worker belongs to the conversation that wrote the change.** The
    provider, session and CLI path are recorded when the agent starts the review
    or an iteration. The approval freezes that choice. The tool never falls back

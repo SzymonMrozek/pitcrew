@@ -2634,13 +2634,13 @@ if '--output-last-message' in sys.argv:
             calls.append((args, kwargs.get('env')))
             if args[0] == 'git':
                 self.git(*args[1:])
-        real_validate, real_run = m.validate_batch, subprocess.run
+        real_validate, real_popen = m.validate_batch, subprocess.Popen
         def validate(*args, **kwargs):
             def observe(*command, **options):
-                if 'batch' in (options.get('stdout') and Path(options['stdout'].name).parent.name or ''):
+                if Path(getattr(options.get('stdout'), 'name', '')).parent.name == 'batches':
                     phases.append(next(e['phase'] for e in m.merge_queue(self.review.store)['pending'] if e['id'] == request['id']))
-                return real_run(*command, **options)
-            with patch.object(m.subprocess, 'run', side_effect=observe):
+                return real_popen(*command, **options)
+            with patch.object(m.subprocess, 'Popen', side_effect=observe):
                 return real_validate(*args, **kwargs)
         with patch.object(self.review, 'command', side_effect=command), patch.object(m, 'validate_batch', side_effect=validate):
             self.review.start_merge(self.review.revision, 'fix(test): batched', 'Validated with the queue.')
@@ -2725,6 +2725,137 @@ if '--output-last-message' in sys.argv:
         self.assertEqual(self.review.job['status'], 'merged', self.review.job)
         self.assertEqual(calls[-1], (['wt', 'merge', 'main'], None))
         self.assertEqual(list(m.batch_for(self.review.store, request['id'])), [])
+
+    def executed_batch(self, during_validation=None, during_merge=None):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        (follower,) = self.queued_batch(('b.txt', 'b\n'))
+        m.write_json(Path(follower['path']), {**follower, 'requestedAt': '9999-01-01T00:00:00+00:00'})
+        self.review.config = self.batch_config(['true', '{commit}'])
+        self.review.config['merge']['command'] = ['wt', 'merge', '{target}']
+        calls = []
+        def command(args, **kwargs):
+            calls.append(args)
+            if args[0] == 'git':
+                self.git(*args[1:])
+            elif during_merge:
+                during_merge(request)
+        real_popen = subprocess.Popen
+        def popen(*args, **options):
+            if during_validation and Path(getattr(options.get('stdout'), 'name', '')).parent.name == 'batches':
+                during_validation(request)
+            return real_popen(*args, **options)
+        failure = None
+        with patch.object(self.review, 'command', side_effect=command), patch.object(m.subprocess, 'Popen', side_effect=popen), \
+                patch.object(m, 'load_config', return_value=self.review.config):
+            try:
+                self.review.execute_queued_merge(request['id'], 'fix(test): batched', 'Validated with the queue.')
+            except ValueError as error:
+                failure = error
+        return request, calls, failure
+
+    def test_leader_can_withdraw_while_its_batch_validates_and_the_merge_stops(self):
+        withdrawable = []
+        def withdraw(request):
+            saved = self.review.state()['mergeRequest']
+            withdrawable.append((saved['status'], saved.get('withdrawable')))
+            self.review.cancel_merge_request(request['id'])
+            with self.assertRaisesRegex(ValueError, 'still stopping'):
+                self.review.request_merge(self.review.approval_revision(), '', '')
+        request, calls, failure = self.executed_batch(during_validation=withdraw)
+        self.assertEqual(withdrawable, [('working', True)], 'The review offers withdrawal while the batch validates')
+        self.assertNotIn(['wt', 'merge', 'main'], calls, 'A withdrawn approval never runs the merge command')
+        self.assertRegex(str(failure), 'withdrawn')
+        self.assertEqual((self.review.merge_request()['status'], self.review.merge_request()['mergePid']), ('cancelled', None))
+        self.assertEqual(self.git('rev-parse', 'main'), request['snapshotBase'])
+        self.assertNotIn(request['id'], [r['id'] for r in m.merge_queue(self.review.store)['pending']])
+        self.assertNotEqual(self.review.request_merge(self.review.approval_revision(), '', '')['id'], request['id'],
+                            'Approving again works once the withdrawn attempt ended')
+
+    def test_withdrawn_conversation_approval_keeps_the_queue_until_its_execution_exits(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        execution = subprocess.Popen(['sleep', '30'])
+        self.addCleanup(execution.kill)
+        held = []
+        def tick(_):
+            current = self.review.merge_request()
+            if current['status'] != 'cancelled':
+                m.write_json(Path(request['path']), {**current, 'status': 'cancelled', 'pickedUpAt': 'now', 'mergePid': execution.pid})
+                return
+            held.append((self.review.store / 'queue-owner.json').exists())
+            if len(held) == 2:
+                execution.kill()
+                execution.wait()
+        with patch('agent.subprocess.run', return_value=subprocess.CompletedProcess([], 0)), patch('agent.time.sleep', side_effect=tick):
+            deliver(request['path'])
+        self.assertEqual(held, [True, True], 'The batch of a withdrawn approval still runs in its execution')
+        self.assertFalse((self.review.store / 'queue-owner.json').exists())
+
+    def test_withdrawal_is_refused_once_the_batch_finished_and_the_merge_command_runs(self):
+        refusals = []
+        def withdraw(request):
+            self.assertFalse(self.review.state()['mergeRequest'].get('withdrawable'))
+            with self.assertRaisesRegex(ValueError, 'can be withdrawn') as refusal:
+                self.review.cancel_merge_request(request['id'])
+            refusals.append(refusal.exception)
+        request, calls, failure = self.executed_batch(during_merge=withdraw)
+        self.assertIsNone(failure)
+        self.assertEqual(len(refusals), 1)
+        self.assertEqual(self.review.merge_request()['status'], 'merged')
+
+    def test_a_batch_whose_execution_exits_mid_validation_fails_and_frees_the_leader(self):
+        first, second = self.queued_batch(('a.txt', 'a\n'), ('b.txt', 'b\n'))
+        config = self.batch_config(['sh', '-c', "trap 'sleep 1; exit 143' TERM; kill -9 $PPID; sleep 30 & wait", '{commit}'])
+        worker = ('import importlib.util, json, sys\nfrom pathlib import Path\n'
+                  'spec = importlib.util.spec_from_file_location("review_server", sys.argv[1])\n'
+                  'server = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(server)\n'
+                  'server.validate_batch(Path(sys.argv[2]), Path(sys.argv[3]), json.loads(sys.argv[4]), sys.argv[5])\n')
+        exited = subprocess.run([sys.executable, '-c', worker, str(TOOL / 'server.py'), str(self.review.store), str(self.root),
+                                 json.dumps(config), first['id']], capture_output=True, text=True, timeout=60)
+        self.assertEqual(exited.returncode, -9, exited.stderr)
+        (orphaned,) = m.batch_for(self.review.store, first['id'])
+        self.assertEqual(orphaned['status'], 'validating', 'The validator outlives its attempt, so the batch still holds its worktree')
+        self.assertIsNone(m.validate_batch(self.review.store, self.root, self.batch_config(['true', '{commit}']), first['id']))
+        for _ in range(100):
+            if not m.process_alive(orphaned['validatorPid']):
+                break
+            time.sleep(.05)
+        self.assertFalse(m.process_alive(orphaned['validatorPid']), 'Reading the batch stops the validator its attempt left behind')
+        (stale,) = m.batch_for(self.review.store, first['id'])
+        self.assertEqual(stale['status'], 'failed', 'An attempt that exited never leaves its batch validating')
+        self.assertNotEqual(next(e for e in m.merge_queue(self.review.store)['pending'] if e['id'] == first['id'])['phase'], 'batching')
+        self.assertFalse(m.validating_batch(self.review.store, first['id']))
+        retried = m.validate_batch(self.review.store, self.root, self.batch_config(['true', '{commit}']), first['id'])
+        self.assertIsNotNone(retried, 'The interrupted batch does not block a new one')
+        self.assertEqual((retried['status'], [member['id'] for member in retried['members']]), ('passed', [first['id'], second['id']]),
+                         'The resumed approval forms a new batch with the same followers')
+        self.assertEqual(m.validated_batch_env(self.review.store, config, second['id'], retried['members'][1]['tree'])[0], retried['id'])
+
+    def test_a_batch_that_raises_mid_validation_is_marked_failed(self):
+        first, _ = self.queued_batch(('a.txt', 'a\n'), ('b.txt', 'b\n'))
+        validators = []
+        real_popen = subprocess.Popen
+        def popen(*args, **options):
+            process = real_popen(*args, **options)
+            if Path(getattr(options.get('stdout'), 'name', '')).parent.name == 'batches':
+                validators.append(process)
+                process.wait = Mock(side_effect=KeyboardInterrupt)
+            return process
+        with patch.object(m.subprocess, 'Popen', side_effect=popen), self.assertRaises(KeyboardInterrupt):
+            m.validate_batch(self.review.store, self.root, self.batch_config(['sleep', '30', '{commit}']), first['id'])
+        (batch,) = m.batch_for(self.review.store, first['id'])
+        self.assertEqual((batch['status'], batch['interrupted']), ('failed', True))
+        self.assertFalse(m.validating_batch(self.review.store, first['id']))
+        self.assertEqual(real_popen.wait(validators[0], timeout=10), -15, 'The validator stops with its attempt')
+
+    def test_recovery_keeps_a_result_recorded_just_before_the_attempt_exited(self):
+        first, _ = self.queued_batch(('a.txt', 'a\n'), ('b.txt', 'b\n'))
+        exited = subprocess.Popen(['true'])
+        exited.wait()
+        path = self.review.store / 'batches' / 'feedfeedfeedfeed.json'
+        passed = {'id': 'feed' * 4, 'status': 'passed', 'pid': exited.pid, 'members': [{'id': first['id'], 'tree': 'tree'}]}
+        m.write_json(path, passed)
+        self.assertEqual(m.settle_batch(path, {**passed, 'status': 'validating'})['status'], 'passed')
+        self.assertEqual(m.read_json(path, None), passed)
 
     def test_claude_turn_that_ends_during_execution_keeps_the_queue_until_it_finishes(self):
         with patch.dict(os.environ, {'CLAUDECODE': '1', 'CLAUDE_CODE_SESSION_ID': 'claude-chat'}), patch.object(m.shutil, 'which', return_value='/fake/claude'):
