@@ -96,6 +96,7 @@ public final class Broker {
     var clients: [ObjectIdentifier: Client] = [:]
     var requests: [Int: Request] = [:]
     var tokens: [String: (fd: Int32, users: Int)] = [:]
+    var awaitedTokens: Set<String> = []
     var nextID = 1
     var timer: DispatchSourceTimer?
     var idleSince = Clock.monotonic()
@@ -342,8 +343,40 @@ public final class Broker {
 
     func isExternallyHeld(_ request: Request, slot: Int?) -> Bool {
         guard let path = request.tokenPath(slot: slot) else { return false }
-        if tokens[path] != nil { return request.kind != .shared }
+        if let token = tokens[path] { return token.users > 0 && request.kind != .shared }
         return FileLocks.isHeld(path)
+    }
+
+    /// Joins the kernel's queue for a lock file held outside the broker, as file-lock clients do, instead of polling it.
+    func awaitToken(_ path: String) {
+        guard tokens[path] == nil, !awaitedTokens.contains(path) else { return }
+        let fd = FileLocks.open(path, inheritable: false)
+        guard fd >= 0 else { return }
+        awaitedTokens.insert(path)
+        DispatchQueue.global().async { [weak self, queue] in
+            let locked = FileLocks.lock(fd)
+            queue.async {
+                guard let self, locked else {
+                    close(fd)
+                    return
+                }
+                self.tokenArrived(path, fd: fd)
+            }
+        }
+    }
+
+    func tokenArrived(_ path: String, fd: Int32) {
+        awaitedTokens.remove(path)
+        guard tokens[path] == nil else {
+            close(fd)
+            return
+        }
+        tokens[path] = (fd, 0)
+        schedule()
+        if tokens[path]?.users == 0 {
+            close(fd)
+            tokens.removeValue(forKey: path)
+        }
     }
 
     /// Admits every demand the budget allows now.
@@ -363,6 +396,9 @@ public final class Broker {
             grant(request, slot: slot, force: false)
         }
         for request in queued where request.grantedAt == nil {
+            if waitingReasons[request.id] == .externallyHeld, let path = request.tokenPath(slot: nil) {
+                awaitToken(path)
+            }
             reportWaiting(request)
         }
     }

@@ -28,7 +28,7 @@ final class TestBroker {
     let socket: String
     let locks: String
 
-    init(capacity: Double = 12, policy: Policy = Policy()) throws {
+    init(capacity: Double = 12, policy: Policy = Policy(), sampleInterval: Double = 0.1) throws {
         directory = try TemporaryDirectory()
         socket = directory.path + "/b.sock"
         locks = directory.path + "/locks"
@@ -36,7 +36,7 @@ final class TestBroker {
         var options = Broker.Options()
         options.capacity = capacity
         options.policy = policy
-        options.sampleInterval = 0.1
+        options.sampleInterval = sampleInterval
         options.log = { _ in }
         options.hostState = { HostState(capacity: $0) }
         broker = Broker(socketPath: socket, options: options)

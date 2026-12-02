@@ -68,6 +68,19 @@ struct BrokerTests {
         try waitUntil { !FileLocks.isHeld(path) }
     }
 
+    @Test func takesAnOutsideLockFileTheMomentItIsReleasedWithoutWaitingForATick() throws {
+        let broker = try TestBroker(sampleInterval: 30)
+        let path = FileLocks.lockPath(directory: broker.locks, name: "build")
+        let outside = FileLocks.open(path, inheritable: false)
+        #expect(FileLocks.tryLock(outside))
+        let (waiter, queued) = try broker.hold("share", "build", weight: "heavy")
+        #expect(queued?["text"]?.contains("held outside the broker") == true)
+        let released = Clock.monotonic()
+        close(outside)
+        #expect(waiter.receive(timeout: 2000)?.type == "granted")
+        #expect(Clock.monotonic() - released < 1)
+    }
+
     @Test func holdsTheSharedPoolFileWhileAnyPoolMemberRuns() throws {
         let broker = try TestBroker()
         let path = FileLocks.lockPath(directory: broker.locks, name: "build")

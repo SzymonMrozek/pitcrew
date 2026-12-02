@@ -97,6 +97,12 @@ A per-user service that hands out named resources and a share of the host:
   opened without `FD_CLOEXEC` so the command inherits it, as the broker keeps
   a killed client's grant while its command runs. The broker connection is the
   opposite: close-on-exec, so the command can't keep a lease alive.
+- **Polling a lock file loses to blocking waiters.** When the file's holder
+  releases it, the kernel wakes processes blocked in `flock`; one that only
+  retries once a second almost never wins, and broker-admitted builds starve
+  behind older file-lock clients. The broker blocks in `flock` on a background
+  thread for a file it waits for, and closes it again if the budget then
+  refuses the waiter.
 - **Load average is the wrong signal.** It lags by a minute and counts threads
   blocked on I/O. CPU tick deltas over one second track what a new build would
   actually get.
