@@ -1,0 +1,16 @@
+[tasks."resource-broker:install"]
+description = "Build the resource broker and install or update its LaunchAgent; a newer installed release stays."
+run = "tools/pitcrew/resource-broker/install.sh"
+
+[tasks."resource-broker:status"]
+description = "Show capacity, live host signals, holders and the queue."
+run = '"$HOME/Library/Application Support/pitcrew/resource-broker/resource-broker" status'
+
+[tasks.build]
+run = "scripts/with-build-slot.sh xcodebuild build -scheme MyApp -destination 'generic/platform=iOS Simulator'"
+
+[tasks.test]
+run = '''
+"$HOME/Library/Application Support/pitcrew/resource-broker/resource-broker" slot --weight medium myapp-test 2 \
+  xcodebuild test-without-building -scheme MyApp -destination "id=$SIMULATOR_UDID"
+'''
