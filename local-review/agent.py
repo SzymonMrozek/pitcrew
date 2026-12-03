@@ -14,7 +14,7 @@ import uuid
 import threading
 
 from server import (AGENT_LABELS, ANTIGRAVITY_DATA_DIR, ORIGIN_PROVIDERS, clean_env, early_prompt, env_prefix,
-                    next_while_merging, process_alive, queue_slot, read_json, write_json)
+                    next_while_merging, process_alive, queue_slot, read_json, record_landed_merge, write_json)
 
 CLAUDE_TOOLS = ('Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash')
 # These conversations take the message and reply on their own; delivery confirms receipt, not the reply.
@@ -111,8 +111,16 @@ def deliver(path):
         return  # A withdrawn approval leaves the queue without launching an agent.
 
 
+def unfinished_merge(path):
+    """The approval while it is pending, working or its merge process still runs; a merge its exited worker landed is recorded first."""
+    current = read_json(path, None)
+    if current and current['status'] == 'working' and not process_alive(current.get('mergePid')):
+        current = record_landed_merge(path) or current
+    return current if current and (current['status'] in ('pending', 'working') or process_alive(current.get('mergePid'))) else None
+
+
 def hold_until_finished(path):
-    while (current := read_json(path, None)) and (current['status'] in ('pending', 'working') or process_alive(current.get('mergePid'))):
+    while unfinished_merge(path):
         time.sleep(.5)
 
 
@@ -231,6 +239,7 @@ def deliver_merge_conversation(path, request, provider, label, cli, update):
         # A turn can end while its detached execution still waits for the queue or validates.
         while (current := read_json(path, None)) and process_alive(current.get('mergePid')):
             time.sleep(.5)
+        record_landed_merge(path)
         update(status='blocked', delivery='finished', summary=response or 'The agent stopped before merging. Resume the saved request in its conversation.')
         return
     update(delivery='delivered', summary=f'Merge request queued in the original {label} conversation. Follow its progress and reply there.')
@@ -238,7 +247,7 @@ def deliver_merge_conversation(path, request, provider, label, cli, update):
     timeout = request.get('pickupTimeout') or 0
     # Queueing confirms delivery, not completion. The original chat executes the saved request.
     # A withdrawal can land while the detached execution still validates its batch; the queue stays held until it exits.
-    while (current := read_json(path, None)) and (current['status'] in ('pending', 'working') or process_alive(current.get('mergePid'))):
+    while current := unfinished_merge(path):
         if timeout and time.monotonic() - delivered > timeout and not current.get('pickedUpAt') and not current.get('mergePid'):
             minutes = round(timeout / 60)
             if update(lambda latest: not latest.get('pickedUpAt') and not latest.get('mergePid'), status='blocked',

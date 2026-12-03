@@ -472,7 +472,8 @@ The execution CLI starts a detached process and returns its `mergePid` and
 repeating execution while its PID is alive returns the existing process.
 
 It never pushes. A failed attempt returns the same approval to pending, so the
-agent fixes the cause and retries.
+agent fixes the cause and retries. An attempt whose process exited after its
+merge landed is recorded as merged from the target's history.
 
 The review page shows delivery and merge status. The original conversation
 contains the agent's progress and reply. Successful Codex or Antigravity delivery means the

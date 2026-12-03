@@ -139,6 +139,17 @@ Each of these cost real debugging time.
   can be the one being merged. The server keeps its web assets in memory, and it
   copies `server.py` and `agent.py` to a versioned runtime directory in the Git
   common dir before it launches workers.
+- **The merge command deletes the worktree the worker runs in.** Worktrunk
+  removes it in the background, so the directory can still exist after Git has
+  stopped recognizing it. Everything after the merge command, such as reading
+  the landed commit, runs Git against the common dir, never the worktree. Before
+  the merge command the worker saves the prepared commit and target on the
+  approval. If the worker still exits before recording the result, a working
+  approval counts as merged once its worker's whole process group has exited and
+  the target's first-parent history since the prepared target has the prepared
+  commit, a merge of it, or a commit with its tree and message. The delivery,
+  the queue and the next execution all record it, so the queue moves on and a
+  scheduled push publishes that commit rather than a later one.
 - **A shell timeout can kill a merge halfway through validation.** The execution
   CLI launches a separate session with file-backed output and no inherited stdin.
   It records the worker PID before returning; repeated launches reuse a live
