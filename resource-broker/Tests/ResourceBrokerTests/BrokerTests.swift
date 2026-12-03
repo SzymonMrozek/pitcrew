@@ -44,6 +44,40 @@ struct BrokerTests {
         #expect(holds[2].0.receive()?.type == "granted")
     }
 
+    @Test func reportsHoldersAndTheOrderedQueueAsJSON() throws {
+        let broker = try TestBroker(capacity: 12)
+        let holds = try (0..<3).map { _ in try broker.hold("share", "build", weight: "heavy", root: "/work/b") }
+        let (urgentConnection, urgent) = try broker.hold("slot", "test", weight: "heavy", slots: 2, priority: "high")
+        #expect(holds.map { $0.1?.type } == ["granted", "granted", "queued"])
+        #expect(urgent?.type == "queued")
+        let status = try broker.statusJSON()
+        #expect(status["release"] as? Int == Int(RB_RELEASE))
+        #expect(status["capacity"] as? Double == 12)
+        #expect(status["committed"] as? Double == 12)
+        let holders = try #require(status["holders"] as? [[String: Any]])
+        #expect(holders.map { $0["name"] as? String } == ["build", "build"])
+        #expect(holders.map { $0["root"] as? String } == ["/work/b", "/work/b"])
+        #expect(holders.map { $0["weightCores"] as? Double } == [6, 6])
+        let queue = try #require(status["queue"] as? [[String: Any]])
+        #expect(queue.map { $0["name"] as? String } == ["test", "build"])
+        #expect(queue.map { $0["priority"] as? String } == ["high", "normal"])
+        #expect(queue.map { $0["wait"] as? String } == ["budget", "behind"])
+        #expect(queue.first?["slots"] as? Int == 2)
+        #expect(queue.last?["reason"] as? String == "Waiting for host capacity for build: queued behind test from /work/a")
+        withExtendedLifetime((holds, urgentConnection)) {}
+    }
+
+    @Test func keepsMeasuringIdleCoresWhileAnObserverStaysConnected() throws {
+        let broker = try TestBroker(ignoreHostSignals: false)
+        let observer = try broker.connect()
+        try waitUntil(3) { (try? broker.statusJSON())?["idleCores"] is Double }
+        let status = try broker.statusJSON()
+        let levels = try #require(status["levels"] as? [[String: Any]])
+        #expect(levels.allSatisfy { $0["idle"] is Double })
+        #expect(status["coreScale"] as? Double ?? 0 > 0)
+        withExtendedLifetime(observer) {}
+    }
+
     @Test func reportsMeasuredUsageOfARunningCommand() throws {
         let broker = try TestBroker()
         let (holder, granted) = try broker.hold("share", "build", weight: "heavy")

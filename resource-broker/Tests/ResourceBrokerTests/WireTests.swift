@@ -1,7 +1,21 @@
+import Foundation
 import ResourceBrokerCore
 import Testing
 
 struct WireTests {
+    @Test func truncatesTextWithoutSplittingACharacter() {
+        func truncated(_ text: String, _ limit: Int) -> String {
+            let copy = strdup(text)!
+            defer { free(copy) }
+            rb_utf8_truncate(copy, limit)
+            return String(cString: copy)
+        }
+        #expect(truncated("ab\u{00e9}cd", 3) == "ab")
+        #expect(truncated("ab\u{00e9}cd", 4) == "ab\u{00e9}")
+        #expect(truncated("ab\u{1F680}", 5) == "ab")
+        #expect(truncated("short", 300) == "short")
+    }
+
     @Test func roundTripsMessagesSplitAcrossReads() {
         let message = Message("hold", ["name": "build", "command": netstringList(["sh", "-c", "echo 'a,b:c'\n"])])
         let started = Message("started", ["pid": "42"])

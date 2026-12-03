@@ -12,7 +12,7 @@ static const char *usage =
     "  resource-broker slot  [--weight W] [--priority P] <name> <count> [--] <command...>\n"
     "  resource-broker share [--weight W] [--priority P] <name> [--] <command...>\n"
     "  resource-broker stop <name...>\n"
-    "  resource-broker status\n"
+    "  resource-broker status [--json]\n"
     "  resource-broker round-trips [count]\n"
     "  resource-broker serve [--socket PATH] [--launchd] [--idle-exit SECONDS] [--capacity CORES] [--ignore-host-signals]\n"
     "  resource-broker install | uninstall | version\n"
@@ -120,7 +120,11 @@ int rb_cli_main(int argc, char *const argv[]) {
         rb_strv_free(&names);
         return status;
     }
-    if (strcmp(command, "status") == 0) return rb_client_status();
+    if (strcmp(command, "status") == 0) {
+        if (argc == 1) return rb_client_status(false);
+        if (argc == 2 && strcmp(argv[1], "--json") == 0) return rb_client_status(true);
+        return print_usage(2);
+    }
     if (strcmp(command, "ping") == 0) return rb_client_ping();
     if (strcmp(command, "round-trips") == 0) {
         long count = 1000;

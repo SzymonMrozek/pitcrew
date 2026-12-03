@@ -220,34 +220,14 @@ bool rb_write_file(const char *path, const char *contents, size_t length) {
     return written;
 }
 
-static void json_quote(rb_buf *buffer, const char *text) {
-    rb_buf_puts(buffer, "\"");
-    for (const unsigned char *cursor = (const unsigned char *)text; *cursor; cursor++) {
-        switch (*cursor) {
-        case '"': rb_buf_puts(buffer, "\\\""); break;
-        case '\\': rb_buf_puts(buffer, "\\\\"); break;
-        case '\n': rb_buf_puts(buffer, "\\n"); break;
-        case '\r': rb_buf_puts(buffer, "\\r"); break;
-        case '\t': rb_buf_puts(buffer, "\\t"); break;
-        default:
-            if (*cursor < 0x20) {
-                rb_buf_printf(buffer, "\\u%04x", *cursor);
-            } else {
-                rb_buf_append(buffer, cursor, 1);
-            }
-        }
-    }
-    rb_buf_puts(buffer, "\"");
-}
-
 char *rb_holder_json(const rb_holder *holder) {
     rb_buf buffer = {0};
     rb_buf_printf(&buffer, "{\"pid\": %d, \"group\": %d, \"root\": ", holder->pid, holder->group);
-    json_quote(&buffer, holder->root ? holder->root : "");
+    rb_json_quote(&buffer, holder->root ? holder->root : "");
     rb_buf_puts(&buffer, ", \"command\": [");
     for (size_t index = 0; index < holder->command.count; index++) {
         if (index > 0) rb_buf_puts(&buffer, ", ");
-        json_quote(&buffer, holder->command.items[index]);
+        rb_json_quote(&buffer, holder->command.items[index]);
     }
     rb_buf_printf(&buffer, "], \"startedAt\": %.17g}", holder->started_at);
     return rb_buf_take(&buffer);

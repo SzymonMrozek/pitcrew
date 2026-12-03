@@ -122,7 +122,7 @@ final class TestBroker {
     let socket: String
     let locks: String
 
-    init(capacity: Double = 12, sampleInterval: Double = 0.1) throws {
+    init(capacity: Double = 12, sampleInterval: Double = 0.1, ignoreHostSignals: Bool = true) throws {
         directory = try TemporaryDirectory()
         socket = directory.path + "/b.sock"
         locks = directory.path + "/locks"
@@ -130,7 +130,7 @@ final class TestBroker {
         var options = rb_default_broker_options()
         options.capacity = capacity
         options.sample_interval = sampleInterval
-        options.ignore_host_signals = true
+        options.ignore_host_signals = ignoreHostSignals
         options.quiet = true
         self.options = options
         broker = try TestBroker.start(socket: socket, options: options)
@@ -169,6 +169,16 @@ final class TestBroker {
         let connection = try connect()
         connection.send(Message("status"))
         return connection.receive()?["text"] ?? ""
+    }
+
+    func statusJSON() throws -> [String: Any] {
+        let connection = try connect()
+        connection.send(Message("status"))
+        let json = connection.receive()?["json"] ?? ""
+        guard let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+            throw TestError("status json is not an object: \(json)")
+        }
+        return object
     }
 }
 

@@ -272,6 +272,10 @@ double rb_host_capacity(const rb_host *host) {
     return host->capacity;
 }
 
+bool rb_host_has_idle_sample(const rb_host *host) {
+    return host->idle_cores >= 0;
+}
+
 double rb_host_core_scale(const rb_host *host) {
     double weight = 1;
     for (size_t index = 0; index < host->level_count; index++) weight = fmin(weight, host->levels[index].weight);
