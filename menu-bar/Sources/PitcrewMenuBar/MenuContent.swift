@@ -6,26 +6,24 @@ import SwiftUI
 struct MenuContent: View {
     @Bindable var monitor: Monitor
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @Environment(\.rendersStatically) private var rendersStatically
+
+    static let cardHeight: CGFloat = 440
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if monitor.tabs.count > 1 {
-                TabSwitcher(monitor: monitor)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 10)
-                    .padding(.bottom, 8)
-                Divider().padding(.horizontal, 14)
-            }
-            card
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+            TabSwitcher(monitor: monitor)
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+            Divider().padding(.horizontal, 14)
+            cardViewport
             Divider().padding(.horizontal, 14)
             VStack(spacing: 0) {
-                if case let .queue(store) = monitor.selection, let state = monitor.queues[store], let server = state.server {
-                    MenuRow(title: "Open merge queue", systemImage: "arrow.up.forward.app") {
-                        NSWorkspace.shared.open(server.queuePage(review: state.queue?.anyReview))
-                    }
+                MenuRow(title: "Open merge queue", systemImage: "arrow.up.forward.app") {
+                    if let queuePage { NSWorkspace.shared.open(queuePage) }
                 }
+                .disabled(queuePage == nil)
                 MenuRow(title: "Refresh", systemImage: "arrow.clockwise", shortcut: "⌘R") { monitor.refreshNow() }
                     .keyboardShortcut("r")
             }
@@ -41,6 +39,31 @@ struct MenuContent: View {
             .padding(.vertical, 5)
         }
         .frame(width: 340)
+    }
+
+    /// The selected repository's queue page; the row stays on every tab, disabled without one, so the menu keeps its size.
+    private var queuePage: URL? {
+        guard case let .queue(store) = monitor.selection, let state = monitor.queues[store], let server = state.server else {
+            return nil
+        }
+        return server.queuePage(review: state.queue?.anyReview)
+    }
+
+    /// Every tab shows its card in the same fixed height, scrolling what doesn't fit: the window then keeps one size
+    /// while lists grow and shrink between polls and when switching tabs, instead of resizing under the pointer.
+    @ViewBuilder
+    private var cardViewport: some View {
+        let content = card
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        if rendersStatically {
+            content.frame(minHeight: Self.cardHeight, alignment: .top)
+        } else {
+            ScrollView(.vertical) { content }
+                .frame(height: Self.cardHeight)
+                .id(monitor.selection)
+        }
     }
 
     @ViewBuilder
@@ -65,6 +88,11 @@ struct MenuContent: View {
         }
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
+}
+
+extension EnvironmentValues {
+    /// Set by `--render`: `ImageRenderer` can't draw a `ScrollView`, so the card is drawn whole, at least as tall as the area.
+    @Entry var rendersStatically = false
 }
 
 /// CodexBar's provider switcher: one button per source, each with a small live indicator below its title.

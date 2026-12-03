@@ -10,6 +10,6 @@ let package = Package(
     targets: [
         .target(name: "PitcrewMenuBarCore"),
         .executableTarget(name: "PitcrewMenuBar", dependencies: ["PitcrewMenuBarCore"]),
-        .testTarget(name: "PitcrewMenuBarCoreTests", dependencies: ["PitcrewMenuBarCore"]),
+        .testTarget(name: "PitcrewMenuBarCoreTests", dependencies: ["PitcrewMenuBarCore", "PitcrewMenuBar"]),
     ]
 )

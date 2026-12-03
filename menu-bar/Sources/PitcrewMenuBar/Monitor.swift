@@ -31,7 +31,8 @@ final class Monitor {
     private(set) var queues: [ReviewStore: QueueState] = [:]
     var selection: Tab = .broker
 
-    @ObservationIgnored private let client = BrokerClient()
+    @ObservationIgnored private let client: BrokerClient
+    @ObservationIgnored private let discovers: Bool
     @ObservationIgnored private var polling: [Task<Void, Never>] = []
     @ObservationIgnored private var brokerRefreshing = false
     @ObservationIgnored private var queuesRefreshing = false
@@ -41,9 +42,16 @@ final class Monitor {
     static let interval: Duration = .seconds(2)
     static let discoveryInterval: TimeInterval = 30
 
-    init() {
-        let saved = UserDefaults.standard.stringArray(forKey: storesKey) ?? []
-        stores = saved.map(ReviewStore.init(path:)).filter(\.exists)
+    /// Watches `stores` alone when given; otherwise the stores saved last time and those discovery finds.
+    init(client: BrokerClient = BrokerClient(), stores: [ReviewStore]? = nil) {
+        self.client = client
+        discovers = stores == nil
+        if let stores {
+            self.stores = stores
+        } else {
+            let saved = UserDefaults.standard.stringArray(forKey: storesKey) ?? []
+            self.stores = saved.map(ReviewStore.init(path:)).filter(\.exists)
+        }
     }
 
     func start() {
@@ -80,7 +88,8 @@ final class Monitor {
         guard !brokerRefreshing else { return }
         brokerRefreshing = true
         defer { brokerRefreshing = false }
-        broker = await client.read()
+        let reading = await client.read()
+        if reading != broker { broker = reading }
         brokerUpdated = Date()
     }
 
@@ -90,7 +99,7 @@ final class Monitor {
         guard !queuesRefreshing else { return }
         queuesRefreshing = true
         defer { queuesRefreshing = false }
-        if Date().timeIntervalSince(lastDiscovery) > Monitor.discoveryInterval {
+        if discovers, Date().timeIntervalSince(lastDiscovery) > Monitor.discoveryInterval {
             lastDiscovery = Date()
             await discover()
         }
@@ -99,7 +108,11 @@ final class Monitor {
                 group.addTask { (store, await readQueue(of: store)) }
             }
             for await (store, reading) in group where stores.contains(store) {
-                queues[store] = QueueState(reading: reading, updated: Date())
+                if queues[store]?.reading == reading {
+                    queues[store]?.updated = Date()
+                } else {
+                    queues[store] = QueueState(reading: reading, updated: Date())
+                }
             }
         }
     }

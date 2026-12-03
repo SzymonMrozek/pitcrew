@@ -188,9 +188,7 @@ struct More: View {
 
     var body: some View {
         if hidden > 0 {
-            Button(expanded ? "Show fewer" : "Show \(hidden) more") { expanded.toggle() }
-                .buttonStyle(.link)
-                .font(.system(size: 11))
+            TextLink(title: expanded ? "Show fewer" : "Show \(hidden) more") { expanded.toggle() }
         }
     }
 }
@@ -250,7 +248,7 @@ private struct WaiterRow: View {
             Text("\(Format.folder(waiter.root)) · \(reason)")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
+                .lineLimit(1)
                 .help(waiter.reason)
         }
     }

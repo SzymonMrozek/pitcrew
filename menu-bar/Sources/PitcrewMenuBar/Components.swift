@@ -113,6 +113,25 @@ struct CardHeader: View {
     }
 }
 
+/// A link-coloured text button drawn in SwiftUI, unlike `.buttonStyle(.link)`, so `--render` can draw it too.
+struct TextLink: View {
+    var title: String
+    var action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .underline(hovering)
+                .font(.system(size: 11))
+                .foregroundStyle(Color.accentColor)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
 /// A menu-style row that highlights under the pointer, like the native items below CodexBar's card.
 struct MenuRow: View {
     var title: String
@@ -121,8 +140,10 @@ struct MenuRow: View {
     var checked: Bool?
     var action: () -> Void
     @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
+        let highlighted = hovering && isEnabled
         Button(action: action) {
             HStack(spacing: 8) {
                 if let checked {
@@ -132,13 +153,13 @@ struct MenuRow: View {
                 }
                 Text(title)
                 Spacer()
-                if let shortcut { Text(shortcut).foregroundStyle(hovering ? .white.opacity(0.8) : .secondary) }
+                if let shortcut { Text(shortcut).foregroundStyle(highlighted ? .white.opacity(0.8) : .secondary) }
             }
             .font(.system(size: 13))
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .foregroundStyle(hovering ? .white : .primary)
-            .background(RoundedRectangle(cornerRadius: 5).fill(hovering ? Color.accentColor : .clear))
+            .foregroundStyle(highlighted ? Color.white : isEnabled ? Color.primary : Color.secondary.opacity(0.6))
+            .background(RoundedRectangle(cornerRadius: 5).fill(highlighted ? Color.accentColor : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

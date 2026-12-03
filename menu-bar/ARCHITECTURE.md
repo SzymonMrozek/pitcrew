@@ -44,15 +44,23 @@ the polling model.
 ## Incidental choices
 
 - SwiftUI's window-style `MenuBarExtra` instead of `NSStatusItem` with an
-  `NSMenu` of hosted views: it resizes with its content and redraws on model
-  changes without menu tracking run-loop work. The rows below the card imitate
-  menu items.
+  `NSMenu` of hosted views: it redraws on model changes without menu tracking
+  run-loop work. The rows below the card imitate menu items.
 - Polling instead of change notifications: neither source pushes, and two
   seconds matches the broker's one-second sampling.
 - The netstring codec is reimplemented in Swift rather than linked from the
   broker's C sources, so the app builds on its own.
 
 ## Pitfalls
+
+- **The window resizes to its content.** A card that grows or shrinks between
+  polls, as holders come and go or a reason wraps, moves the whole window, and
+  so does switching to a card of another height. Every card therefore sits in
+  one fixed-height scroll view, the tab strip and the rows below it show on
+  every tab (Open merge queue is disabled without a queue), and list rows keep
+  to one line with the full text in a tooltip, since their text changes between
+  polls. `--render` draws the card whole instead, at least that tall, because
+  `ImageRenderer` can't draw a `ScrollView`.
 
 - **An open connection keeps the broker alive.** The broker exits after ten
   idle minutes only when it has no clients. Reconnecting for every poll would

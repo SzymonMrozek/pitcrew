@@ -23,7 +23,10 @@ two-meter icon in the menu bar, and a card per source behind a switcher.
   the latest merges and a scheduled push. A row opens its review; **Open merge
   queue** opens the queue page.
 
-Everything refreshes every two seconds while the app runs.
+Everything refreshes every two seconds while the app runs. Every card has the
+same height and scrolls when its content is taller, and the tabs and the rows
+below the card are always there, so the menu keeps its size as lists change and
+when switching tabs.
 
 ## Install
 

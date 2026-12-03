@@ -37,6 +37,7 @@ enum MenuRenderer {
             .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .windowBackgroundColor)))
             .padding(12)
             .environment(\.colorScheme, scheme)
+            .environment(\.rendersStatically, true)
         let renderer = ImageRenderer(content: view)
         renderer.scale = 2
         return renderer.nsImage

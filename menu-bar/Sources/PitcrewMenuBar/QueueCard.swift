@@ -113,7 +113,7 @@ private struct EntryRow: View {
                 .symbolEffect(.pulse, isActive: entry.isActive)
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.displayTitle).font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
-                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).help(detail)
             }
             Spacer(minLength: 0)
         }
