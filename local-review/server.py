@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.23.2'
+RELEASE = '0.23.3'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -527,6 +527,19 @@ def process_alive(pid):
     return True
 
 
+def process_group_alive(pgid):
+    """Whether any process still runs in the group, such as a merge command its exited session leader started."""
+    if not isinstance(pgid, int) or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as file:
@@ -581,9 +594,66 @@ def queue_requests(store):
         if request['status'] in ('pending', 'working'):
             pids = [pid for pid in (request.get('workerPid'), request.get('mergePid')) if pid]
             if pids and not any(process_alive(pid) for pid in pids):
-                request.update(status='blocked', summary='Merge worker stopped. Inspect and resume the same approval; no validation is running.')
+                # Nothing else records a merge whose worker and delivery both exited after it landed, so scheduled pushes find it here.
+                if fields := landed_merge(store.parent, request):
+                    request.update(record_landed_merge(path, wait=False, common=store.parent) or fields, path=str(path))
+                else:
+                    request.update(status='blocked', summary='Merge worker stopped. Inspect and resume the same approval; no validation is running.')
         requests.append(request)
     return sorted({r['id']: r for r in requests}.values(), key=lambda r: (r['requestedAt'], r['id']))
+
+
+def common_git(common, *args):
+    """Git in the repository's common directory, which outlives the worktree a merge removes."""
+    result = subprocess.run([git_executable(), '--git-dir', str(common), *args], cwd=common, capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        raise ValueError(result.stderr.strip())
+    return result.stdout.strip()
+
+
+def landed_merge(common, request):
+    """The fields that record a working approval as merged when its exited worker landed the prepared commit on the target.
+
+    The landed commit is the first one on the target's first-parent history since the prepared target that is the prepared
+    commit, merges it, or repeats its tree and message. Returns None when nothing landed or the merge command may still run."""
+    if request['status'] != 'working' or not request.get('preparedCommit') or not request.get('preparedTarget') \
+            or process_alive(request.get('mergePid')) or process_group_alive(request.get('mergePid')):
+        return None
+    prepared = request['preparedCommit']
+    try:
+        tree = common_git(common, 'rev-parse', prepared + '^{tree}')
+        message = common_git(common, 'log', '-1', '--format=%B', prepared)
+        history = common_git(common, 'log', '--first-parent', '--reverse', '--format=%H %T %P', f'{request["preparedTarget"]}..{request["target"]}')
+        landed = next((commit for commit, commit_tree, *parents in (line.split() for line in history.splitlines())
+                       if commit == prepared or prepared in parents
+                       or (commit_tree == tree and common_git(common, 'log', '-1', '--format=%B', commit) == message)), None)
+    except ValueError:
+        return None
+    if not landed:
+        return None
+    title, _, description = message.partition('\n')
+    return {'status': 'merged', 'mergePid': None, 'mergedCommit': landed, 'title': title, 'description': description.strip(),
+            'finishedAt': datetime.now(timezone.utc).isoformat(),
+            'summary': f'The merge landed as {landed[:12]}, but its worker exited before recording it; recorded from the target\'s history.'}
+
+
+def record_landed_merge(path, wait=True, common=None):
+    """Record a working approval as merged when its exited worker landed it; returns the updated request or None.
+
+    Without wait it gives up when another process holds the approval's lock."""
+    path = Path(path)
+    with path.with_suffix('.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        request = read_json(path, None)
+        fields = request and landed_merge(common or path.parent.parent, request)
+        if not fields:
+            return None
+        request.update(fields)
+        write_json(path, request)
+        return request
 
 
 @contextmanager
@@ -3430,7 +3500,10 @@ class Review:
                                     stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True).pid
 
     def recover_interrupted_merge(self, request):
-        """Return a working approval to pending when the process running its attempt has exited."""
+        """Record a working approval whose exited process landed it as merged; return any other interrupted one to pending."""
+        if request and (fields := landed_merge(self.common, request)):
+            request.update(fields)
+            write_json(Path(request['path']), request)
         if request and (request['status'] == 'working' or (request['status'] == 'pending' and request.get('executionLog') and request.get('mergePid'))) and not process_alive(request.get('mergePid')):
             request.update(status='pending', summary='The previous merge attempt stopped before finishing because its process '
                            'exited. Inspect the worktree, validate and execute the same request again.', mergePid=None)
@@ -3523,8 +3596,9 @@ class Review:
                 request['mergePid'] = None
             if request['status'] == 'merged':
                 # The queue lock is still held, so the target is exactly this merge; a scheduled push publishes this commit.
+                # The merge command may have removed this worktree, so read the target from the common directory.
                 request.update(finishedAt=datetime.now(timezone.utc).isoformat(), title=title, description=description,
-                               mergedCommit=self.git('rev-parse', self.target).strip())
+                               mergedCommit=common_git(self.common, 'rev-parse', self.target))
             write_json(Path(request['path']), request)
         if request['status'] != 'merged':
             raise ValueError('Merge attempt failed; fix the cause and retry the same request: ' + request['summary'])
@@ -3632,6 +3706,13 @@ class Review:
                     approval = self.merge_request()
                     if not approval or approval['id'] != request_id or approval['status'] not in ('pending', 'working'):
                         raise ValueError('The approval was withdrawn during batch validation. The merge stopped before its command ran.')
+            if request_id:
+                # A worker that exits after the merge command lands it is recorded from these by record_landed_merge.
+                with self.merge_request_lock():
+                    approval = self.merge_request()
+                    if approval and approval['id'] == request_id:
+                        approval.update(preparedCommit=committed, preparedTarget=self.target_head)
+                        write_json(Path(approval['path']), approval)
             batch_id, env = validated_batch_env(self.store, self.config, request_id, self.git('rev-parse', 'HEAD^{tree}').strip()) if request_id else (None, {})
             if batch_id:
                 self.log_merge(f'Merge batch {batch_id} validated this exact tree; merging with {", ".join(sorted(env)) or "no extra environment"}.\n')

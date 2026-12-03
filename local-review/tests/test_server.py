@@ -10,6 +10,7 @@ import tempfile
 import shutil
 import secrets
 import shlex
+import signal
 import socket
 import ssl
 import struct
@@ -23,7 +24,7 @@ from unittest.mock import Mock, patch
 
 TOOL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOL))
-from agent import deliver, deliver_review, require_codex_queue  # noqa: E402
+from agent import deliver, deliver_review, hold_until_finished, require_codex_queue  # noqa: E402
 
 spec = importlib.util.spec_from_file_location('review_server', TOOL / 'server.py')
 m = importlib.util.module_from_spec(spec)
@@ -3562,6 +3563,98 @@ if '--output-last-message' in sys.argv:
         self.assertFalse(worktree.exists(), review.job['log'])
         historical = review.view('turn')
         self.assertEqual(historical[1][historical[0][0]['id']]['new'], b'let value = 43\n')
+
+    def disposable_feature_worktree(self):
+        """A feature worktree outside the main checkout, so Git cannot find a repository above it once it is removed."""
+        self.git('restore', '.')
+        self.git('checkout', 'main')
+        self.git('branch', '-f', 'feature', 'main')
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        worktree = Path(parent.name).resolve() / 'feature'
+        self.git('worktree', 'add', str(worktree), 'feature')
+        (worktree / 'Interactor.swift').write_text('let value = 42\n')
+        review = m.Review(worktree, 'main')
+        review.record_agent()
+        return worktree, review
+
+    def test_merge_is_recorded_after_the_merge_command_removes_the_worktree(self):
+        worktree, review = self.disposable_feature_worktree()
+        request = review.request_merge(review.approval_revision(), '', '')
+        real_command = review.command
+        def command(args):
+            if args[0] != 'wt':
+                return real_command(args)
+            self.git('merge', '--ff-only', 'feature')
+            # Worktrunk removes the worktree in the background: the directory outlives its Git link for a while.
+            (worktree / '.git').unlink()
+        with patch.object(review, 'command', side_effect=command):
+            review.execute_merge_request(request['id'], 'fix(test): landed', 'Final behavior and tests.')
+        saved = review.merge_request(request['id'])
+        self.assertEqual(saved['status'], 'merged', saved['summary'])
+        self.assertEqual(saved['mergedCommit'], self.git('rev-parse', 'main'))
+        self.assertEqual(self.git('log', '-1', '--format=%s', 'main'), 'fix(test): landed')
+        self.assertEqual((saved['title'], saved['description']), ('fix(test): landed', 'Final behavior and tests.'))
+
+    def test_a_landed_merge_whose_worker_exited_is_recorded_as_merged(self):
+        worktree, review = self.disposable_feature_worktree()
+        request = review.request_merge(review.approval_revision(), '', '')
+        before = self.git('rev-parse', 'main')
+        prepared = []
+        def command(args):
+            if args[0] != 'wt':
+                return subprocess.run(args, cwd=worktree, check=True, capture_output=True)
+            prepared.append(review.merge_request(request['id']))
+            raise ValueError('The worker exits before it records the result.')
+        with patch.object(review, 'command', side_effect=command):
+            review.merge_request_id = request['id']
+            review.merge(review.revision, 'fix(test): landed', 'Final behavior.\n\nValidation: tests.')
+        self.assertEqual((prepared[0]['preparedCommit'], prepared[0]['preparedTarget']), (self.git('rev-parse', 'feature'), before))
+        # The worker's session leader exits while the merge command it started keeps running in its process group.
+        leader = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys; print(subprocess.Popen([sys.executable, "-c", '
+                                   '"import time; time.sleep(60)"]).pid, flush=True)'], stdout=subprocess.PIPE, text=True, start_new_session=True)
+        command_pid = int(leader.stdout.readline())
+        leader.wait()
+        leader.stdout.close()
+        working = {**review.merge_request(request['id']), 'status': 'working', 'mergePid': leader.pid}
+        m.write_json(Path(request['path']), working)
+        self.assertIsNone(m.record_landed_merge(Path(request['path'])), 'Nothing landed on the target yet')
+        elsewhere = self.git('commit-tree', 'feature^{tree}', '-p', 'main', '-m', 'fix(test): the same files from another merge')
+        self.git('update-ref', 'refs/heads/main', elsewhere)
+        self.assertIsNone(m.record_landed_merge(Path(request['path'])), 'The same tree without this attempt\'s message is not its merge')
+        self.git('update-ref', 'refs/heads/main', before)
+        self.git('merge', '--ff-only', 'feature')
+        landed = self.git('rev-parse', 'main')
+        self.git('commit', '--allow-empty', '-m', 'fix(test): a later merge')
+        shutil.rmtree(worktree)
+        self.assertIsNone(m.record_landed_merge(Path(request['path'])), 'The merge command still runs')
+        self.assertEqual(review.merge_request(request['id'])['status'], 'working')
+        os.kill(command_pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while m.process_group_alive(leader.pid) and time.monotonic() < deadline:
+            time.sleep(.05)
+        hold_until_finished(Path(request['path']))
+        saved = review.merge_request(request['id'])
+        self.assertEqual((saved['status'], saved['mergedCommit']), ('merged', landed))
+        self.assertEqual((saved['title'], saved['description']), ('fix(test): landed', 'Final behavior.\n\nValidation: tests.'))
+        self.assertIsNone(saved['mergePid'])
+        self.assertTrue(saved['finishedAt'])
+        # With its delivery gone too, the queue records it, so a scheduled push publishes this merge and not the later one.
+        m.write_json(Path(request['path']), {**working, 'workerPid': leader.pid})
+        queued = next(r for r in m.queue_requests(review.store) if r['id'] == request['id'])
+        self.assertEqual((queued['status'], queued['mergedCommit']), ('merged', landed))
+        self.assertEqual(review.merge_request(request['id'])['status'], 'merged')
+
+    def test_an_interrupted_merge_that_did_not_land_returns_to_pending(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        exited = subprocess.Popen([sys.executable, '-c', 'pass'])
+        exited.wait()
+        m.write_json(Path(request['path']), {**request, 'status': 'working', 'mergePid': exited.pid,
+                                              'preparedCommit': self.git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'fix(test): prepared'),
+                                              'preparedTarget': self.git('rev-parse', 'main')})
+        with self.review.merge_request_lock():
+            recovered = self.review.recover_interrupted_merge(self.review.merge_request())
+        self.assertEqual((recovered['status'], recovered['mergePid']), ('pending', None))
 
     def test_merge_checks_run_only_for_matching_paths(self):
         self.write('.config/local-review.toml', "[[merge.checks]]\npaths = ['^App/']\ncommand = ['make', 'run-app']\n")
