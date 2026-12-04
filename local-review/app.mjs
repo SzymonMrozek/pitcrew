@@ -4,7 +4,7 @@ import {languageFor, highlightRows, highlightLines} from './highlight.mjs';
 import {configureModules, moduleFor, moduleLabel, moduleColors} from './modules.mjs';
 import {CONTEXT_STEP, contextGaps, expandGap, expandAll, fullyExpanded, withContext} from './context.mjs';
 import {NAVIGATION, navigationLinks, rankDefinitions} from './definitions.mjs';
-import {mountQueue} from './queue.mjs';
+import {mountQueue, commitCount} from './queue.mjs';
 import {isMarkdown, renderMarkdown} from './markdown.mjs';
 import {diffStats, signed} from './stats.mjs';
 import {codeSpans, moduleFootprint, hotspots, moduleGraphDrawing, graphMermaid, summaryFiles, topFindings, TEST_KINDS} from './summary.mjs';
@@ -139,9 +139,9 @@ function updateChrome() {
   $('#rank').disabled = !state.jevAvailable || state.ranking?.status === 'running';
   $('#rank').title = state.jevAvailable ? 'Evaluate uncached changes with Jev' : 'Set JEV_API_KEY in the review server environment to evaluate with Jev';
   const requested = state.mergeRequest && ['pending', 'working'].includes(state.mergeRequest.status);
-  $('#approve').textContent = requested ? 'Merge requested' : 'Approve & merge';
+  $('#approve').textContent = requested ? 'Merge requested' : state.merge?.keepCommits ? `Approve & merge · ${commitCount(state.merge.commits.length)}` : 'Approve & merge';
   $('#approve').disabled = Boolean(state.mergeBlocker);
-  $('#approve').title = state.mergeBlocker || 'Send the full branch approval to the conversation that wrote this change';
+  $('#approve').title = state.mergeBlocker || `Send the full branch approval to the conversation that wrote this change${state.merge?.keepCommits ? '; the branch lands as its own commits, not squashed' : ''}`;
   // Disabled buttons get no pointer events, so their title never shows; the reason stays visible beside the button.
   $('#approve-blocker').hidden = !state.mergeBlocker;
   $('#approve-blocker').textContent = $('#approve-blocker').title = state.mergeBlocker || '';
@@ -220,7 +220,7 @@ function renderMergeRequest() {
   box.hidden = !request; box.replaceChildren();
   if (!request) return;
   box.append(el('strong', '', request.status === 'merged' ? 'Merged' : (request.status === 'working' || request.status === 'pending' && request.delivery === 'started') ? 'Agent is handling the merge' : request.status === 'blocked' ? 'Merge needs attention' : request.status === 'cancelled' ? 'Approval withdrawn' : 'Merge requested'));
-  box.append(el('span', '', request.status === 'merged' ? `${request.branch} merged into ${request.target}. Follow the result in the agent conversation.` : request.summary));
+  box.append(el('span', '', request.status === 'merged' ? `${request.branch} merged into ${request.target}${request.keepCommits && request.mergedCommits ? ` as ${commitCount(request.mergedCommits.length)}` : ''}. Follow the result in the agent conversation.` : request.keepCommits ? `Lands as separate commits, not squashed. ${request.summary}` : request.summary));
   if (!watchedMerge && ['pending', 'blocked'].includes(request.status)) {
     if (request.threadId && (!request.agent || request.agent.provider === 'codex')) {const link = el('a', '', 'Open agent chat'); link.href = 'codex://threads/' + encodeURIComponent(request.threadId); box.append(link);}
     box.append(button('Copy request', async () => {await navigator.clipboard.writeText(request.prompt); notice('Copied request. Paste it in the agent chat.');}));
@@ -1388,10 +1388,16 @@ $('#send-form').onsubmit = event => {
   });
 };
 let mergeRevision;
+let mergeKeepCommits;
 $('#approve').onclick = () => {
-  mergeRevision = state.merge.revision;
+  mergeRevision = state.merge.revision; mergeKeepCommits = state.merge.keepCommits;
   $('#merge-description').textContent = `Ask the agent to merge the full ${state.branch} branch into ${state.target}?`;
-  $('#merge-summary').textContent = `Approve all ${state.merge.fileCount} files in the full diff, including filtered files. The agent will first update from the latest ${state.target}, then handle comments, fix failing checks and resolve conflicts, then merge with one final commit. These corrections are covered by your approval; you do not need to resolve comment flags or approve again.`;
+  const keep = state.merge.keepCommits, commits = state.merge.commits || [];
+  $('#merge-summary').textContent = `Approve all ${state.merge.fileCount} files in the full diff, including filtered files. The agent will first update from the latest ${state.target}, then handle comments, fix failing checks and resolve conflicts, then merge ${keep ? `the branch's ${commitCount(commits.length)} as they are, without squashing them; uncommitted changes are amended into the last commit` : 'with one final commit'}. These corrections are covered by your approval; you do not need to resolve comment flags or approve again.`;
+  $('#merge-commits').hidden = !keep;
+  $('#merge-commits').replaceChildren(...(keep ? commits.map(c => el('li', c.merge ? 'merge-commit' : '', `${c.commit.slice(0, 12)} ${c.subject}${c.merge ? ' (merge commit: the agent rebases it away)' : ''}`)) : []));
+  $('#title-label-text').textContent = keep ? 'Queue title' : 'Commit title';
+  $('#description-label-text').textContent = keep ? 'Queue description (not written into the commits)' : 'Commit description';
   if (demoMissing(state.demos)) $('#merge-summary').textContent += ` No demo recording is attached, although ${uiChanges(state.demos)} the app UI.`;
   $('#merge-agent-note').textContent = state.agent ? `Saves your approval and sends the merge request to the ${agentName(state.agent)} conversation that wrote this change, just like review comments. Follow its progress and reply there. Commit notes are optional; the agent will finalize them.` : 'Start review from your Codex, Claude or Antigravity session so the merge can be handed to the correct agent.';
   const form = $('#merge-form');
@@ -1405,7 +1411,7 @@ $('#merge-form').onsubmit = event => {
   run(async () => {
     const form = event.target, submit = form.querySelector('.primary'); submit.disabled = true;
     try {
-      state = await api('merge', {revision: mergeRevision, title: form.elements.title.value, description: form.elements.description.value, instructions: form.elements.instructions.value});
+      state = await api('merge', {revision: mergeRevision, keepCommits: Boolean(mergeKeepCommits), title: form.elements.title.value, description: form.elements.description.value, instructions: form.elements.instructions.value});
       $('#merge-dialog').close(); updateChrome(); notice('Approval saved. The merge request will be sent to the original agent conversation when its queue turn begins.');
     } finally {submit.disabled = false;}
   });

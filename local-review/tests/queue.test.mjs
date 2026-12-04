@@ -23,6 +23,24 @@ test('queue cards display all states and keep untrusted titles and paths as text
   } finally {delete globalThis.document;}
 });
 
+test('keep-commits approvals list the commits they land instead of one squashed commit', () => {
+  globalThis.document = {createElement: element, createDocumentFragment: () => element('fragment')};
+  try {
+    const root = element('root');
+    const waiting = {id: 'abc', branch: 'withdraw', target: 'main', phase: 'waiting', status: 'pending', position: 1, requestedAt: '2026-10-13T10:00:00Z', keepCommits: true,
+      commits: [{commit: 'a'.repeat(40), subject: 'feat(withdraw): amount'}, {commit: 'b'.repeat(40), subject: 'feat(withdraw): <review>'}]};
+    const merged = {...waiting, id: 'def', phase: 'merged', status: 'merged', finishedAt: '2026-10-13T11:00:00Z', mergedCommits: [{commit: 'c'.repeat(40), subject: 'feat(withdraw): amount'}]};
+    const squashed = {...waiting, id: 'ghi', keepCommits: false};
+    renderQueue(root, {pending: [waiting, squashed], attention: [], recent: [merged]}, 'token');
+    const nodes = [], walk = node => {nodes.push(node); node.children.forEach(walk);}; walk(root);
+    const texts = nodes.map(node => node.textContent);
+    assert.ok(texts.includes('Lands as 2 commits, not squashed'));
+    assert.ok(texts.includes('aaaaaaaaaaaa feat(withdraw): amount\nbbbbbbbbbbbb feat(withdraw): <review>'));
+    assert.ok(texts.includes('Landed as 1 commit, not squashed'));
+    assert.equal(texts.filter(text => /commits?, not squashed/.test(text ?? '')).length, 2, 'A squashing approval shows no series');
+  } finally {delete globalThis.document;}
+});
+
 test('queue offers a push once empty or after a waiting approval and shows its result', () => {
   globalThis.document = {createElement: element, createDocumentFragment: () => element('fragment')};
   try {

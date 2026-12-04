@@ -2676,6 +2676,183 @@ if '--output-last-message' in sys.argv:
             self.review.rebase_onto_target(request['id'])
         self.assertEqual(self.git('rev-parse', 'HEAD'), before, 'A moved pin needs its checkout updated by the agent')
 
+    def commit_series(self):
+        """Two commits on the feature branch; the second keeps its own author, date and body."""
+        self.git('commit', '-qam', 'feat(test): first')
+        self.write('b.txt', 'b\n')
+        self.git('add', 'b.txt')
+        subprocess.run(['git', 'commit', '-qm', 'fix(test): second\n\nKeeps its body.'], cwd=self.root, check=True,
+                       env={**os.environ, 'GIT_AUTHOR_NAME': 'Author', 'GIT_AUTHOR_EMAIL': 'author@example.com', 'GIT_AUTHOR_DATE': '1000000000 +0100'})
+        return self.git('rev-parse', 'HEAD~1'), self.git('rev-parse', 'HEAD')
+
+    def keep_commits_approval(self):
+        self.review.session['mergeDraft'] = {'title': '', 'description': '', 'keepCommits': True}
+        self.review.save_session('mergeDraft')
+        self.review.refresh()
+        return self.review.request_merge(self.review.approval_revision(), '', '', '', True)
+
+    def execute_keep_commits(self, request, merge_command=None):
+        """Execute with a merge command that fast-forwards the target to the branch, like wt merge --no-commit --no-rebase."""
+        config = json.loads(json.dumps(m.CONFIG))
+        config['merge']['command'] = ['wt', 'merge', '{target}']
+        calls, failure = [], None
+        def command(args, **kwargs):
+            calls.append(args)
+            if args[0] == 'git':
+                self.git(*args[1:])
+            else:
+                (merge_command or (lambda: self.git('update-ref', 'refs/heads/main', 'HEAD')))()
+        with patch.object(self.review, 'command', side_effect=command), patch.object(m, 'load_config', return_value=config):
+            try:
+                self.review.execute_queued_merge(request['id'], 'feat(test): series', 'Lands the series.')
+            except ValueError as error:
+                failure = error
+        return calls, failure
+
+    def subjects(self, revisions):
+        return self.git('log', '--reverse', '--format=%s', revisions).splitlines()
+
+    def test_keep_commits_is_drafted_by_the_agent_shown_and_frozen_in_the_approval(self):
+        first, second = self.commit_series()
+        self.review.begin_iteration('series', 'Split per screen')
+        self.review.finish_iteration('series', 'Done', 'feat(test): series', 'Lands as two commits.', keep_commits=True)
+        self.review.refresh()
+        merge = self.review.state()['merge']
+        self.assertTrue(merge['keepCommits'])
+        self.assertEqual([(c['commit'], c['subject'], c['merge']) for c in merge['commits']],
+                         [(first, 'feat(test): first', False), (second, 'fix(test): second', False)])
+        with self.assertRaisesRegex(ValueError, 'changed whether the branch lands as separate commits'):
+            self.review.request_merge(self.review.approval_revision(), '', '', '', False)
+        request = self.review.request_merge(self.review.approval_revision(), '', '', '', True)
+        self.assertTrue(request['keepCommits'])
+        self.assertEqual(request['commits'], [{'commit': first, 'subject': 'feat(test): first'}, {'commit': second, 'subject': 'fix(test): second'}])
+        self.assertIn(m.KEEP_COMMITS, request['prompt'])
+        self.assertNotIn('Prepare one sensible commit', request['prompt'])
+        entry = m.merge_queue(self.review.store)['pending'][0]
+        self.assertEqual((entry['keepCommits'], len(entry['commits'])), (True, 2))
+        self.review.begin_iteration('squash', 'Squash after all')
+        self.review.finish_iteration('squash', 'Done', 'feat(test): series', 'Lands as one commit.')
+        self.assertNotIn('keepCommits', self.review.session['mergeDraft'], 'Each interaction states the mode again')
+        self.assertTrue(self.review.merge_request()['keepCommits'], 'The approval keeps the mode the person approved')
+
+    def test_squashing_stays_the_default(self):
+        self.commit_series()
+        self.review.refresh()
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        self.assertFalse(request['keepCommits'])
+        self.assertNotIn('commits', request)
+        self.assertEqual(self.review.state()['merge']['commits'], [])
+        self.assertIn('Prepare one sensible commit', request['prompt'])
+        calls, failure = self.execute_keep_commits(request)
+        self.assertIsNone(failure)
+        self.assertEqual(self.subjects('HEAD~1..main'), ['feat(test): series'])
+        self.assertNotIn('mergedCommits', self.review.merge_request())
+
+    def test_keep_commits_execution_lands_each_commit_and_amends_uncommitted_content(self):
+        first, second = self.commit_series()
+        start = self.git('rev-parse', 'main')
+        self.write('notes.txt', 'uncommitted approved file\n')
+        request = self.keep_commits_approval()
+        calls, failure = self.execute_keep_commits(request)
+        self.assertIsNone(failure, self.review.job['log'])
+        self.assertNotIn(['git', 'reset', '--soft', start], calls, 'Nothing is squashed')
+        self.assertIn(['git', 'commit', '--amend', '--no-edit'], calls)
+        self.assertEqual(self.subjects(f'{start}..main'), ['feat(test): first', 'fix(test): second'])
+        self.assertEqual(self.git('rev-parse', 'main~1'), first, 'Commits before the last land unchanged')
+        self.assertIn('notes.txt', self.git('show', '--name-only', '--format=', 'main'), 'Uncommitted content joins the last commit')
+        self.assertEqual(self.git('log', '-1', '--format=%ae %B', 'main'), 'author@example.com fix(test): second\n\nKeeps its body.')
+        saved = self.review.merge_request()
+        self.assertEqual(saved['status'], 'merged')
+        self.assertEqual(saved['mergedCommit'], self.git('rev-parse', 'main'))
+        self.assertEqual(saved['mergedCommits'], [{'commit': first, 'subject': 'feat(test): first'},
+                                                  {'commit': self.git('rev-parse', 'main'), 'subject': 'fix(test): second'}])
+        self.assertIn('Landing 2 commits as they are', saved['summary'])
+        landed = m.landed_merge(self.review.common, {**saved, 'status': 'working', 'mergePid': None})
+        self.assertEqual(landed['mergedCommits'], saved['mergedCommits'], 'A worker that exits after landing is recorded with every commit')
+
+    def test_keep_commits_replays_the_series_onto_a_moved_target(self):
+        first, second = self.commit_series()
+        self.write('notes.txt', 'uncommitted approved file\n')
+        request = self.keep_commits_approval()
+        advanced = self.approved_commit(self.git('rev-parse', 'main'), 'other.txt', 'landed meanwhile\n')
+        self.git('update-ref', 'refs/heads/main', advanced)
+        self.review.refresh()
+        self.review.merge_keep_commits = True
+        self.review.rebase_onto_target(request['id'])
+        self.assertEqual(self.git('rev-parse', 'HEAD~2'), advanced)
+        self.assertEqual(self.subjects(f'{advanced}..HEAD'), ['feat(test): first', 'fix(test): second'])
+        self.assertEqual(self.git('log', '-1', '--format=%an <%ae> %ad %B', '--date=raw', 'HEAD'),
+                         'Author <author@example.com> 1000000000 +0100 fix(test): second\n\nKeeps its body.')
+        self.assertEqual(self.git('status', '--porcelain'), '?? notes.txt', 'Uncommitted content stays uncommitted on the replayed tip')
+        self.assertEqual((self.root / 'other.txt').read_text(), 'landed meanwhile\n')
+        self.assertIn('Replayed 2 commits', self.review.job['log'])
+        conflicting = self.approved_commit(advanced, 'b.txt', 'other b\n')
+        self.git('update-ref', 'refs/heads/main', conflicting)
+        self.review.refresh()
+        before = self.git('rev-parse', 'HEAD')
+        with self.assertRaisesRegex(ValueError, 'Rebase, resolve, validate and retry the same request'):
+            self.review.rebase_onto_target(request['id'])
+        self.assertEqual((self.git('rev-parse', 'HEAD'), self.git('status', '--porcelain')), (before, '?? notes.txt'),
+                         'A conflict leaves the prepared branch untouched')
+
+    def test_keep_commits_execution_rebases_and_records_the_landed_series(self):
+        self.commit_series()
+        request = self.keep_commits_approval()
+        advanced = self.approved_commit(self.git('rev-parse', 'main'), 'other.txt', 'landed meanwhile\n')
+        self.git('update-ref', 'refs/heads/main', advanced)
+        calls, failure = self.execute_keep_commits(request)
+        self.assertIsNone(failure, self.review.job['log'])
+        self.assertEqual(self.subjects(f'{advanced}..main'), ['feat(test): first', 'fix(test): second'])
+        self.assertEqual([c['subject'] for c in self.review.merge_request()['mergedCommits']], ['feat(test): first', 'fix(test): second'])
+        self.assertNotIn(['git', 'commit', '--amend', '--no-edit'], calls, 'A clean worktree adds nothing to the last commit')
+        self.assertEqual(self.git('show', 'main:other.txt'), 'landed meanwhile', 'The landed tip keeps what the target gained meanwhile')
+
+    def test_keep_commits_refuses_merges_unconventional_titles_and_a_squashing_merge_command(self):
+        self.commit_series()
+        self.git('commit', '-q', '--allow-empty', '-m', 'wip')
+        request = self.keep_commits_approval()
+        _, failure = self.execute_keep_commits(request)
+        self.assertRegex(str(failure), '"wip" is not titled as a Conventional Commit')
+        self.assertEqual(self.review.merge_request()['status'], 'pending')
+        self.git('reset', '-q', '--hard', 'HEAD~1')
+        self.git('checkout', '-q', '-b', 'side', 'main')
+        self.write('c.txt', 'c\n')
+        self.git('add', 'c.txt')
+        self.git('commit', '-qm', 'feat(test): side')
+        self.git('checkout', '-q', 'feature')
+        self.git('merge', '-q', '--no-ff', '-m', 'chore(test): merge side', 'side')
+        self.review.refresh()
+        _, failure = self.execute_keep_commits(request)
+        self.assertRegex(str(failure), 'is a merge commit')
+        self.git('reset', '-q', '--hard', 'HEAD~1')
+        self.review.refresh()
+        squash = lambda: self.git('update-ref', 'refs/heads/main', self.git('commit-tree', 'HEAD^{tree}', '-p', 'main', '-m', 'feat(test): squashed'))
+        _, failure = self.execute_keep_commits(request, merge_command=squash)
+        self.assertRegex(str(failure), 'does not contain the branch tip')
+        self.assertEqual(self.review.merge_request()['status'], 'pending')
+
+    def test_keep_commits_leader_validates_its_tip_with_the_batch(self):
+        self.commit_series()
+        request = self.keep_commits_approval()
+        (follower,) = self.queued_batch(('c.txt', 'c\n'))
+        m.write_json(Path(follower['path']), {**follower, 'requestedAt': '9999-01-01T00:00:00+00:00'})
+        config = self.batch_config(['true', '{commit}'])
+        config['merge']['command'] = ['wt', 'merge', '{target}']
+        calls = []
+        def command(args, **kwargs):
+            calls.append((args, kwargs.get('env')))
+            if args[0] == 'git':
+                self.git(*args[1:])
+            else:
+                self.git('update-ref', 'refs/heads/main', 'HEAD')
+        with patch.object(self.review, 'command', side_effect=command), patch.object(m, 'load_config', return_value=config):
+            self.review.execute_queued_merge(request['id'], 'feat(test): series', 'Validated with the queue.')
+        batch = next(m.batch_for(self.review.store, request['id']))
+        self.assertEqual((batch['status'], [member['id'] for member in batch['members']]), ('passed', [request['id'], follower['id']]))
+        self.assertEqual(batch['members'][0]['tree'], self.git('rev-parse', 'main^{tree}'), 'The batch validates the tip the series lands with')
+        self.assertEqual(calls[-1], (['wt', 'merge', 'main'], {'SKIP_TESTS': '1', 'BATCH': batch['id']}))
+        self.assertEqual(len(self.review.merge_request()['mergedCommits']), 2)
+
     def test_rebase_refuses_content_saved_while_merging(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
         advanced = self.approved_commit(self.git('rev-parse', 'main'), 'other.txt', 'landed meanwhile\n')

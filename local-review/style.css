@@ -703,6 +703,9 @@ header,.toolbar,.iteration-bar,#notice {flex-shrink:0}
   flex-wrap:wrap;
 }
 #merge-request-status[hidden], #review-handoff-status[hidden] {display:none}
+#merge-commits {margin:0 0 12px; padding-left:24px; max-height:180px; overflow:auto; font:12px/1.5 ui-monospace,monospace; overflow-wrap:anywhere}
+#merge-commits[hidden] {display:none}
+#merge-commits .merge-commit {color:var(--muted)}
 #review-handoff-status {background:#202530; border-bottom:1px solid var(--border); padding:12px 25px; display:flex; align-items:center; gap:12px; flex-wrap:wrap}
 #review-handoff-status > span {flex:1; white-space:pre-wrap; max-height:160px; overflow:auto}
 .comment .sent {color:var(--muted)}
