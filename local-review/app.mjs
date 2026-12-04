@@ -1388,9 +1388,10 @@ $('#send-form').onsubmit = event => {
   });
 };
 let mergeRevision;
-let mergeKeepCommits;
+let mergeKeepCommits, mergeCommits;
 $('#approve').onclick = () => {
   mergeRevision = state.merge.revision; mergeKeepCommits = state.merge.keepCommits;
+  mergeCommits = mergeKeepCommits ? (state.merge.commits || []).map(c => c.commit) : undefined;
   $('#merge-description').textContent = `Ask the agent to merge the full ${state.branch} branch into ${state.target}?`;
   const keep = state.merge.keepCommits, commits = state.merge.commits || [];
   $('#merge-summary').textContent = `Approve all ${state.merge.fileCount} files in the full diff, including filtered files. The agent will first update from the latest ${state.target}, then handle comments, fix failing checks and resolve conflicts, then merge ${keep ? `the branch's ${commitCount(commits.length)} as they are, without squashing them; uncommitted changes are amended into the last commit` : 'with one final commit'}. These corrections are covered by your approval; you do not need to resolve comment flags or approve again.`;
@@ -1411,7 +1412,7 @@ $('#merge-form').onsubmit = event => {
   run(async () => {
     const form = event.target, submit = form.querySelector('.primary'); submit.disabled = true;
     try {
-      state = await api('merge', {revision: mergeRevision, keepCommits: Boolean(mergeKeepCommits), title: form.elements.title.value, description: form.elements.description.value, instructions: form.elements.instructions.value});
+      state = await api('merge', {revision: mergeRevision, keepCommits: Boolean(mergeKeepCommits), commits: mergeCommits, title: form.elements.title.value, description: form.elements.description.value, instructions: form.elements.instructions.value});
       $('#merge-dialog').close(); updateChrome(); notice('Approval saved. The merge request will be sent to the original agent conversation when its queue turn begins.');
     } finally {submit.disabled = false;}
   });
