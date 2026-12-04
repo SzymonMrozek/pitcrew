@@ -4,6 +4,7 @@ import PitcrewMenuBarCore
 
 enum Tab: Hashable {
     case broker
+    case reviews
     case queue(ReviewStore)
 }
 
@@ -22,6 +23,21 @@ struct QueueState: Equatable {
     }
 }
 
+struct ReviewsState: Equatable {
+    var reading: ReviewsReading
+    var updated: Date
+
+    var reviews: [ActiveReviews.Review] {
+        if case let .reviews(reviews, _) = reading { return reviews.reviews }
+        return []
+    }
+
+    var server: ReviewServer? {
+        if case let .reviews(_, server) = reading { return server }
+        return nil
+    }
+}
+
 @MainActor
 @Observable
 final class Monitor {
@@ -29,9 +45,11 @@ final class Monitor {
     private(set) var brokerUpdated: Date?
     private(set) var stores: [ReviewStore] = []
     private(set) var queues: [ReviewStore: QueueState] = [:]
+    private(set) var reviews: [ReviewStore: ReviewsState] = [:]
     var selection: Tab = .broker
 
     @ObservationIgnored private let client: BrokerClient
+    @ObservationIgnored private let notifier: ReviewNotifier?
     @ObservationIgnored private let discovers: Bool
     @ObservationIgnored private var polling: [Task<Void, Never>] = []
     @ObservationIgnored private var brokerRefreshing = false
@@ -43,8 +61,10 @@ final class Monitor {
     static let discoveryInterval: TimeInterval = 30
 
     /// Watches `stores` alone when given; otherwise the stores saved last time and those discovery finds.
-    init(client: BrokerClient = BrokerClient(), stores: [ReviewStore]? = nil) {
+    /// Posts a notification through `notifier` when a review's new interaction is ready or a sent review fails.
+    init(client: BrokerClient = BrokerClient(), stores: [ReviewStore]? = nil, notifier: ReviewNotifier? = nil) {
         self.client = client
+        self.notifier = notifier
         discovers = stores == nil
         if let stores {
             self.stores = stores
@@ -93,8 +113,8 @@ final class Monitor {
         brokerUpdated = Date()
     }
 
-    /// Each store's reading lands as soon as it arrives, so one slow server doesn't hold up the others;
-    /// a reading for a store that discovery dropped meanwhile is discarded.
+    /// Each store's queue and reviews land as soon as they arrive, so one slow server doesn't hold up the others;
+    /// readings for a store that discovery dropped meanwhile are discarded.
     private func refreshQueues() async {
         guard !queuesRefreshing else { return }
         queuesRefreshing = true
@@ -103,17 +123,33 @@ final class Monitor {
             lastDiscovery = Date()
             await discover()
         }
-        await withTaskGroup(of: (ReviewStore, QueueReading).self) { group in
+        await withTaskGroup(of: (ReviewStore, QueueReading, ReviewsReading).self) { group in
             for store in stores {
-                group.addTask { (store, await readQueue(of: store)) }
-            }
-            for await (store, reading) in group where stores.contains(store) {
-                if queues[store]?.reading == reading {
-                    queues[store]?.updated = Date()
-                } else {
-                    queues[store] = QueueState(reading: reading, updated: Date())
+                group.addTask {
+                    async let queue = readQueue(of: store)
+                    async let reviews = readReviews(of: store)
+                    return (store, await queue, await reviews)
                 }
             }
+            for await (store, queue, reviews) in group where stores.contains(store) {
+                apply(queue, reviews, to: store)
+            }
+        }
+    }
+
+    private func apply(_ queue: QueueReading, _ reading: ReviewsReading, to store: ReviewStore) {
+        if queues[store]?.reading == queue {
+            queues[store]?.updated = Date()
+        } else {
+            queues[store] = QueueState(reading: queue, updated: Date())
+        }
+        if reviews[store]?.reading == reading {
+            reviews[store]?.updated = Date()
+        } else {
+            reviews[store] = ReviewsState(reading: reading, updated: Date())
+        }
+        if case let .reviews(active, _) = reading {
+            notifier?.post(for: active.reviews, in: store)
         }
     }
 
@@ -125,6 +161,7 @@ final class Monitor {
         guard merged != stores else { return }
         stores = merged
         queues = queues.filter { merged.contains($0.key) }
+        reviews = reviews.filter { merged.contains($0.key) }
         UserDefaults.standard.set(merged.map(\.path), forKey: storesKey)
         if case let .queue(store) = selection, !merged.contains(store) { selection = .broker }
     }
@@ -134,7 +171,24 @@ final class Monitor {
         return nil
     }
 
-    var tabs: [Tab] { [.broker] + stores.map(Tab.queue) }
+    var tabs: [Tab] { [.broker, .reviews] + stores.map(Tab.queue) }
+
+    /// Reviews across every repository by what they wait for.
+    var reviewCounts: (ready: Int, working: Int, attention: Int) {
+        reviews.values.flatMap(\.reviews).reduce((0, 0, 0)) { counts, review in
+            switch review.state {
+            case .ready: (counts.0 + 1, counts.1, counts.2)
+            case .working, .answering: (counts.0, counts.1 + 1, counts.2)
+            case .attention: (counts.0, counts.1, counts.2 + 1)
+            default: counts
+            }
+        }
+    }
+
+    /// The tab's name: "Merge queue", with the repository's review title when several repositories have queues.
+    func tabTitle(of store: ReviewStore) -> String {
+        stores.count > 1 ? "Queue · \(title(of: store))" : "Merge queue"
+    }
 
     /// Approvals waiting or merging across every repository, and those that need attention.
     var queueCounts: (pending: Int, attention: Int) {

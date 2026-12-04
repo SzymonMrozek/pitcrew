@@ -6,7 +6,7 @@ struct PitcrewMenuBarApp: App {
 
     init() {
         NSApplication.shared.setActivationPolicy(.accessory)
-        let monitor = Monitor()
+        let monitor = Monitor(notifier: ReviewNotifier())
         monitor.start()
         _monitor = State(initialValue: monitor)
     }

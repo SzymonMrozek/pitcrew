@@ -19,7 +19,11 @@ polling two local sources every two seconds:
 - **local-review**: each store's `shared-server.json` names the running shared
   server (`http://127.0.0.1:<port>/#<token>`) and its PID. The app asks that
   server for `/api/queue` with the token in `X-Review-Token`, the same request
-  the queue page makes.
+  the queue page makes, and for `/api/reviews`, the reviews that haven't
+  merged with the state each waits in. The server works out that state, from
+  the review's interactions, the review sent to its agent, its approval and
+  the times a review page was active, so the app never reads the store's files
+  itself.
 
 `PitcrewMenuBarCore` holds everything that isn't a view: wire format,
 decoding, discovery, formatting. The app target holds the views, the icon and
@@ -28,7 +32,8 @@ the polling model.
 ## Invariants
 
 1. **Read only.** The app never holds a broker resource, starts a review
-   server or writes to a store. Opening a page is the only action.
+   server or writes to a store. Opening a page and posting a notification are
+   its only actions.
 2. **The broker's own numbers, not the app's.** Busy cores are capacity minus
    the broker's measured idle cores; the brokered part is the sum of what the
    broker measured for its holders, capped at busy. The app doesn't sample the
@@ -36,7 +41,14 @@ the polling model.
 3. **Never wait on a source.** A missing socket returns at once; a broker gets
    two seconds, a review server three. A stopped source shows as stopped on
    its card and leaves the others updating.
-4. **A store is found from the server, not from the worktree that launched
+4. **Notify each interaction once, and only those that finished while the
+   app ran.** One that finished before launch was there to see in the card;
+   notifying it on every launch would bury the new ones. Keys macOS accepted
+   (`<review>/iteration/<id>`) persist, so a relaunch doesn't repeat one, and
+   one it refused, as before notifications are allowed, is tried again.
+   A notification names the store and review, never the page's address,
+   whose fragment is the server's token; the address is built on click.
+5. **A store is found from the server, not from the worktree that launched
    it.** The shared server outlives the worktree in its `--repo` argument, so
    discovery reads the path of the server's stderr, which is
    `<store>/shared-server.log`, and falls back to resolving `--repo`.
@@ -52,6 +64,10 @@ the polling model.
   broker's C sources, so the app builds on its own.
 
 ## Pitfalls
+
+- **Notifications need an app bundle.** `UNUserNotificationCenter` crashes
+  in a bare executable, so under `swift run` and `--render` the app posts
+  none.
 
 - **The window resizes to its content.** A card that grows or shrinks between
   polls, as holders come and go or a reason wraps, moves the whole window, and

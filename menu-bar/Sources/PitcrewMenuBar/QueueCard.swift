@@ -11,7 +11,7 @@ struct QueueCard: View {
         VStack(alignment: .leading, spacing: 14) {
             switch state?.reading {
             case let .queue(queue, server):
-                CardHeader(title: "\(title) merge queue", updated: state?.updated, trailing: summary(queue))
+                CardHeader(title: title, updated: state?.updated, trailing: summary(queue))
                 Divider()
                 pending(queue, server)
                 attention(queue, server)
@@ -20,16 +20,16 @@ struct QueueCard: View {
                     Message(symbol: "arrow.up.circle", text: push)
                 }
             case .serverStopped:
-                CardHeader(title: "\(title) merge queue", updated: state?.updated, trailing: "Server stopped")
+                CardHeader(title: title, updated: state?.updated, trailing: "Server stopped")
                 Message(
                     symbol: "pause.circle",
                     text: "The shared review server isn't running. It starts again with the next review command in this repository."
                 )
             case let .failed(message):
-                CardHeader(title: "\(title) merge queue", updated: state?.updated, trailing: "Unavailable")
+                CardHeader(title: title, updated: state?.updated, trailing: "Unavailable")
                 Message(symbol: "exclamationmark.triangle", text: message)
             case nil:
-                CardHeader(title: "\(title) merge queue", updated: nil, trailing: "")
+                CardHeader(title: title, updated: nil, trailing: "")
             }
         }
     }
@@ -47,8 +47,8 @@ struct QueueCard: View {
             ListSection(title: "Current queue", count: queue.pending.count) {
                 ForEach(queue.pending) { entry in
                     LinkRow(url: server.reviewPage(for: entry)) {
-                        EntryRow(entry: entry, symbol: symbol(for: entry), color: entry.isActive ? .accentColor : .secondary,
-                                 detail: detail(for: entry))
+                        EntryRow(title: entry.displayTitle, symbol: symbol(for: entry), color: entry.isActive ? .accentColor : .secondary,
+                                 detail: detail(for: entry), active: entry.isActive)
                     }
                 }
             }
@@ -61,7 +61,7 @@ struct QueueCard: View {
             ListSection(title: "Needs attention", count: queue.attention.count) {
                 ForEach(queue.attention) { entry in
                     LinkRow(url: server.reviewPage(for: entry)) {
-                        EntryRow(entry: entry, symbol: "exclamationmark.circle.fill", color: .red,
+                        EntryRow(title: entry.displayTitle, symbol: "exclamationmark.circle.fill", color: .red,
                                  detail: entry.summary?.nonBlank ?? entry.branch ?? "")
                     }
                 }
@@ -75,7 +75,7 @@ struct QueueCard: View {
             ListSection(title: "Recently merged", count: nil) {
                 ForEach(queue.recent.prefix(Self.recentLimit)) { entry in
                     LinkRow(url: server.reviewPage(for: entry)) {
-                        EntryRow(entry: entry, symbol: "checkmark.circle.fill", color: .green,
+                        EntryRow(title: entry.displayTitle, symbol: "checkmark.circle.fill", color: .green,
                                  detail: "merged \(Format.ago(Timestamp.parse(entry.finishedAt)))")
                     }
                 }
@@ -95,29 +95,6 @@ struct QueueCard: View {
     private func detail(for entry: MergeQueue.Entry) -> String {
         let requested = Timestamp.parse(entry.requestedAt).map { "approved \(Format.ago($0))" }
         return [entry.phaseLabel, entry.branch, requested].compactMap { $0 }.joined(separator: " · ")
-    }
-}
-
-private struct EntryRow: View {
-    var entry: MergeQueue.Entry
-    var symbol: String
-    var color: Color
-    var detail: String
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: symbol)
-                .foregroundStyle(color)
-                .font(.system(size: 12))
-                .frame(width: 14)
-                .symbolEffect(.pulse, isActive: entry.isActive)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(entry.displayTitle).font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
-                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).help(detail)
-            }
-            Spacer(minLength: 0)
-        }
-        .help(entry.displayTitle)
     }
 }
 

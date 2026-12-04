@@ -199,3 +199,28 @@ struct Badge: View {
     }
 }
 
+
+/// A one-line list row: a status symbol, a title and a secondary detail, each with its full text in a tooltip.
+struct EntryRow: View {
+    var title: String
+    var symbol: String
+    var color: Color
+    var detail: String
+    var active = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol)
+                .foregroundStyle(color)
+                .font(.system(size: 12))
+                .frame(width: 14)
+                .symbolEffect(.pulse, isActive: active)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
+                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).help(detail)
+            }
+            Spacer(minLength: 0)
+        }
+        .help(title)
+    }
+}

@@ -2,8 +2,9 @@
 
 A macOS menu bar app that shows what the other pitcrew tools are doing right
 now, without a terminal: how busy the Mac is and who holds it through the
-[resource-broker](../resource-broker), and what waits in each repository's
-[local-review](../local-review) merge queue.
+[resource-broker](../resource-broker), which [local-review](../local-review)
+reviews are open and what they wait for, and what waits in each repository's
+merge queue.
 
 The layout follows [CodexBar](https://github.com/steipete/CodexBar): a small
 two-meter icon in the menu bar, and a card per source behind a switcher.
@@ -18,10 +19,22 @@ two-meter icon in the menu bar, and a card per source behind a switcher.
   broker's share, memory pressure, heat and swapping; then the running
   commands with their weight, measured cores and memory, and the queue in
   admission order with why each waits.
-- **Merge queue card**, one per repository with a running review server: the
-  approval merging now and the ones waiting, approvals that need attention,
-  the latest merges and a scheduled push. A row opens its review; **Open merge
-  queue** opens the queue page.
+- **Reviews card**: every review whose worktree still has its branch and that
+  hasn't merged, across all repositories, grouped by what it waits for:
+  **Ready for review** (the agent finished an interaction nobody has looked at
+  yet), **Needs attention** (an approval or a review sent to the agent
+  failed), **Agent working**, **In merge queue** and **Waiting for you**. A
+  ready row opens its new interaction; any other opens the whole review.
+- **Merge queue card**, one per repository with a running review server, in a
+  tab named **Merge queue** (with the repository's name when there are
+  several): the approval merging now and the ones waiting, approvals that need
+  attention, the latest merges and a scheduled push. A row opens its review;
+  **Open merge queue** opens the queue page.
+- **Notifications.** When an agent finishes an interaction, macOS shows
+  **Agent answered your review** if it answered a review sent from the page,
+  else **New iteration ready to review**. Clicking one opens that
+  interaction. Only interactions that finish while the app runs are notified,
+  each once. macOS asks to allow notifications on the first launch.
 
 Everything refreshes every two seconds while the app runs. Every card has the
 same height and scrolls when its content is taller, and the tabs and the rows
@@ -38,7 +51,11 @@ Turn on **Launch at login** from the menu. `build-app.sh` only builds
 `.build/Pitcrew.app`. It needs macOS 14 and Swift 6.
 
 The broker card needs resource-broker release 3 or newer, which answers
-`status` with JSON; with an older broker the card says to reinstall it.
+`status` with JSON; with an older broker the card says to reinstall it. The
+reviews card and notifications need a review server from local-review 0.24.0
+or newer, which answers `/api/reviews`; an older one keeps running until the
+next review command from a checkout with the newer release replaces it, and
+the card says so meanwhile.
 `RESOURCE_BROKER_SOCKET` points the app at another broker, as it does the
 client:
 

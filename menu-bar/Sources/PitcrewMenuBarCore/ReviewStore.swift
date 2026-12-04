@@ -85,8 +85,20 @@ public struct ReviewServer: Sendable, Equatable {
         return URL(string: origin.absoluteString + query + "#" + token)!
     }
 
-    public var queueRequest: URLRequest {
-        var request = URLRequest(url: origin.appendingPathComponent("api/queue"), timeoutInterval: 3)
+    /// A review's page, on one interaction when given, as `--finish-iteration` prints its This iteration link.
+    public func reviewPage(session: String, iteration: String? = nil) -> URL {
+        let encode = { (value: String) in value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? value }
+        var query = "?review=" + encode(session)
+        if let iteration { query += "&iteration=" + encode(iteration) }
+        return URL(string: origin.absoluteString + query + "#" + token)!
+    }
+
+    public var queueRequest: URLRequest { apiRequest("api/queue") }
+
+    public var reviewsRequest: URLRequest { apiRequest("api/reviews") }
+
+    private func apiRequest(_ path: String) -> URLRequest {
+        var request = URLRequest(url: origin.appendingPathComponent(path), timeoutInterval: 3)
         request.setValue(token, forHTTPHeaderField: "X-Review-Token")
         request.cachePolicy = .reloadIgnoringLocalCacheData
         return request

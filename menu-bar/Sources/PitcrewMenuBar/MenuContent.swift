@@ -71,8 +71,14 @@ struct MenuContent: View {
         switch monitor.selection {
         case .broker:
             BrokerCard(reading: monitor.broker, updated: monitor.brokerUpdated)
+        case .reviews:
+            ReviewsCard(repositories: monitor.stores.map { store in
+                ReviewsCard.Repository(store: store, title: monitor.stores.count > 1 ? monitor.title(of: store) : nil,
+                                       state: monitor.reviews[store])
+            })
         case let .queue(store):
-            QueueCard(title: monitor.title(of: store), state: monitor.queues[store])
+            QueueCard(title: monitor.stores.count > 1 ? "Merge queue · \(monitor.title(of: store))" : "Merge queue",
+                      state: monitor.queues[store])
         }
     }
 
@@ -104,7 +110,7 @@ private struct TabSwitcher: View {
             ForEach(monitor.tabs, id: \.self) { tab in
                 TabButton(
                     title: title(tab),
-                    systemImage: tab == .broker ? "cpu" : "arrow.triangle.merge",
+                    systemImage: systemImage(tab),
                     selected: monitor.selection == tab,
                     indicator: indicator(tab)
                 ) {
@@ -117,7 +123,16 @@ private struct TabSwitcher: View {
     private func title(_ tab: Tab) -> String {
         switch tab {
         case .broker: "Broker"
-        case let .queue(store): monitor.title(of: store)
+        case .reviews: "Reviews"
+        case let .queue(store): monitor.tabTitle(of: store)
+        }
+    }
+
+    private func systemImage(_ tab: Tab) -> String {
+        switch tab {
+        case .broker: "cpu"
+        case .reviews: "text.bubble"
+        case .queue: "arrow.triangle.merge"
         }
     }
 
@@ -125,9 +140,12 @@ private struct TabSwitcher: View {
         switch tab {
         case .broker:
             return .meter(monitor.brokerStatus.flatMap(Utilization.init).map(\.busyFraction) ?? 0)
+        case .reviews:
+            let counts = monitor.reviewCounts
+            return .dots([(.red, counts.attention, 3), (.accentColor, counts.ready, 4), (.orange, counts.working, 3)])
         case let .queue(store):
             let queue = monitor.queues[store]?.queue
-            return .dots(pending: queue?.pending.count ?? 0, attention: queue?.attention.count ?? 0)
+            return .dots([(.red, queue?.attention.count ?? 0, 4), (.accentColor, queue?.pending.count ?? 0, 6)])
         }
     }
 }
@@ -135,7 +153,8 @@ private struct TabSwitcher: View {
 private struct TabButton: View {
     enum Indicator {
         case meter(Double)
-        case dots(pending: Int, attention: Int)
+        /// Up to `limit` dots of each colour, for `count` items.
+        case dots([(color: Color, count: Int, limit: Int)])
     }
 
     var title: String
@@ -168,15 +187,14 @@ private struct TabButton: View {
         switch indicator {
         case let .meter(fraction):
             Meter(fraction, color: selected ? .white : .accentColor).height(3)
-        case let .dots(pending, attention):
+        case let .dots(kinds):
             HStack(spacing: 3) {
-                ForEach(0..<min(attention, 4), id: \.self) { _ in
-                    Capsule().fill(selected ? Color.white : Color.red).frame(width: 8)
+                ForEach(Array(kinds.enumerated()), id: \.offset) { _, kind in
+                    ForEach(0..<min(kind.count, kind.limit), id: \.self) { _ in
+                        Capsule().fill(selected ? Color.white : kind.color).frame(width: 8)
+                    }
                 }
-                ForEach(0..<min(pending, 6), id: \.self) { _ in
-                    Capsule().fill(selected ? Color.white : Color.accentColor).frame(width: 8)
-                }
-                if pending + attention == 0 {
+                if kinds.allSatisfy({ $0.count == 0 }) {
                     Capsule().fill(selected ? Color.white.opacity(0.4) : Color.primary.opacity(0.15)).frame(width: 8)
                 }
             }
