@@ -469,6 +469,7 @@ test('merge confirmation keeps the reviewed diff identity across background stat
   assert.equal(form.elements.instructions.value, '', 'A new confirmation clears instructions from an earlier approval');
   assert.match(nodes['#merge-summary'].textContent, /No demo recording is attached, although 2 changed files affect the app UI\.$/);
   assert.equal(submitted.keepCommits, false);
+  assert.equal(submitted.commits, undefined);
   assert.deepEqual([nodes['#merge-commits'].hidden, nodes['#title-label-text'].textContent], [true, 'Commit title']);
   assert.match(nodes['#merge-summary'].textContent, /merge with one final commit/);
   state.demos = null;
@@ -483,6 +484,7 @@ test('merge confirmation keeps the reviewed diff identity across background stat
   state.merge = {...state.merge, keepCommits: false};
   nodes['#merge-form'].onsubmit({preventDefault() {}, target: form}); await pending;
   assert.equal(submitted.keepCommits, true, 'The approval carries the mode the person saw, even when the agent changes it meanwhile');
+  assert.deepEqual(submitted.commits, ['a'.repeat(40), 'b'.repeat(40)], 'and the series the confirmation listed');
 });
 
 

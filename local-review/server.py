@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.25.0'
+RELEASE = '0.25.1'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -621,13 +621,15 @@ def landed_merge(common, request):
             or process_alive(request.get('mergePid')) or process_group_alive(request.get('mergePid')):
         return None
     prepared = request['preparedCommit']
+    # A series landed only when its tip did; a squash that repeats the last commit's tree and message is not the series.
+    keep = request.get('keepCommits')
     try:
         tree = common_git(common, 'rev-parse', prepared + '^{tree}')
         message = common_git(common, 'log', '-1', '--format=%B', prepared)
         history = common_git(common, 'log', '--first-parent', '--reverse', '--format=%H %T %P', f'{request["preparedTarget"]}..{request["target"]}')
         landed = next((commit for commit, commit_tree, *parents in (line.split() for line in history.splitlines())
                        if commit == prepared or prepared in parents
-                       or (commit_tree == tree and common_git(common, 'log', '-1', '--format=%B', commit) == message)), None)
+                       or (not keep and commit_tree == tree and common_git(common, 'log', '-1', '--format=%B', commit) == message)), None)
     except ValueError:
         return None
     if not landed:
@@ -3093,7 +3095,7 @@ class Review:
     def drafted_commits(self):
         """The series the page shows before approval; a removed worktree whose history is gone shows none."""
         try:
-            return self.branch_commits(self.base, self.head)[-200:]
+            return self.branch_commits(self.base, self.head)
         except ValueError:
             return []
 
@@ -3429,11 +3431,11 @@ class Review:
     def merge_queue(self):
         return merge_queue(self.store)
 
-    def request_merge(self, revision, title, description, instructions='', keep_commits=None):
+    def request_merge(self, revision, title, description, instructions='', keep_commits=None, commits=None):
         with self.merge_request_lock():
-            return self.save_merge_request(revision, title, description, instructions, keep_commits)
+            return self.save_merge_request(revision, title, description, instructions, keep_commits, commits)
 
-    def save_merge_request(self, revision, title, description, instructions='', keep_commits=None):
+    def save_merge_request(self, revision, title, description, instructions='', keep_commits=None, commits=None):
         branch = self.branch
         if self.git('branch', '--show-current').strip() != self.branch:
             raise ValueError('The checked-out branch changed')
@@ -3458,6 +3460,11 @@ class Review:
         # The person approves the mode the page showed; a page from before the agent changed it must refresh first.
         if keep_commits is not None and keep_commits != drafted:
             raise ValueError('The agent changed whether the branch lands as separate commits. Refresh and review before approving.')
+        if commits is not None and (not isinstance(commits, list) or not all(isinstance(commit, str) for commit in commits)):
+            raise ValueError('Invalid commit list')
+        # Approval follows content, but a keep-commits approval also lands the series the confirmation listed.
+        if drafted and commits is not None and commits != [c['commit'] for c in self.branch_commits(self.git('merge-base', self.target, 'HEAD').strip())]:
+            raise ValueError('The branch\'s commits changed since the page loaded. Refresh and review the series before approving.')
         previous = self.merge_request()
         if previous and previous['status'] == 'cancelled' and process_alive(previous.get('mergePid')):
             raise ValueError('The withdrawn approval\'s merge attempt is still stopping. Approve again once it ends.')
@@ -3855,9 +3862,10 @@ class Review:
         if (self.git('branch', '--show-current').strip(), self.git('rev-parse', 'HEAD').strip()) != (branch, head) or \
                 self.snapshot('pre-rebase-' + request_id) != prepared:
             raise ValueError('Files or the branch changed while moving onto the target. Inspect, validate and retry the same request.')
-        self.git('reset', '--hard', self.git('commit-tree', content, '-p', tip, '-m', 'Prepared content').strip())
-        # A mixed reset keeps the uncommitted content in the worktree on top of the replayed tip.
-        self.git('reset', '-q', tip)
+        # The index and worktree take the content first, staged, so force-added files stay tracked; the branch then moves
+        # to the replayed tip, and an exit in between leaves the old commits with the replayed content uncommitted on top.
+        self.git('read-tree', '-u', '--reset', content)
+        self.git('update-ref', '-m', f'Replay onto {self.target}', 'HEAD', tip, head)
         self.log_merge(f'Replayed {len(commits)} commits onto {self.target} at {self.target_head[:12]}; the snapshot before it is {prepared}.\n')
 
     def log_merge(self, text):
@@ -3880,6 +3888,10 @@ class Review:
     def merge(self, revision, title, description):
         try:
             branch, target_head = self.branch, self.target_head
+            merge_command = self.config['merge']['command']
+            if getattr(self, 'merge_keep_commits', False) and merge_command[:2] == ['wt', 'merge'] and not {'--no-commit', '--no-squash'} & set(merge_command):
+                raise ValueError('The configured merge command squashes the branch, so it cannot land these commits as they are. '
+                                 'Add --no-commit or --no-squash to [merge] command, or ask for one squashed commit.')
             for preparation in self.config['merge']['prepare']:
                 if any(re.search(pattern, f['path']) for pattern in preparation.get('paths', ['']) for f in self.files):
                     self.command([arg.replace('{target}', self.target) for arg in preparation['command']])
@@ -3954,8 +3966,12 @@ class Review:
                 try:
                     common_git(self.common, 'merge-base', '--is-ancestor', committed, self.target)
                 except ValueError:
-                    raise ValueError(f'The merge command finished, but {self.target} does not contain the branch tip {committed[:12]}, so the commits did not land as they are. '
-                                     'Check that the merge command does not squash or rewrite commits.')
+                    if common_git(self.common, 'rev-parse', self.target) == self.target_head:
+                        raise ValueError(f'The merge command finished, but {self.target} does not contain the branch tip {committed[:12]}. '
+                                         'Check that the merge command lands the branch without squashing or rewriting commits.')
+                    # The content landed and the command may have removed the worktree, so the attempt cannot be retried.
+                    self.log_merge(f'The merge command rewrote the commits: {self.target} moved but does not contain the branch tip {committed[:12]}. '
+                                   'Recorded as merged with the commits that landed; check the merge command.\n')
             self.job['status'] = 'merged'
         except Exception as error:
             with self.lock:
@@ -4327,7 +4343,8 @@ class Handler(BaseHTTPRequestHandler):
                                 viewed.pop(file['id'], None)
                     review.edit_session(mark)
                 elif route == '/api/merge':
-                    review.request_merge(body.get('revision'), body.get('title', ''), body.get('description', ''), body.get('instructions', ''), body.get('keepCommits'))
+                    review.request_merge(body.get('revision'), body.get('title', ''), body.get('description', ''), body.get('instructions', ''),
+                                         body.get('keepCommits'), body.get('commits'))
                 elif route == '/api/merge/cancel':
                     review.cancel_merge_request(body.get('id'))
                 else:

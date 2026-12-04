@@ -501,7 +501,9 @@ interaction that should still land as a series; an interaction without it
 returns the branch to squashing. The review page shows the mode before you
 approve: **Approve & merge · 9 commits**, and the confirmation lists each
 commit. The approval records the mode and commits you saw. If the agent changes
-the mode after the page loaded, approving is refused until you refresh.
+the mode or the commits after the page loaded, approving is refused until you
+refresh. The merge agent may still fold corrections into the series afterwards,
+as it may correct a squashed merge.
 
 Execution for a keep-commits approval differs from the steps above in four places:
 
@@ -513,14 +515,17 @@ Execution for a keep-commits approval differs from the steps above in four place
   agent executes with summarize the series in the queue and are not written
   into any commit.
 - **A moved target.** Each commit is replayed onto the new target, keeping its
-  author, date and message, and uncommitted content stays uncommitted on the
-  replayed tip. The worktree is untouched until every commit applies, and a
+  author, date and message, and uncommitted content stays uncommitted, staged,
+  on the replayed tip. The worktree is untouched until every commit applies, and a
   conflict stops with the usual *Rebase, resolve, validate and retry the same
   request* error.
 - **Merging.** The default merge command, `wt merge <target> --no-commit
   --no-rebase`, already fast-forwards the target to the prepared tip without
-  squashing. A merge command that squashes or rewrites the commits fails the
-  attempt, because the target must contain the branch tip afterwards.
+  squashing. A `wt merge` command without `--no-commit` or `--no-squash` is
+  refused before anything runs. When the target doesn't contain the branch tip
+  afterwards, the attempt fails if the target didn't move. If the command
+  landed the content rewritten, the approval is recorded as merged with what
+  landed and a warning, because the command may have removed the worktree.
 - **The record.** The approval lists every landed commit in `mergedCommits`,
   oldest first. It counts as merged once the target contains the branch tip,
   including when the worker exited after the merge command landed it.
