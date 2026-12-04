@@ -336,6 +336,12 @@ test('withdraw approval shows while pending and while the leader\'s merge batch 
   assert.deepEqual(buttons({id: 'r', status: 'working', withdrawable: false, summary: ''}), [], 'Once the merge command can run, withdrawal is gone');
   context.watchedMerge = 'r';
   assert.deepEqual(buttons({id: 'r', status: 'working', withdrawable: true, summary: ''}), [], 'Saved merge views cannot withdraw');
+  context.commitCount = count => `${count} commit${count === 1 ? '' : 's'}`;
+  const text = request => {context.state.mergeRequest = request; context.renderMergeRequest(); return box.children[1].textContent;};
+  assert.equal(text({id: 'r', status: 'pending', keepCommits: true, summary: 'Waiting.'}), 'Lands as separate commits, not squashed. Waiting.');
+  assert.equal(text({id: 'r', status: 'merged', keepCommits: true, branch: 'withdraw', target: 'main', mergedCommits: [{}, {}]}),
+    'withdraw merged into main as 2 commits. Follow the result in the agent conversation.');
+  assert.equal(text({id: 'r', status: 'merged', branch: 'withdraw', target: 'main'}), 'withdraw merged into main. Follow the result in the agent conversation.');
 });
 
 test('approve & merge shows the server reason beside the button whenever it is disabled', () => {
@@ -355,6 +361,11 @@ test('approve & merge shows the server reason beside the button whenever it is d
   context.state = {mergeRequest: {status: 'pending'}, mergeBlocker: 'A merge is already requested.'};
   render();
   assert.deepEqual([nodes['#approve'].textContent, nodes['#approve'].disabled, nodes['#approve-blocker'].textContent], ['Merge requested', true, 'A merge is already requested.']);
+  context.commitCount = count => `${count} commit${count === 1 ? '' : 's'}`;
+  context.state = {mergeRequest: null, mergeBlocker: null, merge: {keepCommits: true, commits: [{}, {}, {}]}};
+  render();
+  assert.equal(nodes['#approve'].textContent, 'Approve & merge · 3 commits');
+  assert.match(nodes['#approve'].title, /lands as its own commits, not squashed/);
 });
 
 test('filtered files explain matching defaults and custom exclusions', () => {
@@ -432,12 +443,14 @@ test('merge confirmation keeps the reviewed diff identity across background stat
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
   const merge = source.slice(source.indexOf('let mergeRevision;'), source.indexOf("document.addEventListener('keydown', event =>"));
   const form = {elements: {title: {}, description: {}, instructions: {}}, querySelector: () => ({disabled: false})};
-  const nodes = {'#approve': {}, '#merge-description': {}, '#merge-summary': {}, '#merge-agent-note': {}, '#merge-form': form, '#merge-dialog': {showModal() {}, close() {}}};
+  const nodes = {'#approve': {}, '#merge-description': {}, '#merge-summary': {}, '#merge-agent-note': {}, '#merge-form': form, '#merge-dialog': {showModal() {}, close() {}},
+    '#merge-commits': {replaceChildren(...items) {this.items = items;}}, '#title-label-text': {}, '#description-label-text': {}};
   let submitted, pending;
   const state = {branch: 'feature', target: 'main', agent: {provider: 'codex'}, merge: {revision: 'reviewed-diff', fileCount: 3, draft: {title: '', description: ''}}};
   const demoMissing = demos => Boolean(demos?.uiPaths.length && !demos.total && !demos.skipped);
   const uiChanges = demos => `${demos.uiPaths.length} changed files affect`;
-  const context = vm.createContext({state, agentName: () => "Codex", $: selector => nodes[selector], updateChrome() {}, notice() {}, demoMissing, uiChanges,
+  const commitCount = count => `${count} commit${count === 1 ? '' : 's'}`, el = (tag, className, text) => ({tag, className, textContent: text});
+  const context = vm.createContext({state, agentName: () => "Codex", $: selector => nodes[selector], updateChrome() {}, notice() {}, demoMissing, uiChanges, commitCount, el,
     run: action => {pending = action();}, api: async (path, body) => {submitted = body; return state;},
   });
   vm.runInContext(merge, context); nodes['#approve'].onclick();
@@ -455,6 +468,21 @@ test('merge confirmation keeps the reviewed diff identity across background stat
   nodes['#approve'].onclick();
   assert.equal(form.elements.instructions.value, '', 'A new confirmation clears instructions from an earlier approval');
   assert.match(nodes['#merge-summary'].textContent, /No demo recording is attached, although 2 changed files affect the app UI\.$/);
+  assert.equal(submitted.keepCommits, false);
+  assert.deepEqual([nodes['#merge-commits'].hidden, nodes['#title-label-text'].textContent], [true, 'Commit title']);
+  assert.match(nodes['#merge-summary'].textContent, /merge with one final commit/);
+  state.demos = null;
+  state.merge = {revision: 'series', fileCount: 3, draft: {title: '', description: ''}, keepCommits: true,
+    commits: [{commit: 'a'.repeat(40), subject: 'feat(withdraw): amount', merge: false}, {commit: 'b'.repeat(40), subject: '<b>merge</b>', merge: true}]};
+  nodes['#approve'].onclick();
+  assert.match(nodes['#merge-summary'].textContent, /merge the branch's 2 commits as they are, without squashing them; uncommitted changes are amended into the last commit/);
+  assert.equal(nodes['#merge-commits'].hidden, false);
+  assert.deepEqual(nodes['#merge-commits'].items.map(item => [item.className, item.textContent]),
+    [['', 'aaaaaaaaaaaa feat(withdraw): amount'], ['merge-commit', 'bbbbbbbbbbbb <b>merge</b> (merge commit: the agent rebases it away)']]);
+  assert.deepEqual([nodes['#title-label-text'].textContent, nodes['#description-label-text'].textContent], ['Queue title', 'Queue description (not written into the commits)']);
+  state.merge = {...state.merge, keepCommits: false};
+  nodes['#merge-form'].onsubmit({preventDefault() {}, target: form}); await pending;
+  assert.equal(submitted.keepCommits, true, 'The approval carries the mode the person saw, even when the agent changes it meanwhile');
 });
 
 

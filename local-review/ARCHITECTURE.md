@@ -119,7 +119,9 @@ Replace these freely:
 - **Worktrunk for merging.** The default merge command is
   `wt merge --no-commit --no-rebase`, so the repository's merge hooks (lint,
   affected tests, cleanup) run in one place. Any command that merges a prepared,
-  committed branch works.
+  committed branch works. Keep-commits approvals need one that fast-forwards
+  or merges the prepared tip without rewriting it; the tool squashes, not the
+  command.
 - **Jev for ranking.** Any evaluator that returns a 0–1 likelihood per question
   fits. The path-based fallback is always there.
 - **Swift and Elixir for code navigation.** Definitions and callers come from

@@ -4,7 +4,8 @@ A local code review page and merge queue for work done in git worktrees,
 most of it by coding agents. You review a worktree's diff in the browser,
 comment, and click **Approve & merge**. The tool then hands the merge back to
 the Codex, Claude or Antigravity session that wrote the change. That agent rebases, handles
-your comments, validates, squashes to one commit and merges with
+your comments, validates, squashes to one commit (or [keeps the branch's
+commits](#keep-commits) when the agent prepared a series) and merges with
 [Worktrunk](https://github.com/max-sixty/worktrunk). Approvals from different
 worktrees wait in one queue, so merges never race each other.
 
@@ -87,7 +88,8 @@ review --finish-iteration turn-3 --summary "Improved snapshot navigation" \
 `--finish-iteration` prints the full review URL and a link to this iteration.
 The agent includes both in its reply. Titles must be Conventional Commits; the
 title and description describe the whole branch, because they become the final
-commit.
+commit. An agent that prepared the branch as a series of commits passes
+`--keep-commits` to land them as they are instead; see [Keep commits](#keep-commits).
 
 Agents must never open review or queue pages themselves, in any browser. If
 they do, a background tab can count as your review time, and the page can
@@ -462,7 +464,9 @@ Execution:
 3. runs each configured merge check whose paths match, such as launching the app
 4. checks for content drift and stages the prepared files
 5. backs up the branch tip to `refs/wt-backup/<branch>`
-6. squashes to one commit with your description as its body
+6. squashes to one commit with your description as its body, or, for a
+   [keep-commits](#keep-commits) approval, keeps the branch's commits and
+   amends anything uncommitted into the last one
 7. runs the merge command (`wt merge <target> --no-commit --no-rebase` by
    default), which runs your Worktrunk hooks and removes the worktree
 
@@ -481,6 +485,49 @@ request was delivered; the approval stays pending until the agent executes it.
 Delivery failures keep the same approval available for retry with
 `review --resume-merge-request <id>`. Older approvals retain their saved worker
 behavior and logs.
+
+### Keep commits
+
+Some branches read better as a series, such as a flow built one screen per
+commit. An agent that prepared one says so when it finishes the interaction:
+
+```bash
+review --finish-iteration turn-4 --keep-commits --summary "Split the flow per screen" \
+  --title "feat(withdraw): add the withdraw flow" --description-file /absolute/path/to/description.txt
+```
+
+The flag sets the mode for the next approval, so the agent passes it on every
+interaction that should still land as a series; an interaction without it
+returns the branch to squashing. The review page shows the mode before you
+approve: **Approve & merge · 9 commits**, and the confirmation lists each
+commit. The approval records the mode and commits you saw. If the agent changes
+the mode after the page loaded, approving is refused until you refresh.
+
+Execution for a keep-commits approval differs from the steps above in four places:
+
+- **Commits.** The branch must hold at least one commit, have no merge
+  commits, and title every commit as a Conventional Commit. Nothing is
+  squashed. Anything uncommitted at execution, including files written by
+  `merge.prepare`, is amended into the last commit, so the series always ends
+  in the content the checks validated. The `--title` and `--description` the
+  agent executes with summarize the series in the queue and are not written
+  into any commit.
+- **A moved target.** Each commit is replayed onto the new target, keeping its
+  author, date and message, and uncommitted content stays uncommitted on the
+  replayed tip. The worktree is untouched until every commit applies, and a
+  conflict stops with the usual *Rebase, resolve, validate and retry the same
+  request* error.
+- **Merging.** The default merge command, `wt merge <target> --no-commit
+  --no-rebase`, already fast-forwards the target to the prepared tip without
+  squashing. A merge command that squashes or rewrites the commits fails the
+  attempt, because the target must contain the branch tip afterwards.
+- **The record.** The approval lists every landed commit in `mergedCommits`,
+  oldest first. It counts as merged once the target contains the branch tip,
+  including when the worker exited after the merge command landed it.
+
+Merge checks, content-drift checks and batches apply unchanged: a batch
+validates the series' final tree, and the leader skips the batched checks only
+when its tip has the tree the batch validated.
 
 You can withdraw an approval while it's pending, and while its merge batch
 validates. A withdrawal during the batch stops the execution before the merge
@@ -501,6 +548,8 @@ page.
 The queue is one lock held from validation through cleanup. A waiting
 approval costs nothing until it is next: no agent run, rebase or tests start.
 A blocked worker moves to **Needs attention**, and the queue continues.
+A keep-commits approval's card lists the commits it lands, and once merged the
+commits that landed.
 
 **Push** sends `main` to its upstream (or the same branch on `origin`) from
 the shared review server once the queue is empty; the button names the

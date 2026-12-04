@@ -1,5 +1,7 @@
 const node = (tag, text, className) => {const result = document.createElement(tag); if (text !== undefined) result.textContent = text; if (className) result.className = className; return result;};
 
+export function commitCount(count) {return `${count} commit${count === 1 ? '' : 's'}`;}
+
 export function queueLabel(entry) {
   return ({waiting: `Waiting · #${entry.position}`, preparing: 'Preparing', batching: 'Validating batch', merging: 'Validating & merging', merged: 'Merged', blocked: 'Needs attention'})[entry.phase] || entry.phase;
 }
@@ -46,6 +48,12 @@ export function renderQueue(root, state, token, pushActions = null) {
       const heading = node('div', undefined, 'queue-card-heading');
       heading.append(node('strong', entry.title || entry.branch), node('span', queueLabel(entry), 'queue-phase'));
       card.append(heading, node('p', `${entry.branch} → ${entry.target}`, 'muted'));
+      if (entry.keepCommits) {
+        const commits = entry.mergedCommits || entry.commits || [], series = node('details');
+        series.append(node('summary', `${entry.mergedCommits ? 'Landed' : 'Lands'} as ${commitCount(commits.length)}, not squashed`));
+        series.append(node('pre', commits.map(c => `${c.commit.slice(0, 12)} ${c.subject}`).join('\n') || 'The agent commits the series before merging.', 'queue-paths'));
+        card.append(series);
+      }
       const date = entry.finishedAt || entry.requestedAt;
       const dateLabel = entry.finishedAt ? 'Merged' : entry.status === 'merged' ? 'Approved' : 'Queued';
       const time = node('time', `${dateLabel} ${new Date(date).toLocaleString()}`); time.dateTime = date;

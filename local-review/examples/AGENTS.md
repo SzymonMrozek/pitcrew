@@ -112,6 +112,10 @@ review --finish-iteration <id> --summary "<result of this interaction>" \
   --summary-file /absolute/path/to/summary.json
 ```
 
+Add `--keep-commits` when the branch is a deliberate series of commits, for
+example one per screen, that should land as it is instead of as one squashed
+commit. Pass it again on every later interaction that should keep the series.
+
 The summary file is the review's **Summary** tab: a JSON summary of the whole
 branch, in the format the local-review README describes. The reviewer reads it
 before any code and checks it for what agents most often get wrong: work nobody

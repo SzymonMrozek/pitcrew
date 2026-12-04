@@ -194,9 +194,10 @@
 </p>
 <p id="merge-summary">
 </p>
-<label id="title-label">Commit title<input name="title" placeholder="feat(review): add local review tool" maxlength="250">
+<ol id="merge-commits" hidden></ol>
+<label id="title-label"><span id="title-label-text">Commit title</span><input name="title" placeholder="feat(review): add local review tool" maxlength="250">
 </label>
-<label>Commit description<textarea name="description" rows="7" maxlength="20000" placeholder="Describe the final behavior, why it changed, and validation."></textarea></label>
+<label><span id="description-label-text">Commit description</span><textarea name="description" rows="7" maxlength="20000" placeholder="Describe the final behavior, why it changed, and validation."></textarea></label>
 <label>Additional merge instructions <small>Optional. Sent to the agent, separate from the commit message.</small><textarea name="instructions" rows="3" maxlength="10000" placeholder="Anything the agent should do while completing this merge…"></textarea></label>
 <p class="muted" id="merge-agent-note">Saves your approval and starts a local agent to handle checks and merging. The page will show its result. Commit notes are optional; the agent will finalize them.</p>
 <div class="dialog-footer">

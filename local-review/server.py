@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.24.0'
+RELEASE = '0.25.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -64,6 +64,7 @@ MODEL_SCORE = 85
 REVIEWER_PROVIDERS = ('claude', 'codex')
 # Agents whose conversations can receive review feedback and approvals.
 ORIGIN_PROVIDERS = ('claude', 'codex', 'antigravity')
+CONVENTIONAL_TITLE = r'(feat|fix|chore|refactor|perf|test|docs|build|ci|style|revert)\([a-z0-9-]+\)!?: [^\r\n]{1,220}'
 AGENT_LABELS = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}
 ANTIGRAVITY_DATA_DIR = Path.home() / '.gemini' / 'antigravity'
 # Session markers inherited from whichever agent started the review server.
@@ -631,10 +632,20 @@ def landed_merge(common, request):
         return None
     if not landed:
         return None
+    if request.get('keepCommits'):
+        return {'status': 'merged', 'mergePid': None, 'mergedCommit': landed, 'finishedAt': datetime.now(timezone.utc).isoformat(),
+                'mergedCommits': landed_commits(common, request['preparedTarget'], landed),
+                'summary': f'The commits landed with {landed[:12]} as the tip, but the worker exited before recording it; recorded from the target\'s history.'}
     title, _, description = message.partition('\n')
     return {'status': 'merged', 'mergePid': None, 'mergedCommit': landed, 'title': title, 'description': description.strip(),
             'finishedAt': datetime.now(timezone.utc).isoformat(),
             'summary': f'The merge landed as {landed[:12]}, but its worker exited before recording it; recorded from the target\'s history.'}
+
+
+def landed_commits(common, before, after):
+    """Every commit a keep-commits merge added to the target, oldest first."""
+    return [dict(zip(('commit', 'subject'), line.split('\x1f', 1)))
+            for line in common_git(common, 'log', '--reverse', '--format=%H%x1f%s', f'{before}..{after}').splitlines()]
 
 
 def record_landed_merge(path, wait=True, common=None):
@@ -713,6 +724,14 @@ UPDATE_TARGET = ('First fetch the merge target’s configured upstream if it has
 # The approval ahead validates against the local target, so moving it now would fail that attempt.
 EARLY_TARGET = ('Leave the local target branch where it is until this request owns the queue: do not fetch into it or integrate its upstream. '
                 'Rebase this worktree branch onto the local target as it is now. ')
+
+
+KEEP_COMMITS = ('The user approved landing this branch as its own series of commits instead of one squashed commit. Keep that series: '
+                'rebase it with its commits intact, fold each correction into the commit it belongs to or add it as its own commit, '
+                'keep it linear without merge commits, and give every commit a final Conventional Commit message. Execution lands '
+                'these commits as they are and amends any uncommitted content, including files the merge preparation writes, into the last one. '
+                'The --title and --description summarize the series for the queue record and are not written into any commit. '
+                'Pass --keep-commits again whenever you finish an interaction on this branch. ')
 
 
 def early_prompt(request):
@@ -988,8 +1007,8 @@ def merge_queue(store):
                        or request.get('deliveredEarly')):
             phase = 'merging' if request['status'] == 'working' else 'preparing'
         entries.append({key: request.get(key) for key in ('id', 'branch', 'target', 'repo', 'requestedAt', 'finishedAt',
-                        'title', 'sessionId', 'snapshotRef', 'snapshotCommit', 'snapshotBase', 'changedPaths')} |
-                       {'status': request['status'], 'phase': phase, 'provider': request.get('agent', {}).get('provider'),
+                        'title', 'sessionId', 'snapshotRef', 'snapshotCommit', 'snapshotBase', 'changedPaths', 'commits', 'mergedCommits')} |
+                       {'status': request['status'], 'phase': phase, 'provider': request.get('agent', {}).get('provider'), 'keepCommits': bool(request.get('keepCommits')),
                         'summary': request.get('summary', '')[-2000:] if request['status'] == 'blocked' else ''})
     pending = [r for r in entries if r['status'] in ('pending', 'working')]
     for position, request in enumerate(pending, 1):
@@ -2029,7 +2048,9 @@ class Review:
                     'threadTitle': thread_title(agent) or self.session['mergeDraft'].get('title') or None,
                     'mergeRequest': (request := self.merge_request(merge_id)) and {**request, 'withdrawable': withdrawable(self.store, request)},
                     'handoff': None if merge_id else self.handoff_state(),
-                    'merge': {'revision': self.approval_revision(), 'fileCount': len(self.files), 'unresolved': sum(not c['resolved'] for c in self.session['comments']), 'draft': self.session['mergeDraft']},
+                    'merge': {'revision': self.approval_revision(), 'fileCount': len(self.files), 'unresolved': sum(not c['resolved'] for c in self.session['comments']), 'draft': self.session['mergeDraft'],
+                              'keepCommits': (keep := bool(self.session['mergeDraft'].get('keepCommits'))),
+                              'commits': self.drafted_commits() if keep else []},
                     'dirty': not clean, 'jevAvailable': bool(os.environ.get('JEV_API_KEY')),
                     'tool': self.tool_info(),
                     'simulator': self.simulator() if live else None,
@@ -2658,7 +2679,7 @@ class Review:
                                            'agent': self.origin_agent(), 'startedAt': datetime.now(timezone.utc).isoformat()}
         self.save_session('pendingIteration')
 
-    def finish_iteration(self, iteration, summary, title, description, change_summary=None):
+    def finish_iteration(self, iteration, summary, title, description, change_summary=None, keep_commits=False):
         self.validate_message(title, description)
         if change_summary is not None:
             change_summary = validate_change_summary(change_summary)
@@ -2686,7 +2707,7 @@ class Review:
         else:
             self.session['iterations'].append(item)
         self.session.pop('pendingIteration', None)
-        self.session['mergeDraft'] = {'title': title.strip(), 'description': description.strip()}
+        self.session['mergeDraft'] = {'title': title.strip(), 'description': description.strip(), **({'keepCommits': True} if keep_commits else {})}
         self.historical.pop(iteration, None)
         self.historical.pop('thread', None)
         self.save_session('iterations', 'pendingIteration', 'mergeDraft', 'changeSummary')
@@ -3058,10 +3079,35 @@ class Review:
 
     @staticmethod
     def validate_message(title, description):
-        if not isinstance(title, str) or not re.fullmatch(r'(feat|fix|chore|refactor|perf|test|docs|build|ci|style|revert)\([a-z0-9-]+\)!?: [^\r\n]{1,220}', title):
+        if not isinstance(title, str) or not re.fullmatch(CONVENTIONAL_TITLE, title):
             raise ValueError('Provide a Conventional Commit title, e.g. feat(review): add local review tool')
         if not isinstance(description, str) or not 1 <= len(description.strip()) <= 20000:
             raise ValueError('Provide a description of the final change and its validation (at most 20000 characters)')
+
+    def branch_commits(self, base, head='HEAD'):
+        """The commits after base, oldest first, as a keep-commits merge lands them."""
+        lines = self.git('log', '--reverse', '--format=%H%x1f%P%x1f%s', f'{base}..{head}').splitlines()
+        return [{'commit': commit, 'subject': subject, 'merge': len(parents.split()) > 1}
+                for commit, parents, subject in (line.split('\x1f', 2) for line in lines)]
+
+    def drafted_commits(self):
+        """The series the page shows before approval; a removed worktree whose history is gone shows none."""
+        try:
+            return self.branch_commits(self.base, self.head)[-200:]
+        except ValueError:
+            return []
+
+    def commit_series(self, base):
+        """The branch commits a keep-commits merge lands: at least one, linear, each titled as a Conventional Commit."""
+        commits = self.branch_commits(base)
+        if not commits:
+            raise ValueError('The approval keeps the branch commits, but the branch has none. Commit the changes as the series to land, validate and retry the same request.')
+        for commit in commits:
+            if commit['merge']:
+                raise ValueError(f'Commit {commit["commit"][:12]} is a merge commit. A keep-commits merge lands a linear series: rebase without merge commits, validate and retry the same request.')
+            if not re.fullmatch(CONVENTIONAL_TITLE, commit['subject']):
+                raise ValueError(f'Commit {commit["commit"][:12]} "{commit["subject"]}" is not titled as a Conventional Commit. Reword it, validate and retry the same request.')
+        return commits
 
     def save_session(self, *fields):
         # The CLI records interactions while the browser can still save comments.
@@ -3383,11 +3429,11 @@ class Review:
     def merge_queue(self):
         return merge_queue(self.store)
 
-    def request_merge(self, revision, title, description, instructions=''):
+    def request_merge(self, revision, title, description, instructions='', keep_commits=None):
         with self.merge_request_lock():
-            return self.save_merge_request(revision, title, description, instructions)
+            return self.save_merge_request(revision, title, description, instructions, keep_commits)
 
-    def save_merge_request(self, revision, title, description, instructions=''):
+    def save_merge_request(self, revision, title, description, instructions='', keep_commits=None):
         branch = self.branch
         if self.git('branch', '--show-current').strip() != self.branch:
             raise ValueError('The checked-out branch changed')
@@ -3406,6 +3452,12 @@ class Review:
             raise ValueError('Invalid merge notes')
         if not isinstance(instructions, str) or len(instructions) > 10000:
             raise ValueError('Invalid merge instructions')
+        drafted = bool(self.session['mergeDraft'].get('keepCommits'))
+        if keep_commits is not None and not isinstance(keep_commits, bool):
+            raise ValueError('Invalid merge mode')
+        # The person approves the mode the page showed; a page from before the agent changed it must refresh first.
+        if keep_commits is not None and keep_commits != drafted:
+            raise ValueError('The agent changed whether the branch lands as separate commits. Refresh and review before approving.')
         previous = self.merge_request()
         if previous and previous['status'] == 'cancelled' and process_alive(previous.get('mergePid')):
             raise ValueError('The withdrawn approval\'s merge attempt is still stopping. Approve again once it ends.')
@@ -3429,7 +3481,7 @@ class Review:
                    'agent': agent,
                    'title': title.strip(), 'description': description.strip(), 'instructions': instructions.strip(),
                    'comments': self.session['comments'], 'summary': 'Approval saved. Waiting for an agent.',
-                   'pickupTimeout': self.config['merge']['pickup-timeout']}
+                   'pickupTimeout': self.config['merge']['pickup-timeout'], 'keepCommits': drafted}
         # A private commit exposes the complete approved diff, including uncommitted files.
         tree = self.snapshot('queue-' + request['id'])
         request['snapshotBase'] = self.git('merge-base', self.target, 'HEAD').strip()
@@ -3438,6 +3490,8 @@ class Review:
         request['snapshotRef'] = f'refs/{self.config["name"]}/queue/' + request['id']
         self.git('update-ref', request['snapshotRef'], request['snapshotCommit'])
         request['changedPaths'] = [f['path'] for f in self.files]
+        if drafted:
+            request['commits'] = [{key: c[key] for key in ('commit', 'subject')} for c in self.branch_commits(request['snapshotBase'])]
         snapshot_files = self.capture(before=request['snapshotBase'], after=request['snapshotCommit'])[3]
         if (self.capture()[-1] != self.revision or
                 [(f['path'], f['fingerprint']) for f in snapshot_files] !=
@@ -3467,7 +3521,7 @@ class Review:
             f'Use {cli} --base {self.target} --merge-request {request["id"]} to inspect the approval and latest comments. '
             f'After validation, use {cli} --base {self.target} --execute-merge-request {request["id"]} '
             '--title "<final Conventional Commit title>" --description-file /absolute/path/to/final-description.txt. '
-            'Prepare one sensible commit describing the complete final behavior and validation. '
+            + (KEEP_COMMITS if drafted else 'Prepare one sensible commit describing the complete final behavior and validation. ') +
             'If execution fails, inspect its log, correct the cause and execute the SAME request again; the approval remains pending. '
             'Execution starts a detached process that survives shell time limits. Do not start another attempt while its mergePid is alive. Keep polling '
             f'{cli} --base {self.target} --merge-request {request["id"]} until merged, or pending with no live mergePid, '
@@ -3702,6 +3756,7 @@ class Review:
                 raise ValueError('The approved branch or target changed')
             # Approval covers completing the task; freeze the agent's prepared content for this attempt.
             self.refresh()
+            self.merge_keep_commits = bool(request.get('keepCommits'))
             if self.git('merge-base', self.target, 'HEAD').strip() != self.target_head:
                 self.rebase_onto_target(request_id)
                 self.refresh()
@@ -3729,6 +3784,8 @@ class Review:
                 # The merge command may have removed this worktree, so read the target from the common directory.
                 request.update(finishedAt=datetime.now(timezone.utc).isoformat(), title=title, description=description,
                                mergedCommit=common_git(self.common, 'rev-parse', self.target))
+                if request.get('keepCommits'):
+                    request['mergedCommits'] = landed_commits(self.common, request.get('preparedTarget') or self.target_head, request['mergedCommit'])
             write_json(Path(request['path']), request)
         if request['status'] != 'merged':
             raise ValueError('Merge attempt failed; fix the cause and retry the same request: ' + request['summary'])
@@ -3744,11 +3801,14 @@ class Review:
         """Move prepared content onto a target that advanced, without conflict resolution or touching the approved changes.
 
         The merge squashes the branch into one commit anyway, so the worktree's complete content, uncommitted files
-        included, is merged with the new target and becomes a single commit on it."""
+        included, is merged with the new target and becomes a single commit on it. A keep-commits merge replays each
+        branch commit instead and leaves uncommitted content uncommitted on top."""
         base = self.git('merge-base', self.target, 'HEAD').strip()
         if any(line.split()[0] == ':160000' or line.split()[1] == '160000'
                for line in self.git('diff', '--raw', '--no-abbrev', base, self.target_head).splitlines() if line.startswith(':')):
             raise ValueError('The target moved a submodule pin. Rebase, update the submodule checkout, validate and retry the same request.')
+        if getattr(self, 'merge_keep_commits', False):
+            return self.replay_onto_target(request_id, base)
         branch, head = self.git('branch', '--show-current').strip(), self.git('rev-parse', 'HEAD').strip()
         prepared = self.snapshot('pre-rebase-' + request_id)
         merged = subprocess.run([git_executable(), 'merge-tree', '--write-tree', '--merge-base', base, self.target_head,
@@ -3764,6 +3824,41 @@ class Review:
             raise ValueError('Files or the branch changed while moving onto the target. Inspect, validate and retry the same request.')
         self.git('reset', '--hard', commit)
         self.log_merge(f'Rebased the prepared changes onto {self.target} at {self.target_head[:12]}; the snapshot before it is {prepared}.\n')
+
+    def replay_onto_target(self, request_id, base):
+        """Replay each branch commit onto a target that advanced, like a rebase that stops at the first conflict
+        without touching the worktree. Uncommitted content stays uncommitted on the replayed tip."""
+        conflict = 'The target moved and the prepared changes conflict with it. Rebase, resolve, validate and retry the same request.'
+        branch, head = self.git('branch', '--show-current').strip(), self.git('rev-parse', 'HEAD').strip()
+        commits = self.commit_series(base)
+        prepared = self.snapshot('pre-rebase-' + request_id)
+        def merge_tree(merge_base, ours, theirs):
+            result = subprocess.run([git_executable(), 'merge-tree', '--write-tree', '--merge-base', merge_base, ours, theirs],
+                                    cwd=self.repo, capture_output=True, text=True, timeout=120)
+            if result.returncode:
+                raise ValueError(conflict)
+            return result.stdout.splitlines()[0]
+        tip = self.target_head
+        for commit in commits:
+            tree = merge_tree(commit['commit'] + '^', tip, commit['commit'])
+            author = self.git('log', '-1', '--date=raw', '--format=%an%x00%ae%x00%ad', commit['commit']).rstrip('\n').split('\0')
+            message = self.git('log', '-1', '--format=%B', commit['commit'], binary=True)
+            result = subprocess.run([git_executable(), 'commit-tree', tree, '-p', tip, '-F', '-'], cwd=self.repo, input=message,
+                                    capture_output=True, timeout=30, env={**os.environ, 'GIT_AUTHOR_NAME': author[0],
+                                    'GIT_AUTHOR_EMAIL': author[1], 'GIT_AUTHOR_DATE': author[2]})
+            if result.returncode:
+                raise ValueError(result.stderr.decode(errors='replace').strip())
+            tip = result.stdout.decode().strip()
+        content = self.git('rev-parse', tip + '^{tree}').strip()
+        if prepared != self.git('rev-parse', 'HEAD^{tree}').strip():
+            content = merge_tree('HEAD', tip, self.git('commit-tree', prepared, '-p', 'HEAD', '-m', 'Prepared content').strip())
+        if (self.git('branch', '--show-current').strip(), self.git('rev-parse', 'HEAD').strip()) != (branch, head) or \
+                self.snapshot('pre-rebase-' + request_id) != prepared:
+            raise ValueError('Files or the branch changed while moving onto the target. Inspect, validate and retry the same request.')
+        self.git('reset', '--hard', self.git('commit-tree', content, '-p', tip, '-m', 'Prepared content').strip())
+        # A mixed reset keeps the uncommitted content in the worktree on top of the replayed tip.
+        self.git('reset', '-q', tip)
+        self.log_merge(f'Replayed {len(commits)} commits onto {self.target} at {self.target_head[:12]}; the snapshot before it is {prepared}.\n')
 
     def log_merge(self, text):
         if getattr(self, 'stream_merge_log', False):
@@ -3812,10 +3907,18 @@ class Review:
             self.validate_message(title, description)
             message = self.store / f'{self.session_id}-merge-message.txt'
             message.write_text(title.strip() + '\n\n' + description.strip() + '\n')
-            # Preserve the original tip before making the single final commit; iteration trees are separate.
+            # Preserve the original tip before making the final commits; iteration trees are separate.
             self.command(['git', 'update-ref', 'refs/wt-backup/' + self.branch, getattr(self, 'merge_backup_head', self.head)])
-            self.command(['git', 'reset', '--soft', self.target_head])
-            self.command(['git', 'commit', '--file', str(message)])
+            keep_commits = getattr(self, 'merge_keep_commits', False)
+            if keep_commits:
+                commits = self.commit_series(self.target_head)
+                if subprocess.run(['git', 'diff', '--cached', '--quiet'], cwd=self.repo).returncode:
+                    self.log_merge(f'Amending uncommitted content into the last commit, {commits[-1]["subject"]}.\n')
+                    self.command(['git', 'commit', '--amend', '--no-edit'])
+                self.log_merge(f'Landing {len(commits)} commits as they are instead of one squashed commit.\n')
+            else:
+                self.command(['git', 'reset', '--soft', self.target_head])
+                self.command(['git', 'commit', '--file', str(message)])
             prepared_files = [(f['path'], f['fingerprint']) for f in sorted(self.files, key=lambda f: f['path'])]
             if [(f['path'], f['fingerprint']) for f in self.capture()[3]] != prepared_files:
                 raise ValueError('Commit hooks changed prepared files. Inspect the changes, validate and retry the same request.')
@@ -3847,6 +3950,12 @@ class Review:
             if batch_id:
                 self.log_merge(f'Merge batch {batch_id} validated this exact tree; merging with {", ".join(sorted(env)) or "no extra environment"}.\n')
             self.command([arg.replace('{target}', self.target) for arg in self.config['merge']['command']], **({'env': env} if env else {}))
+            if keep_commits:
+                try:
+                    common_git(self.common, 'merge-base', '--is-ancestor', committed, self.target)
+                except ValueError:
+                    raise ValueError(f'The merge command finished, but {self.target} does not contain the branch tip {committed[:12]}, so the commits did not land as they are. '
+                                     'Check that the merge command does not squash or rewrite commits.')
             self.job['status'] = 'merged'
         except Exception as error:
             with self.lock:
@@ -4218,7 +4327,7 @@ class Handler(BaseHTTPRequestHandler):
                                 viewed.pop(file['id'], None)
                     review.edit_session(mark)
                 elif route == '/api/merge':
-                    review.request_merge(body.get('revision'), body.get('title', ''), body.get('description', ''), body.get('instructions', ''))
+                    review.request_merge(body.get('revision'), body.get('title', ''), body.get('description', ''), body.get('instructions', ''), body.get('keepCommits'))
                 elif route == '/api/merge/cancel':
                     review.cancel_merge_request(body.get('id'))
                 else:
@@ -4276,6 +4385,8 @@ def main():
     parser.add_argument('--title', default='')
     parser.add_argument('--description-file', type=Path)
     parser.add_argument('--summary-file', type=Path, help='JSON change summary for the Summary tab, with --finish-iteration')
+    parser.add_argument('--keep-commits', action='store_true',
+                        help='With --finish-iteration: the next approval lands the branch as its own series of commits instead of one squashed commit')
     parser.add_argument('--file', type=Path, help='Movie for --add-demo')
     parser.add_argument('--appearance', choices=APPEARANCES, help='Appearance for --record-demo (default: [demos] appearance, dark)')
     args = parser.parse_args()
@@ -4285,6 +4396,8 @@ def main():
         parser.error('Use a local branch name for --base')
     if args.appearance and not args.record_demo:
         parser.error('--appearance applies to --record-demo')
+    if args.keep_commits and not args.finish_iteration:
+        parser.error('--keep-commits applies to --finish-iteration')
     root =subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=args.repo, capture_output=True, text=True, check=True).stdout.strip()
     common = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
     config = load_config(root)
@@ -4409,7 +4522,7 @@ def main():
                 change_summary = json.loads(args.summary_file.read_text())
             except (OSError, json.JSONDecodeError) as error:
                 parser.error(f'--summary-file: {error}')
-        review.finish_iteration(args.finish_iteration, args.summary, args.title, description, change_summary)
+        review.finish_iteration(args.finish_iteration, args.summary, args.title, description, change_summary, args.keep_commits)
         if not review.session.get('changeSummary'):
             print(f'Summary reminder: this review has no change summary. Pass --summary-file to {launcher(config)} --finish-iteration; '
                   'see the Summary tab section of the local-review README.', file=sys.stderr)
