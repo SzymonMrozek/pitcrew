@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.23.3'
+RELEASE = '0.24.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -1001,6 +1001,136 @@ def merge_queue(store):
             'next': pending[0]['id'] if pending else None,
             'push': {k: v for k, v in push.items() if k != 'pid'} if (push := read_json(store / 'scheduled-push.json', None)) else None,
             'pushDestinations': push_destinations(store, {'main', *(r['target'] for r in pending)})}
+
+
+def checkout_git_dir(repo):
+    """A checkout's Git directory, read from its `.git` without starting Git; None when the checkout is gone."""
+    dot_git = Path(repo) / '.git'
+    try:
+        return dot_git if dot_git.is_dir() else Path(repo) / dot_git.read_text().split('gitdir:', 1)[1].strip()
+    except (OSError, IndexError):
+        return None
+
+
+def checked_out_branch(git_dir):
+    """The branch checked out in a Git directory; None when it is gone or detached."""
+    try:
+        head = (git_dir / 'HEAD').read_text().strip()
+    except (OSError, TypeError):
+        return None
+    return head.removeprefix('ref: refs/heads/') if head.startswith('ref: refs/heads/') else None
+
+
+def review_identities(repo, branch, target, git_dir):
+    """The identities `Review.review_identity` gives a checkout now, its worktree's own first, then the legacy one."""
+    legacy = digest((repo + branch + target).encode())[:24]
+    try:
+        created = datetime.fromtimestamp((git_dir / 'commondir').stat().st_mtime, timezone.utc)
+    except OSError:
+        return [legacy]
+    return [digest((repo + branch + target + '\0' + created.isoformat()).encode())[:24], legacy]
+
+
+def remote_names(common):
+    try:
+        return set(re.findall(r'^\s*\[remote "([^"]+)"\]', (Path(common) / 'config').read_text(), re.MULTILINE))
+    except OSError:
+        return set()
+
+
+def reviews_own_target(branch, target, remotes):
+    """A review of the target branch against itself, its upstream or HEAD: a look at local changes, with nothing to merge."""
+    remote, _, name = target.removeprefix('refs/remotes/').partition('/')
+    return target == 'HEAD' or branch == target.removeprefix('refs/heads/') \
+        or (branch == name and (target.startswith('refs/remotes/') or remote in remotes))
+
+
+def epoch_ms(stamp):
+    try:
+        return int(datetime.fromisoformat(stamp).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return 0
+
+
+def active_reviews(store):
+    """Reviews whose worktree still has their branch checked out and that haven't merged, latest activity first.
+
+    The state tells what the review waits for: `working` while the agent has an interaction open, `answering` while a sent
+    review reaches the agent, `ready` when the latest interaction finished and no review page was active on it since, `open`
+    once one was, `merging` while an approval is queued and `attention` when the approval or the sent review failed."""
+    requests = {request.get('sessionId'): request for request in queue_requests(store)}
+    remotes = remote_names(store.parent)
+    candidates = {}
+    for path in (store / 'reviews').glob('*.json'):
+        saved = read_json(path, None)
+        if not saved or not saved.get('branch') or reviews_own_target(saved['branch'], saved.get('target') or '', remotes):
+            continue
+        git_dir = checkout_git_dir(saved['repo'])
+        if checked_out_branch(git_dir) != saved['branch']:
+            continue
+        session = read_json(store / f'{saved["sessionId"]}.json', None)
+        request = requests.get(saved['sessionId'])
+        if session is None or (request and request['status'] == 'merged'):
+            continue
+        candidates.setdefault((saved['repo'], saved['branch'], saved.get('target') or ''), []).append((saved, session, request, git_dir))
+    reviews = []
+    for (repo, branch, target), found in candidates.items():
+        # A worktree recreated with a removed one's path and branch has a new review identity; the older review is stale.
+        identities = review_identities(repo, branch, target, found[0][3])
+        def preference(item):
+            session_id = item[0]['sessionId']
+            rank = identities.index(session_id) if session_id in identities else len(identities)
+            return rank, -(store / f'{session_id}.json').stat().st_mtime
+        saved, session, request, _ = min(found, key=preference)
+        reviews.append(review_activity(store, saved, session, request))
+    return sorted(reviews, key=lambda review: epoch_ms(review['activityAt']), reverse=True)
+
+
+def review_activity(store, saved, session, request):
+    iterations = session.get('iterations') or []
+    latest = iterations[-1] if iterations else None
+    pending = session.get('pendingIteration')
+    handoff = read_json(store / f'{saved["sessionId"]}-review-handoff.json', None)
+    if handoff and handoff['status'] == 'running' and handoff.get('workerPid') and not process_alive(handoff['workerPid']):
+        handoff = {**handoff, 'status': 'failed', 'summary': handoff.get('summary') or 'The agent stopped before reporting back.'}
+    # Time on an earlier interaction, in a tab left open on it, doesn't show the latest one.
+    seen_scopes = {'full', 'thread', 'branch-start', 'target', latest and latest['id']}
+    reviewed = max((end for scope, clients in (session.get('reviewTimeIntervals') or {}).items() if scope in seen_scopes
+                    for intervals in clients.values() for _, end in intervals), default=0)
+    finished = epoch_ms(latest and latest.get('finishedAt'))
+    unseen = bool(latest) and reviewed < finished
+    answered_after_approval = unseen and request and finished > epoch_ms(request.get('requestedAt'))
+    failed_handoff = handoff and handoff['status'] == 'failed' and (not latest or epoch_ms(handoff.get('sentAt')) > finished)
+    previous_finished = epoch_ms(iterations[-2].get('finishedAt')) if len(iterations) > 1 else 0
+    answers_review = bool(latest and handoff and handoff['status'] != 'failed'
+                          and previous_finished <= epoch_ms(handoff.get('sentAt')) <= epoch_ms(latest.get('startedAt') or latest.get('finishedAt')))
+    if request and request['status'] in ('pending', 'working'):
+        state = 'merging'
+    elif request and request['status'] == 'blocked' and not answered_after_approval:
+        state = 'attention'
+    elif pending:
+        state = 'working'
+    elif handoff and handoff['status'] == 'running':
+        state = 'answering'
+    elif failed_handoff:
+        state = 'attention'
+    else:
+        state = 'ready' if unseen else 'open'
+    title = (session.get('mergeDraft') or {}).get('title') or ((pending or {}).get('request') or '').split('\n')[0][:200] or saved['branch']
+    activity = [latest and latest.get('finishedAt'), pending and pending.get('startedAt'), handoff and handoff.get('sentAt'),
+                request and request.get('requestedAt')]
+    return {
+        'sessionId': saved['sessionId'], 'branch': saved['branch'], 'target': saved.get('target'), 'repo': saved['repo'],
+        'title': title, 'provider': (session.get('agent') or {}).get('provider'), 'state': state,
+        'iterations': len(iterations),
+        'latest': latest and {'id': latest['id'], 'number': latest.get('number', len(iterations)), 'summary': latest.get('summary', '')[:500],
+                              'startedAt': latest.get('startedAt'), 'finishedAt': latest.get('finishedAt'), 'answersReview': answers_review},
+        'pending': pending and {'id': pending['id'], 'request': pending.get('request', '')[:500], 'startedAt': pending.get('startedAt')},
+        'handoff': handoff and {key: handoff.get(key) for key in ('id', 'status', 'sentAt', 'finishedAt')} | {'summary': (handoff.get('summary') or '')[-500:]},
+        'merge': request and {'id': request['id'], 'status': request['status'], 'summary': (request.get('summary') or '')[-500:]},
+        'openComments': sum(1 for comment in session.get('comments') or [] if not comment.get('resolved')),
+        'activityAt': max((stamp for stamp in activity if stamp), key=epoch_ms, default=None),
+    }
 
 
 def push_destinations(store, targets):
@@ -3884,6 +4014,9 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == '/api/queue' and hasattr(self.server, 'registry'):
                 self.send(200, {**merge_queue(self.server.registry.store), 'tool': self.server.tool})
                 return
+            if url.path == '/api/reviews' and hasattr(self.server, 'registry'):
+                self.send(200, {'reviews': active_reviews(self.server.registry.store), 'tool': self.server.tool})
+                return
             review = self.selected_review(url)
             if url.path == '/api/state':
                 self.send(200, review.state(iteration, parse_qs(url.query).get('merge', [None])[0]))
@@ -4265,6 +4398,8 @@ def main():
             return
         if args.begin_iteration:
             review.begin_iteration(args.begin_iteration, args.request)
+            if not (review.store / 'reviews' / f'{review.session_id}.json').exists():
+                register_review(review)  # Lists the review as active before its first interaction finishes.
             print('Recorded baseline for user interaction ' + args.begin_iteration)
             return
         description = args.description_file.read_text() if args.description_file else ''
