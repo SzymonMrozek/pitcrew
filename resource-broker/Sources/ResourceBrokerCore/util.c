@@ -125,6 +125,32 @@ bool rb_has_suffix(const char *text, const char *suffix) {
     return length >= suffix_length && strcmp(text + length - suffix_length, suffix) == 0;
 }
 
+void rb_json_quote(rb_buf *buffer, const char *text) {
+    rb_buf_puts(buffer, "\"");
+    for (const unsigned char *cursor = (const unsigned char *)text; *cursor; cursor++) {
+        switch (*cursor) {
+        case '"': rb_buf_puts(buffer, "\\\""); break;
+        case '\\': rb_buf_puts(buffer, "\\\\"); break;
+        case '\n': rb_buf_puts(buffer, "\\n"); break;
+        case '\r': rb_buf_puts(buffer, "\\r"); break;
+        case '\t': rb_buf_puts(buffer, "\\t"); break;
+        default:
+            if (*cursor < 0x20) {
+                rb_buf_printf(buffer, "\\u%04x", *cursor);
+            } else {
+                rb_buf_append(buffer, cursor, 1);
+            }
+        }
+    }
+    rb_buf_puts(buffer, "\"");
+}
+
+void rb_utf8_truncate(char *text, size_t limit) {
+    if (strlen(text) <= limit) return;
+    while (limit > 0 && ((unsigned char)text[limit] & 0xC0) == 0x80) limit--;
+    text[limit] = '\0';
+}
+
 void rb_tenths(double value, char out[32]) {
     long tenths = lround(value * 10);
     snprintf(out, 32, "%s%ld.%ld", tenths < 0 ? "-" : "", labs(tenths) / 10, labs(tenths) % 10);

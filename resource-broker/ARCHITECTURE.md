@@ -156,7 +156,11 @@ A per-user service that hands out named resources and a share of the host:
 - **`status` must not move the sampling baseline.** It samples the host only
   while nothing is queued or granted; otherwise it reports the timer's last
   sample, so admission always compares host and holder CPU over the same
-  second.
+  second. While idle, the timer keeps sampling only as long as a client stays
+  connected, such as the menu bar; otherwise it drops the window, and a
+  status request only starts one. One reply carries the text and the JSON
+  from the same sample: a second sample a few microseconds later would
+  measure idle time over no window.
 - **A process group changes between samples.** Members exit and new ones
   start. Usage is the delta per PID, and a PID seen for the first time counts
   all its CPU time only if it started after the previous sample, so a reused

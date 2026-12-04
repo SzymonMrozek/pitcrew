@@ -571,6 +571,18 @@ changes don't show up in your diff.
 `review --resume-merge-request <id>`, run from the request's worktree, restarts
 a stopped worker in its original queue position.
 
+The shared server also answers `GET /api/queue` and `GET /api/reviews` with
+the page's token in `X-Review-Token`, which the [menu bar app](../menu-bar)
+reads. `/api/reviews` lists every review whose worktree still has its branch
+checked out and that hasn't merged, latest activity first, each with a
+`state`: `working` while the agent has an interaction open, `answering` while
+a sent review reaches it, `ready` when the latest interaction finished and no
+review page was active since, `open` once one was, `merging` while its
+approval is queued and `attention` when the approval or the sent review
+failed; its latest interaction says whether it `answersReview`, that is,
+began after a review sent from the page and before any other interaction. A
+review is listed from its first `--begin-iteration`.
+
 ## Interaction history
 
 **Review scope** offers:

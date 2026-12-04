@@ -2128,6 +2128,88 @@ class ReviewTests(unittest.TestCase):
         m.write_json(Path(first['path']), {**first, 'status': 'working', 'workerPid': exited.pid, 'mergePid': os.getpid()})
         self.assertEqual(self.review.merge_queue()['current'], first['id'])
 
+    def test_active_reviews_tell_what_each_live_review_waits_for(self):
+        store = self.review.store
+        state = lambda: [(r['branch'], r['state']) for r in m.active_reviews(store)]
+        self.assertEqual(state(), [], 'An unregistered review is not listed')
+        self.review.begin_iteration('first', 'Change the value\nwith details')
+        m.register_review(self.review)
+        [review] = m.active_reviews(store)
+        self.assertEqual((review['state'], review['title'], review['pending']['id'], review['iterations']), ('working', 'Change the value', 'first', 0))
+
+        self.review.finish_iteration('first', 'Changed the value', 'fix(test): change', 'Change value')
+        [review] = m.active_reviews(store)
+        self.assertEqual((review['state'], review['title'], review['latest']['id'], review['latest']['number']), ('ready', 'fix(test): change', 'first', 1))
+        self.assertEqual((review['activityAt'], review['latest']['answersReview']), (review['latest']['finishedAt'], False))
+
+        finished = m.epoch_ms(review['latest']['finishedAt'])
+        self.review.record_review_time('a' * 36, 'full', 1000, [[finished - 5000, finished - 1000]])
+        self.assertEqual(state(), [('feature', 'ready')], 'Reading before the interaction finished leaves it unseen')
+        self.review.record_review_time('a' * 36, 'full', 2000, [[finished - 5000, finished - 1000], [finished + 10, finished + 1010]])
+        self.assertEqual(state(), [('feature', 'open')])
+
+        handoff = store / f'{self.review.session_id}-review-handoff.json'
+        m.write_json(handoff, {'id': 'h1', 'status': 'running', 'sentAt': '2999-01-01T00:00:00+00:00'})
+        self.assertEqual(state(), [('feature', 'answering')])
+        m.write_json(handoff, {'id': 'h1', 'status': 'failed', 'sentAt': '2999-01-01T00:00:00+00:00', 'summary': 'Agent offline'})
+        [review] = m.active_reviews(store)
+        self.assertEqual((review['state'], review['handoff']['summary'], review['activityAt']), ('attention', 'Agent offline', '2999-01-01T00:00:00+00:00'))
+        handoff.unlink()
+
+        request = {'id': 'r1', 'sessionId': self.review.session_id, 'status': 'pending', 'branch': 'feature', 'target': 'main',
+                   'requestedAt': '2026-12-01T10:00:00Z'}
+        m.write_json(store / f'{self.review.session_id}-merge-request.json', request)
+        self.assertEqual(state(), [('feature', 'merging')])
+        m.write_json(store / f'{self.review.session_id}-merge-request.json', {**request, 'status': 'blocked', 'summary': 'Tests failed'})
+        self.assertEqual(state(), [('feature', 'attention')])
+        m.write_json(store / f'{self.review.session_id}-merge-request.json', {**request, 'status': 'merged'})
+        self.assertEqual(state(), [], 'A merged review is not active')
+        m.write_json(store / f'{self.review.session_id}-merge-request.json', {**request, 'status': 'blocked'})
+
+        session_path = store / f'{self.review.session_id}.json'
+        m.write_json(session_path, {key: value for key, value in m.read_json(session_path, None).items() if key != 'reviewTimeIntervals'})
+        m.write_json(handoff, {'id': 'h2', 'status': 'finished', 'sentAt': m.datetime.now(m.timezone.utc).isoformat()})
+        self.review.begin_iteration('second', 'Handle the review')
+        self.review.finish_iteration('second', 'Answered the review', 'fix(test): change', 'Change value')
+        [review] = m.active_reviews(store)
+        self.assertEqual((review['state'], review['latest']['answersReview']), ('ready', True),
+                         'An interaction finished after a blocked approval is ready, and it answers the review sent before it began')
+        self.review.record_review_time('b' * 36, 'first', 5000, [[m.epoch_ms(review['latest']['finishedAt']) + 10, m.epoch_ms(review['latest']['finishedAt']) + 5010]])
+        self.assertEqual(state(), [('feature', 'ready')], 'A tab left on an earlier interaction has not seen the latest one')
+        self.review.begin_iteration('third', 'Typed in the chat')
+        self.review.finish_iteration('third', 'Done', 'fix(test): change', 'Change value')
+        self.assertFalse(m.active_reviews(store)[0]['latest']['answersReview'], 'A later chat request does not answer the earlier review')
+        handoff.unlink()
+        (store / f'{self.review.session_id}-merge-request.json').unlink()
+
+        self.git('checkout', '-q', '-b', 'other')
+        self.assertEqual(state(), [], 'A checkout that moved to another branch no longer holds the review')
+        self.git('checkout', '-q', 'feature')
+        stale = {**m.read_json(store / 'reviews' / f'{self.review.session_id}.json', None), 'sessionId': 'b' * 24}
+        m.write_json(store / 'reviews' / f'{"b" * 24}.json', stale)
+        m.write_json(store / f'{"b" * 24}.json', {'comments': [], 'iterations': []})
+        self.assertEqual([r['sessionId'] for r in m.active_reviews(store)], [self.review.session_id],
+                         'Of two reviews of one checkout and branch, the one with the checkout\'s identity is current, even when the other changed later')
+        self.git('remote', 'add', 'origin', 'https://example.invalid/app.git')
+        for session_id, target in (('c' * 24, 'origin/feature'), ('d' * 24, 'release/feature')):
+            m.write_json(store / 'reviews' / f'{session_id}.json', {**stale, 'sessionId': session_id, 'target': target})
+            m.write_json(store / f'{session_id}.json', {'comments': [], 'iterations': []})
+        self.assertEqual(sorted(r['target'] for r in m.active_reviews(store)), ['main', 'release/feature'],
+                         'A branch reviewed against its own upstream has nothing to merge; a local branch that only ends the same does')
+
+    def test_active_reviews_are_served_beside_the_queue(self):
+        m.register_review(self.review)
+        server = m.ReviewServer(('127.0.0.1', 0), m.Handler)
+        server.registry = m.ReviewRegistry(self.review.store)
+        server.token, server.tool = 'token', {'title': 'App'}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        request = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/api/reviews', headers={'X-Review-Token': 'token'})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            body = json.load(response)
+        self.assertEqual(([r['sessionId'] for r in body['reviews']], body['tool']), ([self.review.session_id], {'title': 'App'}))
+
     def test_scheduled_push_waits_for_its_point_in_the_queue(self):
         store = self.review.store
         self.assertEqual(m.repository_root(store).resolve(), self.root.resolve())

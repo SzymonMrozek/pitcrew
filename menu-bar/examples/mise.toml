@@ -1,0 +1,3 @@
+[tasks."menu-bar:install"]
+description = "Build Pitcrew.app into ~/Applications and start it; it finds the broker and running review servers itself."
+run = "tools/pitcrew/menu-bar/install.sh"

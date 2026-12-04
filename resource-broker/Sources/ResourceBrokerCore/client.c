@@ -636,12 +636,16 @@ static rb_message *ask(const client_context *context, const char *type, const ch
     return reply;
 }
 
-int rb_client_status(void) {
+int rb_client_status(bool json) {
     client_context context = make_context();
     rb_message *reply = ask(&context, "status", "status");
     int status = 0;
-    if (reply) {
-        const char *text = rb_message_get(reply, "text");
+    if (reply && json && rb_message_get(reply, "json") == NULL) {
+        warn("The running resource broker predates status --json. Run resource-broker/install.sh from release 3 or newer.");
+        rb_message_free(reply);
+        status = 1;
+    } else if (reply) {
+        const char *text = rb_message_get(reply, json ? "json" : "text");
         output(text ? text : "");
         rb_message_free(reply);
     } else {

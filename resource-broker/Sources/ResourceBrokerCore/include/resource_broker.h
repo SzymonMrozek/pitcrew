@@ -10,7 +10,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 
-#define RB_RELEASE 2
+#define RB_RELEASE 3
 
 #pragma mark Strings
 
@@ -46,6 +46,10 @@ bool rb_has_prefix(const char *text, const char *prefix);
 bool rb_has_suffix(const char *text, const char *suffix);
 /// One decimal place, the way status lines print cores and GiB.
 void rb_tenths(double value, char out[32]);
+/// Appends `text` as a JSON string literal.
+void rb_json_quote(rb_buf *buffer, const char *text);
+/// Cuts `text` to at most `limit` bytes without splitting a UTF-8 character.
+void rb_utf8_truncate(char *text, size_t limit);
 bool rb_parse_int(const char *text, long *out);
 bool rb_parse_double(const char *text, double *out);
 
@@ -247,6 +251,8 @@ rb_host_state rb_host_state_now(rb_host *host);
 double rb_host_capacity(const rb_host *host);
 /// Capacity units one measured core counts as at least: the lowest level weight, scaled to a capacity override.
 double rb_host_core_scale(const rb_host *host);
+/// True once two samples in a row have measured idle cores.
+bool rb_host_has_idle_sample(const rb_host *host);
 const rb_level *rb_host_levels(const rb_host *host, size_t *count);
 
 /// A performance level labelled Efficiency counts half; every other level counts fully.
@@ -377,7 +383,8 @@ char *rb_default_socket_path(void);
 char *rb_install_directory(void);
 int rb_client_run(const rb_hold_request *request);
 int rb_client_stop(const rb_strv *names);
-int rb_client_status(void);
+/// Prints the running broker's status, as JSON when `json` is set; 3 when no broker answers, 1 when it predates JSON.
+int rb_client_status(bool json);
 int rb_client_ping(void);
 int rb_client_round_trips(int count);
 

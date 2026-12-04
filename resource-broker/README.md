@@ -17,6 +17,7 @@ resource-broker slot  --weight medium myapp-test 2 xcodebuild test ...   # at mo
 resource-broker lock  myapp-simulator-$UDID xcrun simctl install ...     # exclusive, never budgeted
 resource-broker stop  myapp-build myapp-test                              # stop this directory's runs
 resource-broker status                                                    # capacity, signals, holders, queue
+resource-broker status --json                                             # the same, for programs
 ```
 
 C17 on libSystem only: libdispatch, kqueue, libproc, Mach host statistics,
@@ -50,7 +51,14 @@ current directory, and only those. Runs from other directories are reported, not
 touched. It exits 0 when it stopped something or nothing held the names.
 
 `status` prints the capacity, the live signals, holders and the queue with the
-reason each waiter waits. `round-trips [count]` measures hold round trips
+reason each waiter waits. `status --json` prints the same state as one object:
+cores in capacity units, memory in bytes and durations in seconds, with each
+level's idle cores, each holder's measured cores and footprint, and the queue
+in admission order with the kind of wait (`lock`, `slots`, `budget`, `behind`,
+`external`). `coreScale` converts a holder's measured cores into capacity
+units. Against an older broker it prints nothing and exits 1. The
+[menu bar app](../menu-bar) reads it from the socket, where a `status` reply
+carries it under `json` beside `text`. `round-trips [count]` measures hold round trips
 against the running broker.
 
 ## Install

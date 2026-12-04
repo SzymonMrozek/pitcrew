@@ -574,8 +574,9 @@ static void release_request(rb_broker *broker, request *entry) {
 
 static char *describe(const request *entry) {
     char *command = rb_strv_join(&entry->command, " ");
+    rb_utf8_truncate(command, 120);
     double started = entry->started_wall > 0 ? entry->started_wall : rb_wall();
-    char *text = rb_format("%lds by %s: %.120s", (long)(rb_wall() - started), entry->root, command);
+    char *text = rb_format("%lds by %s: %s", (long)(rb_wall() - started), entry->root, command);
     free(command);
     return text;
 }
@@ -922,7 +923,6 @@ static const char *thermal_name(rb_thermal thermal) {
 }
 
 static char *status_text(rb_broker *broker) {
-    if (broker->requests == NULL) rb_host_sample(broker->host, rb_monotonic());
     rb_host_state state = host_state(broker);
     size_t level_count = 0;
     const rb_level *levels = rb_host_levels(broker->host, &level_count);
@@ -1009,6 +1009,133 @@ static char *status_text(rb_broker *broker) {
     return rb_buf_take(&buffer);
 }
 
+static const char *kind_name(rb_kind kind) {
+    switch (kind) {
+    case RB_EXCLUSIVE: return "lock";
+    case RB_SLOTS: return "slot";
+    case RB_SHARED: return "share";
+    }
+    return "share";
+}
+
+static const char *wait_name(rb_wait_kind kind) {
+    switch (kind) {
+    case RB_WAIT_NAME_HELD: return "lock";
+    case RB_WAIT_SLOTS_FULL: return "slots";
+    case RB_WAIT_BUDGET: return "budget";
+    case RB_WAIT_BEHIND: return "behind";
+    case RB_WAIT_EXTERNALLY_HELD: return "external";
+    case RB_WAIT_NONE: return "none";
+    }
+    return "none";
+}
+
+static void json_number(rb_buf *buffer, const char *key, double value, bool known) {
+    rb_buf_printf(buffer, ", \"%s\": ", key);
+    if (known && isfinite(value)) {
+        rb_buf_printf(buffer, "%.3f", value);
+    } else {
+        rb_buf_puts(buffer, "null");
+    }
+}
+
+static void json_text(rb_buf *buffer, const char *key, const char *value) {
+    rb_buf_printf(buffer, ", \"%s\": ", key);
+    rb_json_quote(buffer, value ? value : "");
+}
+
+static void json_request(rb_buf *buffer, const request *entry) {
+    rb_buf_puts(buffer, "{\"name\": ");
+    rb_json_quote(buffer, entry->name);
+    json_text(buffer, "kind", kind_name(entry->kind));
+    if (entry->kind == RB_SLOTS) rb_buf_printf(buffer, ", \"slots\": %d", entry->slots);
+    json_text(buffer, "weight", entry->weight_label);
+    json_number(buffer, "weightCores", entry->weight, true);
+    json_text(buffer, "priority", entry->priority > 0 ? "high" : "normal");
+    json_text(buffer, "root", entry->root);
+    char *command = rb_strv_join(&entry->command, " ");
+    rb_utf8_truncate(command, 300);
+    json_text(buffer, "command", command);
+    free(command);
+}
+
+/// The same state as status_text, for programs: cores in capacity units, memory in bytes, durations in seconds.
+static char *status_json(rb_broker *broker) {
+    rb_host_state state = host_state(broker);
+    size_t level_count = 0;
+    const rb_level *levels = rb_host_levels(broker->host, &level_count);
+    rb_buf buffer = {0};
+    rb_buf_printf(&buffer, "{\"release\": %d, \"pid\": %d", RB_RELEASE, getpid());
+    json_number(&buffer, "capacity", state.capacity, true);
+    json_number(&buffer, "base", state.capacity * broker->options.policy.base_share, true);
+    json_number(&buffer, "burst", state.capacity * broker->options.policy.burst_share, true);
+    json_number(&buffer, "idleCores", state.idle_cores, state.idle_cores >= 0);
+    json_number(&buffer, "coreScale", rb_host_core_scale(broker->host), true);
+    rb_buf_puts(&buffer, ", \"levels\": [");
+    for (size_t index = 0; index < level_count; index++) {
+        rb_buf_puts(&buffer, index ? ", {\"name\": " : "{\"name\": ");
+        rb_json_quote(&buffer, levels[index].name);
+        rb_buf_printf(&buffer, ", \"cores\": %d", levels[index].cores);
+        json_number(&buffer, "weight", levels[index].weight, true);
+        json_number(&buffer, "idle", levels[index].idle, levels[index].idle >= 0);
+        rb_buf_puts(&buffer, "}");
+    }
+    rb_buf_puts(&buffer, "]");
+    json_number(&buffer, "availableMemory", state.available_memory, state.available_memory >= 0);
+    double physical = (double)rb_sysctl_long("hw.memsize", -1);
+    json_number(&buffer, "physicalMemory", physical, physical > 0);
+    json_text(&buffer, "pressure", pressure_name(state.pressure));
+    json_text(&buffer, "thermal", thermal_name(state.thermal));
+    rb_buf_printf(&buffer, ", \"swapping\": %s", state.swapping ? "true" : "false");
+    request **granted = NULL;
+    size_t granted_count = sorted_requests(broker, true, &granted);
+    double committed = 0;
+    for (size_t index = 0; index < granted_count; index++) committed += granted[index]->weight;
+    json_number(&buffer, "committed", committed, true);
+    rb_buf_puts(&buffer, ", \"holders\": [");
+    for (size_t index = 0; index < granted_count; index++) {
+        request *entry = granted[index];
+        if (index) rb_buf_puts(&buffer, ", ");
+        json_request(&buffer, entry);
+        if (entry->slot >= 0) rb_buf_printf(&buffer, ", \"slot\": %d", entry->slot);
+        rb_buf_printf(&buffer, ", \"ownerGone\": %s", entry->client == NULL ? "true" : "false");
+        bool measured = entry->cores >= 0 && entry->footprint >= 0;
+        json_number(&buffer, "usingCores", entry->cores, measured);
+        json_number(&buffer, "footprint", entry->footprint, measured);
+        json_number(&buffer, "expectedMemory", entry->memory, entry->weight > 0);
+        double started = entry->started_wall > 0 ? entry->started_wall : rb_wall();
+        json_number(&buffer, "runningSeconds", rb_wall() - started, true);
+        rb_buf_puts(&buffer, "}");
+    }
+    rb_buf_puts(&buffer, "], \"queue\": [");
+    request **queued = NULL;
+    size_t queued_count = sorted_requests(broker, false, &queued);
+    rb_demand *demands = malloc((queued_count + 1) * sizeof(rb_demand));
+    size_t *order = malloc((queued_count + 1) * sizeof(size_t));
+    if (demands == NULL || order == NULL) abort();
+    for (size_t index = 0; index < queued_count; index++) demands[index] = demand_of(queued[index]);
+    rb_order(demands, queued_count, order);
+    for (size_t position = 0; position < queued_count; position++) {
+        request *entry = queued[order[position]];
+        if (position) rb_buf_puts(&buffer, ", ");
+        json_request(&buffer, entry);
+        json_number(&buffer, "waitedSeconds", rb_monotonic() - entry->queued_at, true);
+        json_text(&buffer, "wait", wait_name(entry->wait.kind));
+        char *reason = entry->wait.kind == RB_WAIT_NONE ? rb_strdup("waiting") : waiting_text(broker, entry);
+        char *newline = strchr(reason, '\n');
+        if (newline) *newline = '\0';
+        json_text(&buffer, "reason", reason);
+        free(reason);
+        rb_buf_puts(&buffer, "}");
+    }
+    rb_buf_puts(&buffer, "]}");
+    free(order);
+    free(demands);
+    free(queued);
+    free(granted);
+    return rb_buf_take(&buffer);
+}
+
 static void handle(rb_broker *broker, client *target, const rb_message *message) {
     const char *type = rb_message_type(message);
     if (strcmp(type, "hold") == 0) {
@@ -1024,9 +1151,15 @@ static void handle(rb_broker *broker, client *target, const rb_message *message)
         list_holders(broker, target, message);
     } else if (strcmp(type, "status") == 0) {
         rb_message *reply = rb_message_new("status");
+        // Only start a window: the timer samples while anything runs or anyone stays connected, and a sample now
+        // would measure idle time over a few microseconds. Both forms then come from the same sample.
+        if (broker->requests == NULL && !rb_host_has_idle_sample(broker->host)) rb_host_sample(broker->host, rb_monotonic());
         char *text = status_text(broker);
         rb_message_set(reply, "text", text);
         free(text);
+        char *json = status_json(broker);
+        rb_message_set(reply, "json", json);
+        free(json);
         send_message(target, reply);
     } else if (strcmp(type, "ping") == 0) {
         rb_message *reply = rb_message_new("pong");
@@ -1127,7 +1260,12 @@ static int bind_socket(rb_broker *broker, char **error) {
 
 static void tick(rb_broker *broker) {
     if (broker->requests == NULL) {
-        rb_host_reset(broker->host);
+        // A connected observer, such as the menu bar, polls status: keep a measurement window for it.
+        if (broker->clients) {
+            rb_host_sample(broker->host, rb_monotonic());
+        } else {
+            rb_host_reset(broker->host);
+        }
         double limit = broker->options.idle_exit_seconds;
         if (limit > 0 && broker->clients == NULL && rb_monotonic() - broker->idle_since > limit) {
             char *line = rb_format("idle for %.0fs, exiting", limit);
