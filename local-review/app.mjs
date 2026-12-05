@@ -17,6 +17,8 @@ const reviewId = new URLSearchParams(location.search).get('review');
 document.querySelector('.brand').href = location.pathname + location.search + '#' + token;
 document.querySelector('#queue-page').href = '/queue.html' + (reviewId ? '?review=' + encodeURIComponent(reviewId) : '') + '#' + token;
 document.querySelector('#queue').onclick = () => {document.querySelector('#queue-dialog').showModal(); void refreshQueue();};
+document.querySelector('#overview-link').href = '/overview.html#' + token;
+globalThis.matchMedia?.('(max-width: 700px)').addEventListener('change', () => run(load));
 let {scope: reviewScope, comparison, iteration} = readSelection(new URLSearchParams(location.search));
 const watchedMerge = new URLSearchParams(location.search).get('merge');
 let mergeLogLoading = false, mergeLogRunning = false, mergeLogId;
@@ -178,7 +180,7 @@ function updateChrome() {
     const name = el('span', 'file-name'); name.append(el('strong', '', file.path), el('small', '', filterReason(file))); node.append(name); return node;
   }));
   $('#filtered-files').hidden = !excluded.length;
-  $('#mode').hidden = ['summary', 'snapshot', 'comments', 'stats', 'demos'].includes(tab);
+  $('#mode').hidden = phoneWidth() || ['summary', 'snapshot', 'comments', 'stats', 'demos'].includes(tab);
   for (const card of document.querySelectorAll('.review-file')) {
     const file = state.files.find(f => f.id === card.dataset.file);
     if (file) card.querySelector('.viewed-check').checked = viewed(file);
@@ -192,7 +194,7 @@ async function load(refresh = false) {
   const nextState = await api(refresh ? 'refresh' : 'state', refresh ? {} : undefined);
   if (version !== loadVersion) return;
   state = nextState;
-  $('#mode').value = state.settings.diffMode;
+  $('#mode').value = phoneWidth() ? 'unified' : state.settings.diffMode;
   if (refresh) {fileLines.clear(); sources.clear();}
   if (refresh || !definitionsRequested) {definitionsRequested = true; run(loadDefinitions);}
   if (refresh) {notice(''); for (const promise of images.values()) promise.then(data => {for (const item of [data.old, data.new]) if (item?.url) URL.revokeObjectURL(item.url);}).catch(() => {}); images.clear();}
@@ -215,6 +217,8 @@ async function load(refresh = false) {
   }
   if (version === loadVersion) prefetchImages();
 }
+function phoneWidth() {return globalThis.matchMedia?.('(max-width: 700px)').matches ?? false;}
+
 function renderMergeRequest() {
   const box = $('#merge-request-status'), request = state.mergeRequest;
   box.hidden = !request; box.replaceChildren();

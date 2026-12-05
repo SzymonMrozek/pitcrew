@@ -84,7 +84,7 @@ export function renderQueue(root, state, token, pushActions = null) {
   root.replaceChildren(fragment);
 }
 
-export function mountQueue(root, token, onError) {
+export function mountQueue(root, token, onError, isShown = () => root.hasAttribute('data-standalone') || root.closest('dialog')?.open) {
   let loading = false, rendered;
   const post = async (path, body) => {
     try {
@@ -113,7 +113,7 @@ export function mountQueue(root, token, onError) {
       onError(null);
     } catch (error) {onError(error);} finally {loading = false;}
   };
-  setInterval(() => {if (document.visibilityState === 'visible' && (root.hasAttribute('data-standalone') || root.closest('dialog')?.open)) void refresh();}, 2000);
+  setInterval(() => {if (document.visibilityState === 'visible' && isShown()) void refresh();}, 2000);
   return refresh;
 }
 
@@ -123,6 +123,7 @@ if (standalone) {
   if (token) sessionStorage.setItem('review-token', token);
   const reviewId = new URLSearchParams(location.search).get('review');
   document.querySelector('#queue-review').href = '/' + (reviewId ? '?review=' + encodeURIComponent(reviewId) : '') + '#' + (token || '');
+  document.querySelector('#overview-link').href = '/overview.html?tab=queue#' + (token || '');
   const refresh = mountQueue(standalone, token, error => {
     const notice = document.querySelector('#queue-error'); notice.hidden = !error; notice.textContent = error?.message || '';
   });

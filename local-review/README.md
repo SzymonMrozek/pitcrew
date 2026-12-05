@@ -637,6 +637,44 @@ failed; its latest interaction says whether it `answersReview`, that is,
 began after a review sent from the page and before any other interaction. A
 review is listed from its first `--begin-iteration`.
 
+## Overview and phone access
+
+**Overview** (`review --overview-page` prints its URL) is the repository's
+reviews and merge queue on one page, sized for a phone: what the menu bar app
+shows, for one repository. **Reviews** lists every review that hasn't merged,
+grouped by what it waits for: **Ready for review**, **Needs attention**,
+**Agent working**, **In merge queue** and **Waiting for you**. A ready review
+opens on its new interaction, any other on the whole branch. **Merge queue**
+is the queue page's content, with its push actions. Both refresh every two
+seconds while the page is visible.
+
+Below 700 px wide, review pages show unified diffs, list files above the diff,
+let the header scroll away so the diff gets the screen, and link back to the
+overview from their header, which a Home Screen web app needs without a Back
+button. The saved diff layout setting still applies to wider windows.
+
+The server only listens on `127.0.0.1`. To reach it from a phone, put an HTTPS
+proxy that runs on this Mac and only your devices can reach in front of it,
+then tell the server the name the proxy answers to. With your own
+[Tailscale](https://tailscale.com) tailnet, on the Mac and the phone:
+
+```bash
+tailscale serve --bg 8732              # https://<mac>.<tailnet>.ts.net → 127.0.0.1:8732
+review --remote-host <mac>.<tailnet>.ts.net
+```
+
+`--remote-host` prints `https://<host>/overview.html#<token>` to open on the
+phone. Add it to the Home Screen to keep it one tap away; the page remembers
+the token. `--remote-host off` stops accepting the name and refuses any
+request a proxy marks as forwarded (`Forwarded` or `X-Forwarded-*`); stop the
+proxy as well (`tailscale serve reset`), since one that strips those headers
+can't be told apart from a local browser. The setting lives in
+`remote.json` in the state directory, so it applies to the running server at
+once and survives restarts. Use the port in the review URL if the server isn't
+on 8732, and `host:port` when the proxy serves HTTPS on a port other than 443.
+Never use `tailscale funnel` or any proxy that's reachable from the internet:
+the token is all that guards approvals, merges, pushes and runs.
+
 ## Interaction history
 
 **Review scope** offers:
@@ -797,8 +835,10 @@ Settings, scores, comments, approvals, demo recordings, logs and server metadata
 worktrees and survive worktree removal. To stop the server, use the PID in
 `shared-server.json` there.
 
-The server binds to `127.0.0.1` only and checks `Host` and `Origin`. It
-authenticates with a token kept in the URL fragment, sent as a header. A video
+The server binds to `127.0.0.1` only and checks `Host` and `Origin`, which must
+name `127.0.0.1` or, once [configured](#overview-and-phone-access), the
+remote host over HTTPS. It authenticates with a token kept in the URL fragment,
+sent as a header. A video
 element can't send that header, so each demo's URL carries its own key, derived
 from the token, that only plays that movie. Code and
 comments are rendered as text. Anyone with a review URL can use that review,
