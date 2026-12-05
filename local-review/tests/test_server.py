@@ -2210,6 +2210,65 @@ class ReviewTests(unittest.TestCase):
             body = json.load(response)
         self.assertEqual(([r['sessionId'] for r in body['reviews']], body['tool']), ([self.review.session_id], {'title': 'App'}))
 
+    def test_remote_host_is_accepted_only_while_configured_and_only_from_its_https_origin(self):
+        m.register_review(self.review)
+        store = self.review.store
+        server = m.ReviewServer(('127.0.0.1', 0), m.Handler)
+        server.registry = m.ReviewRegistry(store)
+        server.token, server.tool, server.assets = 'token', {'title': 'App'}, {'overview.html': b'overview'}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        local, remote = f'127.0.0.1:{server.server_port}', 'mac.example.ts.net'
+        def status(path, host, **headers):
+            request = urllib.request.Request(f'http://{local}{path}', headers={'X-Review-Token': 'token', 'Host': host, **headers})
+            try:
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    return response.status
+            except urllib.error.HTTPError as error:
+                error.close()
+                return error.code
+        self.assertEqual((status('/overview.html', remote), status('/api/reviews', remote)), (403, 403), 'A forwarded host needs the setting')
+        self.assertEqual(m.set_remote_host(store, 'https://Mac.Example.ts.net/'), remote)
+        self.assertEqual(m.remote_host(store), remote)
+        self.assertEqual(status('/overview.html', remote), 200)
+        self.assertEqual(status('/api/reviews', remote, Origin='https://' + remote), 200)
+        self.assertEqual(status('/api/reviews', local, Origin='http://' + local), 200, 'Local pages keep working')
+        self.assertEqual(status('/api/reviews', local, Origin='https://' + remote), 200, 'A proxy may forward its own address as the host')
+        for host, origin in ((remote, 'http://' + remote), (remote, 'https://evil.example'), ('evil.example', None)):
+            self.assertEqual(status('/api/reviews', host, **({'Origin': origin} if origin else {})), 403, (host, origin))
+        self.assertEqual(status('/api/reviews', remote, **{'X-Review-Token': 'bad'}), 403, 'The token still guards a forwarded host')
+        for invalid in ('localhost', '127.0.0.1:8732', 'mac', 'bad host.ts.net', 'mac.ts.net/path', ''):
+            with self.assertRaises(ValueError, msg=invalid):
+                m.set_remote_host(store, invalid)
+        self.assertEqual(m.remote_host(store), remote, 'A rejected value keeps the setting')
+        self.assertEqual(status('/api/reviews', local, **{'X-Forwarded-For': '100.64.0.2', 'X-Forwarded-Host': remote}), 200)
+        self.assertEqual(status('/api/reviews', local, **{'X-Forwarded-Host': 'other.example.ts.net'}), 403)
+        m.set_remote_host(store, None)
+        self.assertEqual(status('/api/reviews', remote), 403)
+        for header in ('Forwarded', 'X-Forwarded-For', 'X-Forwarded-Host', 'X-Forwarded-Proto'):
+            self.assertEqual(status('/overview.html', local, **{header: 'for=100.64.0.2'}), 403,
+                             f'With remote access off, a proxy that rewrites Host to loopback is still refused ({header})')
+        with socket.create_connection(('127.0.0.1', server.server_port), timeout=5) as connection:
+            connection.sendall(f'GET http://{local}/api/reviews HTTP/1.1\r\nHost: {local}\r\nConnection: close\r\n\r\n'.encode())
+            reply = connection.makefile('rb').readline()
+        self.assertIn(b' 400 ', reply, 'An absolute-form target would skip the token check for /api/ paths')
+
+    def test_remote_host_command_prints_the_overview_url_with_the_saved_token(self):
+        store = self.review.store
+        launch = lambda value: run_launcher([sys.executable, str(Path(m.__file__)), '--repo', str(self.root), '--remote-host', value], store)
+        result = launch('mac.example.ts.net')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Start a review', result.stdout)
+        m.write_json(store / 'shared-server.json', {'url': 'http://127.0.0.1:8732/#saved-token'})
+        result = launch('mac.example.ts.net:8443')
+        self.assertEqual(result.stdout.strip(), 'https://mac.example.ts.net:8443/overview.html#saved-token')
+        result = launch('not a host')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(m.remote_host(store), 'mac.example.ts.net:8443')
+        result = launch('off')
+        self.assertEqual((result.returncode, m.remote_host(store)), (0, None), result.stderr)
+
     def test_scheduled_push_waits_for_its_point_in_the_queue(self):
         store = self.review.store
         self.assertEqual(m.repository_root(store).resolve(), self.root.resolve())

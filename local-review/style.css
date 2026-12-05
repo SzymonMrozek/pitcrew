@@ -1002,3 +1002,26 @@ html.feedback-mode, html.feedback-mode *, html.feedback-mode dialog::backdrop {c
 #feedback-composer-shows[hidden] {display:none}
 .feedback-where {display:block; margin-top:2px; color:var(--accent) !important}
 .feedback-subject {margin-top:10px; font-size:12px}
+.overview-tabs {display:flex; gap:8px; padding:12px 25px 0; width:min(100%, 1000px); margin:0 auto}
+.overview-tabs button {flex:1}
+.overview-tabs button[aria-selected=true] {background:#45454e; border-color:#777780; color:white; font-weight:600}
+.overview-page .queue-section {margin:16px 0}
+.overview-page #overview-error {color:#d9707b}
+.overview-row {display:flex; flex-direction:column; gap:4px; padding:12px 14px 12px 28px; margin:8px 0; border:1px solid var(--border); border-radius:8px; background:#202024; color:inherit; text-decoration:none; position:relative}
+.overview-row::before {content:''; position:absolute; left:12px; top:18px; width:8px; height:8px; border-radius:50%; background:var(--muted)}
+.overview-row[data-group=ready]::before {background:#4f9e6e}
+.overview-row[data-group=attention]::before {background:#d9707b}
+.overview-row[data-group=working]::before {background:#c9a227}
+.overview-row strong {overflow-wrap:anywhere}
+.overview-row .muted {font-size:12px; overflow-wrap:anywhere}
+.overview-row:hover {border-color:#777780}
+@media(max-width:700px) {.overview-page header {gap:12px; padding:12px 16px}.overview-tabs {padding:12px 16px 0}.overview-page header > div {flex:1; min-width:0}}
+.overview-link {display:none; font-weight:600}
+@media(max-width:700px) {
+  body:not(.queue-page) {height:auto; min-height:100vh; overflow:visible}
+  body:not(.queue-page) .layout {flex:none; display:flex; flex-direction:column; height:100vh; height:100dvh; min-height:0}
+  body:not(.queue-page) aside {position:static; max-height:34dvh; flex-shrink:0; border-right:0; border-bottom:1px solid var(--border); padding:10px 12px}
+  body:not(.queue-page) main {flex:1; min-height:0; padding:16px 12px 60px}
+  body:not(.queue-page) .keyboard-hint {display:none}
+  .overview-link {display:inline}
+}

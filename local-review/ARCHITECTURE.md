@@ -35,6 +35,7 @@ originating agent. A single repository-wide queue serializes merges.
 | Last **Run** status and output | `<git-common-dir>/<name>/runs/` | Survives a server restart, so the page can still explain what happened |
 | Agent reviews: diff, report, log | `<git-common-dir>/<name>/agent-reviews/` | The detached reviewer writes them after the command that started it may have returned |
 | Scheduled push and its result | `<git-common-dir>/<name>/scheduled-push.json` | The shared server's scheduler and any queue page read one record; a restarted server resumes the schedule |
+| Remote host | `<git-common-dir>/<name>/remote.json` | Read on every request, so the running server accepts or drops the proxy's name at once; machine-specific, so never in the repository's configuration |
 
 ## Invariants
 
@@ -244,6 +245,22 @@ Each of these cost real debugging time.
   plain overlay would sit underneath. It blocks page events at `window` in the
   capture phase, without stopping that target's other listeners, so review
   time still counts the input.
+- **A proxy may forward either host.** `tailscale serve` and similar proxies
+  pass the browser's `Host` or replace it with their target's. The server
+  accepts both, and the remote name's `https://` origin with either, but never
+  an `http://` origin for it: the phone's page is only ever served over HTTPS.
+  A request carrying `Forwarded` or `X-Forwarded-*` headers is refused while
+  no remote host is set, so turning remote access off holds even behind a
+  proxy that rewrites `Host`. The token stays the only credential; reaching
+  the proxy proves nothing.
+- **Authorize the path you route.** `BaseHTTPRequestHandler` keeps an
+  absolute-form target (`GET http://host/api/... HTTP/1.1`) as is, so a check
+  on the raw target skipped the token while routing on the parsed path reached
+  the API. Targets that aren't plain paths are refused before either.
+- **Phone pages poll while someone taps.** Rebuilding a list on every poll
+  replaces the row under a finger between touchstart and click, and the tap
+  is lost. The overview rebuilds rows only when the reviews change and
+  updates relative times in place.
 - **The page holds the API token.** Its own links carry it in the fragment, so
   any markup or text copied into feedback can too. The saved context is
   scrubbed as a whole, not field by field. The CSP also rejects `data:` images,

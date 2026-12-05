@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#202024"><title>Overview · Local review</title><link rel="stylesheet" href="style.css"></head>
+<body class="queue-page overview-page">
+<header><span class="brand"><b id="brand-title">Local</b><span>review</span></span><div><strong>Overview</strong><p class="muted" id="overview-summary">Updates automatically</p></div><button id="overview-refresh" type="button">Refresh</button></header>
+<nav class="overview-tabs" role="tablist" aria-label="Overview">
+<button type="button" role="tab" id="overview-tab-reviews" aria-controls="overview-reviews" aria-selected="true">Reviews</button>
+<button type="button" role="tab" id="overview-tab-queue" aria-controls="overview-queue" aria-selected="false">Merge queue</button>
+</nav>
+<main class="queue-main">
+<p id="overview-error" role="status" hidden></p>
+<section id="overview-reviews" role="tabpanel" aria-labelledby="overview-tab-reviews" aria-live="polite"></section>
+<section id="overview-queue" role="tabpanel" aria-labelledby="overview-tab-queue" hidden>
+<p class="queue-actions"><a id="overview-queue-page">Open the merge queue page</a></p>
+<div id="overview-queue-content" aria-live="polite"></div>
+</section>
+</main>
+<script type="module" src="overview.mjs"></script>
+</body></html>

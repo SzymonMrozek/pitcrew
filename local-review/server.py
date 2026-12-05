@@ -34,11 +34,11 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.25.1'
+RELEASE = '0.26.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
-WEB_ASSETS = ('index.html', 'app.mjs', 'context.mjs', 'definitions.mjs', 'diff.mjs', 'highlight.mjs', 'modules.mjs', 'review-time.mjs', 'stats.mjs', 'summary.mjs', 'element-feedback.mjs', 'comment-cursor.svg', 'style.css', 'queue.html', 'queue.mjs', 'markdown.mjs', 'vendor/marked.mjs', 'vendor/mermaid.min.js')
+WEB_ASSETS = ('index.html', 'app.mjs', 'context.mjs', 'definitions.mjs', 'diff.mjs', 'highlight.mjs', 'modules.mjs', 'review-time.mjs', 'stats.mjs', 'summary.mjs', 'element-feedback.mjs', 'comment-cursor.svg', 'style.css', 'queue.html', 'queue.mjs', 'overview.html', 'overview.mjs', 'markdown.mjs', 'vendor/marked.mjs', 'vendor/mermaid.min.js')
 DEFAULTS = {
     "hideLocalization": True, "hideTests": True, "hideViews": False, "hideManifests": True, "hideGenerated": True,
     "exclude": [], "imageScale": 70, "diffMode": "split",
@@ -1071,6 +1071,26 @@ def epoch_ms(stamp):
         return int(datetime.fromisoformat(stamp).timestamp() * 1000)
     except (TypeError, ValueError):
         return 0
+
+
+REMOTE_HOST = re.compile(r'(?=.{1,253}(?::\d{1,5})?$)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?::\d{1,5})?')
+
+
+def remote_host(store):
+    """The name an HTTPS proxy on this Mac, such as `tailscale serve`, forwards the server under, or None."""
+    host = read_json(store / 'remote.json', {}).get('host')
+    return host if isinstance(host, str) and REMOTE_HOST.fullmatch(host) else None
+
+
+def set_remote_host(store, host):
+    if host is None:
+        (store / 'remote.json').unlink(missing_ok=True)
+        return None
+    host = host.strip().lower().removeprefix('https://').rstrip('/')
+    if not REMOTE_HOST.fullmatch(host) or host.split(':')[0] in ('localhost', '127.0.0.1'):
+        raise ValueError(f'{host!r} is not a host name like mac.example.ts.net, optionally with :port')
+    write_json(store / 'remote.json', {'host': host})
+    return host
 
 
 def active_reviews(store):
@@ -4040,15 +4060,28 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def authorized(self):
-        host = f'127.0.0.1:{self.server.server_port}'
-        if self.headers.get('Host') != host:
+        target = urlparse(self.path)
+        if not self.path.startswith('/') or target.scheme or target.netloc:
+            self.send(400, {'error': 'Send the request target as a path'})
+            return False
+        local = f'127.0.0.1:{self.server.server_port}'
+        registry = getattr(self.server, 'registry', None)
+        remote = registry and remote_host(registry.store)
+        host = self.headers.get('Host')
+        forwarded_host = (self.headers.get('X-Forwarded-Host') or '').removesuffix(':443')
+        # A proxy that rewrites Host to this address still marks what it forwards.
+        forwarded = any(self.headers.get(name) for name in ('Forwarded', 'X-Forwarded-For', 'X-Forwarded-Host', 'X-Forwarded-Proto'))
+        if forwarded and (not remote or forwarded_host not in ('', remote)):
+            self.send(403, {'error': 'Remote access is off. Run the launcher with --remote-host to turn it on.'})
+            return False
+        if host != local and (not remote or host.removesuffix(':443') != remote):
             self.send(403, {'error': 'Invalid host'})
             return False
-        if self.path.startswith('/api/'):
+        if target.path.startswith('/api/'):
             if not secrets.compare_digest(self.headers.get('X-Review-Token', '').encode(), self.server.token.encode()):
                 self.send(403, {'error': 'Open the review URL printed by the launcher'})
                 return False
-            if self.headers.get('Origin') not in (None, 'http://' + host):
+            if self.headers.get('Origin') not in (None, 'http://' + local, remote and 'https://' + remote):
                 self.send(403, {'error': 'Invalid origin'})
                 return False
         return True
@@ -4380,6 +4413,9 @@ def main():
     iterations.add_argument('--feedback', metavar='N', nargs='?', type=int, const=0, help='List open review tool feedback with its page context, newest first; N keeps the latest N')
     iterations.add_argument('--queue', action='store_true', help='Print repository merge queue and pending Git snapshots as JSON')
     iterations.add_argument('--queue-page', action='store_true', help='Open the lightweight repository merge queue page')
+    iterations.add_argument('--overview-page', action='store_true', help="Print the URL of the page listing the repository's active reviews and its merge queue")
+    iterations.add_argument('--remote-host', metavar='HOST', help='Accept requests that an HTTPS proxy on this Mac, such as tailscale serve, forwards as HOST, '
+                            'and print the overview URL to open there; "off" stops accepting them')
     iterations.add_argument('--resume-merge-request', metavar='ID', help='Resume an interrupted or blocked approval in its existing worktree')
     iterations.add_argument('--implement-feedback', metavar='ID', action='append', help='Mark review tool feedback implemented (repeatable)')
     iterations.add_argument('--reopen-feedback', metavar='ID', action='append', help='Return review tool feedback to the open inbox (repeatable)')
@@ -4423,6 +4459,19 @@ def main():
     metadata = store / 'shared-server.json'
     if args.queue:
         print(json.dumps(merge_queue(store), indent=2))
+        return
+    if args.remote_host:
+        try:
+            host = set_remote_host(store, None if args.remote_host == 'off' else args.remote_host)
+        except ValueError as error:
+            parser.error(str(error))
+        token = urlparse(read_json(metadata, {}).get('url', '')).fragment
+        if not host:
+            print('The review server accepts local requests only.')
+        elif token:
+            print(f'https://{host}/overview.html#{token}')
+        else:
+            print(f'Accepting {host}. Start a review, then run --remote-host again for the overview URL.')
         return
     if not args.serve:
         review = Review(root, args.base, auto_rank=False)
@@ -4546,7 +4595,7 @@ def main():
         if reminder := review.demo_reminder():
             print(f'Demo reminder: {reminder} See {launcher(config)} --help for --record-demo, --stop-demo and --skip-demo.', file=sys.stderr)
     def show_url(url):
-        page = 'queue.html' if args.queue_page else ''
+        page = 'queue.html' if args.queue_page else 'overview.html' if args.overview_page else ''
         url = url.replace('/#', '/' + page + '?review=' + review.session_id + '#')
         print(url, flush=True)
         if args.finish_iteration:
