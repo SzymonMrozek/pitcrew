@@ -2387,6 +2387,79 @@ class ReviewTests(unittest.TestCase):
                     m.main()
         self.assertEqual(self.notify.call_count, 2)
 
+    def test_page_restarts_a_merge_that_needs_attention_once_and_explains_when_it_cannot(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        path, store = Path(request['path']), self.review.store
+        exited = subprocess.Popen(['true'])
+        exited.wait()
+        session_path, handoff_path = store / f'{self.review.session_id}.json', store / f'{self.review.session_id}-review-handoff.json'
+        failed = {**request, 'status': 'blocked', 'summary': 'Tests failed', 'workerPid': exited.pid, 'pickedUpAt': 'earlier', 'deliveredEarly': True}
+        session = m.read_json(session_path, {})
+
+        def refused(reason):
+            before = path.read_text()
+            self.assertRegex(m.merge_queue(store)['attention'][0]['restartBlocker'], reason)
+            with patch.object(m, 'notify_merge_request') as notify, self.assertRaisesRegex(ValueError, reason):
+                m.restart_request(store, request['id'])
+            notify.assert_not_called()
+            self.assertEqual(path.read_text(), before)
+
+        m.write_json(path, {**failed, 'workerPid': os.getpid()})
+        refused('still stopping')
+        m.write_json(path, {**failed, 'mergePid': exited.pid})
+        with patch.object(m, 'process_group_alive', return_value=True):
+            refused('still stopping')
+        m.write_json(path, failed)
+        for other in ('another-request', 'merge-conflict-fix'):
+            m.write_json(session_path, {**session, 'pendingIteration': {'id': other, 'request': 'More'}})
+            refused('another request')
+        m.write_json(session_path, {**session, 'pendingIteration': {'id': 'merge-' + request['id'], 'request': 'Merge'}})
+        m.write_json(handoff_path, {'id': 'h', 'status': 'running', 'workerPid': os.getpid()})
+        refused('sent review')
+        handoff_path.unlink()
+        self.git('checkout', '-b', 'elsewhere')
+        refused('gone or on another branch')
+        self.git('checkout', 'feature')
+        # Only a linked worktree has a commondir file; one newer than the approval belongs to a recreated worktree.
+        (self.root / '.git' / 'commondir').write_text('.\n')
+        with patch.object(m, 'epoch_ms', return_value=1):
+            refused('gone or on another branch')
+        (self.root / '.git' / 'commondir').unlink()
+        m.write_json(store / 'queue-history' / (request['id'] + '.json'), failed)
+        m.write_json(path, {**failed, 'id': 'f' * 24, 'status': 'cancelled'})
+        with self.assertRaisesRegex(ValueError, 'newer approval'):
+            m.restart_request(store, request['id'])
+        (store / 'queue-history' / (request['id'] + '.json')).unlink()
+
+        # A record left pending or working by stopped processes needs attention on both pages and restarts the same way.
+        for status in ('blocked', 'pending', 'working'):
+            with self.subTest(status=status), patch.object(m, 'notify_merge_request') as notify:
+                m.write_json(path, {**failed, 'status': status})
+                self.assertEqual(self.review.state()['mergeRequest']['status'], 'blocked')
+                m.restart_request(store, request['id'])
+                restarted = self.review.merge_request()
+                self.assertEqual({key: restarted[key] for key in m.REDELIVERED}, m.REDELIVERED)
+                for field in ('id', 'requestedAt', 'agent', 'prompt', 'snapshotCommit'):
+                    self.assertEqual(restarted[field], request[field])
+                with self.assertRaisesRegex(ValueError, 'no longer needs attention'):
+                    m.restart_request(store, request['id'])
+                notify.assert_called_once()
+
+        m.write_json(path, failed)
+        server = self.serve()
+        server.tool = {'title': 'App'}
+        post = lambda: self.request(server, '/api/queue/restart', {'X-Review-Token': 'test-token', 'Content-Type': 'application/json'},
+                                    json.dumps({'id': request['id']}).encode())
+        with patch.object(m, 'notify_merge_request'):
+            status, _, body = post()
+            self.assertEqual((status, [r['id'] for r in json.loads(body)['pending']], json.loads(body)['attention']), (200, [request['id']], []))
+            self.assertEqual(post()[0], 400)
+        m.write_json(path, failed)
+        with patch.object(m.subprocess, 'Popen', side_effect=OSError('No more processes')), patch.object(m, 'push_destinations', return_value={}):
+            status, _, body = post()
+        self.assertEqual((status, self.review.merge_request()['status']), (400, 'blocked'))
+        self.assertIn('No more processes', json.loads(body)['error'], 'A delivery that never started is not a restart')
+
     def test_resume_refreshes_cli_only_for_the_original_conversation(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
         argv = ['server.py', '--repo', str(self.root), '--resume-merge-request', request['id']]
@@ -3316,7 +3389,7 @@ if '--output-last-message' in sys.argv:
         self.assertEqual(blocker(), 'The agent is still handling the previous review.')
         m.write_json(Path(handoff['path']), {**handoff, 'status': 'delivered'})
         self.assertIsNone(blocker())
-        m.write_json(self.review.store / f'{self.review.session_id}-merge-request.json', {'id': 'a' * 24, 'status': 'pending'})
+        m.write_json(self.review.store / f'{self.review.session_id}-merge-request.json', {'id': 'a' * 24, 'status': 'pending', 'requestedAt': '2026-12-01T10:00:00Z'})
         self.assertEqual(blocker(), 'A merge is already requested.')
         (self.review.store / f'{self.review.session_id}-merge-request.json').unlink()
         for status, reason in (('running', 'A merge is running.'), ('merged', 'Already merged into main.')):

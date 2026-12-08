@@ -334,8 +334,10 @@ test('withdraw approval shows while pending and while the leader\'s merge batch 
   assert.deepEqual(buttons({id: 'r', status: 'pending', withdrawable: true, summary: '', prompt: ''}), ['Copy request', 'Withdraw approval']);
   assert.deepEqual(buttons({id: 'r', status: 'working', withdrawable: true, summary: ''}), ['Withdraw approval'], 'The leader can withdraw while its batch validates');
   assert.deepEqual(buttons({id: 'r', status: 'working', withdrawable: false, summary: ''}), [], 'Once the merge command can run, withdrawal is gone');
+  assert.deepEqual(buttons({id: 'r', status: 'blocked', withdrawable: false, summary: '', prompt: ''}), ['Restart merge', 'Copy request']);
   context.watchedMerge = 'r';
   assert.deepEqual(buttons({id: 'r', status: 'working', withdrawable: true, summary: ''}), [], 'Saved merge views cannot withdraw');
+  assert.deepEqual(buttons({id: 'r', status: 'blocked', summary: ''}), ['Restart merge'], 'The queue links a failed merge to its saved view');
   context.commitCount = count => `${count} commit${count === 1 ? '' : 's'}`;
   const text = request => {context.state.mergeRequest = request; context.renderMergeRequest(); return box.children[1].textContent;};
   assert.equal(text({id: 'r', status: 'pending', keepCommits: true, summary: 'Waiting.'}), 'Lands as separate commits, not squashed. Waiting.');

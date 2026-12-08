@@ -45,17 +45,21 @@ test('queue offers a push once empty or after a waiting approval and shows its r
   globalThis.document = {createElement: element, createDocumentFragment: () => element('fragment')};
   try {
     const nodes = root => {const all = [], walk = node => {all.push(node); node.children.forEach(walk);}; walk(root); return all;};
-    const scheduled = [], cancelled = [], actions = {schedule: after => scheduled.push(after), cancel: () => cancelled.push(true)};
+    const scheduled = [], cancelled = [], restarted = [], actions = {schedule: after => scheduled.push(after), cancel: () => cancelled.push(true), restart: id => restarted.push(id)};
     const entry = {id: 'abc', title: 'Feature', branch: 'feature', target: 'main', phase: 'waiting', status: 'pending', position: 1, requestedAt: '2026-12-01T10:00:00Z'};
     const blocked = {...entry, id: 'blocked', status: 'blocked', phase: 'blocked'};
     const root = element('root');
     const pushDestinations = {main: 'origin/main'};
     renderQueue(root, {pending: [entry], attention: [blocked], recent: [], push: null, pushDestinations}, 'token', actions);
     let all = nodes(root), buttons = all.filter(node => node.tag === 'button');
-    assert.deepEqual(buttons.map(node => node.textContent), ['Push main to origin/main when the queue is empty', 'Push after this']);
+    assert.deepEqual(buttons.map(node => node.textContent), ['Push main to origin/main when the queue is empty', 'Push after this', 'Restart merge']);
     assert.equal(buttons[1].title, 'Push main to origin/main once this approval leaves the queue');
     buttons.forEach(button => button.onclick());
     assert.deepEqual(scheduled, [null, 'abc']);
+    assert.deepEqual(restarted, ['blocked']);
+    renderQueue(root, {pending: [], attention: [{...blocked, restartBlocker: 'Its worktree is gone.'}], recent: [], push: null, pushDestinations}, 'token', actions);
+    assert.ok(!nodes(root).some(node => node.textContent === 'Restart merge'));
+    assert.ok(nodes(root).some(node => node.textContent === 'Its worktree is gone.'), 'The reason replaces the button');
     renderQueue(root, {pending: [], attention: [], recent: [], push: null, pushDestinations: {main: null}}, 'token', actions);
     assert.equal(nodes(root).find(node => node.tag === 'button').disabled, true, 'No destination, no push');
     const push = {status: 'scheduled', after: 'abc', afterTitle: 'Feature', target: 'main', remote: 'origin', branch: 'main'};
@@ -76,6 +80,29 @@ test('queue offers a push once empty or after a waiting approval and shows its r
     assert.ok(all.some(node => node.textContent === '<rejected>'));
     assert.ok(all.some(node => node.textContent === 'Push main to origin now'));
   } finally {delete globalThis.document;}
+});
+
+test('a restart tells the page around the queue only once the server accepted it', async () => {
+  const originalFetch = globalThis.fetch, originalInterval = globalThis.setInterval;
+  const root = element('root'), blocked = {id: 'abc', branch: 'feature', target: 'main', phase: 'blocked', status: 'blocked', requestedAt: '2026-12-08T10:00:00Z'};
+  root.hasAttribute = () => false;
+  globalThis.document = {createElement: element, createDocumentFragment: () => element('fragment')};
+  globalThis.setInterval = () => {};
+  let ok = false, restarts = 0, error;
+  globalThis.fetch = async (url, options) => {
+    if (options.method === 'POST') assert.deepEqual([url, options.body], ['/api/queue/restart', '{"id":"abc"}']);
+    return {ok: ok || options.method !== 'POST', json: async () => ok ? {pending: [], attention: [], recent: []} : {error: 'Still stopping', pending: [], attention: [blocked], recent: []}};
+  };
+  try {
+    await mountQueue(root, 'secret', value => {error = value;}, () => true, () => restarts++)();
+    const all = [], walk = node => {all.push(node); node.children.forEach(walk);}; walk(root);
+    const button = all.find(node => node.textContent === 'Restart merge');
+    await button.onclick(); assert.equal(error.message, 'Still stopping'); assert.equal(restarts, 0);
+    ok = true;
+    await button.onclick(); assert.equal(error, null); assert.equal(restarts, 1);
+  } finally {
+    globalThis.fetch = originalFetch; globalThis.setInterval = originalInterval; delete globalThis.document;
+  }
 });
 
 test('queue polling reads only queue status, preserves unchanged cards and pauses when hidden', async () => {

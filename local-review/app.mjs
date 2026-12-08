@@ -12,7 +12,8 @@ import {feedbackWhere, mountElementFeedback} from './element-feedback.mjs';
 const $ = selector => document.querySelector(selector);
 const token = location.hash.slice(1) || sessionStorage.getItem('review-token');
 if (token) sessionStorage.setItem('review-token', token);
-const refreshQueue = mountQueue(document.querySelector('#queue-content'), token, error => {if (error) notice(error.message);});
+const refreshQueue = mountQueue(document.querySelector('#queue-content'), token, error => {if (error) notice(error.message);}, undefined,
+  () => run(async () => {state = await api('state'); updateChrome();}));
 const reviewId = new URLSearchParams(location.search).get('review');
 document.querySelector('.brand').href = location.pathname + location.search + '#' + token;
 document.querySelector('#queue-page').href = '/queue.html' + (reviewId ? '?review=' + encodeURIComponent(reviewId) : '') + '#' + token;
@@ -225,6 +226,7 @@ function renderMergeRequest() {
   if (!request) return;
   box.append(el('strong', '', request.status === 'merged' ? 'Merged' : (request.status === 'working' || request.status === 'pending' && request.delivery === 'started') ? 'Agent is handling the merge' : request.status === 'blocked' ? 'Merge needs attention' : request.status === 'cancelled' ? 'Approval withdrawn' : 'Merge requested'));
   box.append(el('span', '', request.status === 'merged' ? `${request.branch} merged into ${request.target}${request.keepCommits && request.mergedCommits ? ` as ${commitCount(request.mergedCommits.length)}` : ''}. Follow the result in the agent conversation.` : request.keepCommits ? `Lands as separate commits, not squashed. ${request.summary}` : request.summary));
+  if (request.status === 'blocked') box.append(restartButton(request));
   if (!watchedMerge && ['pending', 'blocked'].includes(request.status)) {
     if (request.threadId && (!request.agent || request.agent.provider === 'codex')) {const link = el('a', '', 'Open agent chat'); link.href = 'codex://threads/' + encodeURIComponent(request.threadId); box.append(link);}
     box.append(button('Copy request', async () => {await navigator.clipboard.writeText(request.prompt); notice('Copied request. Paste it in the agent chat.');}));
@@ -232,6 +234,7 @@ function renderMergeRequest() {
     const details = el('details'), prompt = el('textarea'); prompt.readOnly = true; prompt.value = request.prompt; prompt.rows = 4; prompt.setAttribute('aria-label', 'Request for agent'); details.append(el('summary', '', 'Request for agent'), prompt); box.append(details);
   } else if (!watchedMerge && request.status === 'working' && request.withdrawable) box.append(withdrawButton(request));
 }
+function restartButton(request) {return button('Restart merge', async () => {await api('queue/restart', {id: request.id}); state = await api('state'); updateChrome(); notice('Merge restarted. The request goes to the original agent conversation again when its queue turn begins.');});}
 function withdrawButton(request) {return button('Withdraw approval', async () => {state = await api('merge/cancel', {id: request.id}); updateChrome();});}
 function agentName(agent, fallback = 'Codex') {return {claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity'}[agent?.provider] || fallback;}
 function queuesMessages(agent) {return ['codex', 'antigravity'].includes(agent?.provider);}
