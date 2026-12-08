@@ -15,10 +15,7 @@ struct PitcrewMenuBarApp: App {
         MenuBarExtra {
             MenuContent(monitor: monitor)
         } label: {
-            let counts = monitor.queueCounts
-            Image(nsImage: StatusIcon.image(StatusIcon.content(
-                broker: monitor.brokerStatus, pending: counts.pending, attention: counts.attention
-            )))
+            Image(nsImage: StatusIcon.image(monitor.iconContent))
         }
         .menuBarExtraStyle(.window)
     }

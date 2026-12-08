@@ -45,7 +45,7 @@ the polling model.
    app ran.** One that finished before launch was there to see in the card;
    notifying it on every launch would bury the new ones. Keys macOS accepted
    (`<review>/iteration/<id>`) persist, so a relaunch doesn't repeat one, and
-   one it refused, as before notifications are allowed, is tried again.
+   one it refused is tried again.
    A notification names the store and review, never the page's address,
    whose fragment is the server's token; the address is built on click.
 5. **A store is found from the server, not from the worktree that launched
@@ -68,6 +68,10 @@ the polling model.
 - **Notifications need an app bundle.** `UNUserNotificationCenter` crashes
   in a bare executable, so under `swift run` and `--render` the app posts
   none.
+- **macOS accepts notifications it won't show.** With the permission denied,
+  adding one can succeed and only list it in Notification Center, with no
+  banner or sound, so a missed permission prompt looks like a working app.
+  The menu reads the app's notification settings and says when they are off.
 
 - **The window resizes to its content.** A card that grows or shrinks between
   polls, as holders come and go or a reason wraps, moves the whole window, and

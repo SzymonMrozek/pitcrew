@@ -46,6 +46,8 @@ final class Monitor {
     private(set) var stores: [ReviewStore] = []
     private(set) var queues: [ReviewStore: QueueState] = [:]
     private(set) var reviews: [ReviewStore: ReviewsState] = [:]
+    /// Whether macOS keeps the app's notifications from showing as banners.
+    private(set) var notificationsOff = false
     var selection: Tab = .broker
 
     @ObservationIgnored private let client: BrokerClient
@@ -89,6 +91,12 @@ final class Monitor {
                     try? await Task.sleep(for: Monitor.interval)
                 }
             },
+            Task { [weak self] in
+                while !Task.isCancelled {
+                    await self?.refreshNotificationSettings()
+                    try? await Task.sleep(for: Monitor.interval)
+                }
+            },
         ]
     }
 
@@ -111,6 +119,12 @@ final class Monitor {
         let reading = await client.read()
         if reading != broker { broker = reading }
         brokerUpdated = Date()
+    }
+
+    private func refreshNotificationSettings() async {
+        guard let notifier else { return }
+        let off = await notifier.bannersAreOff()
+        if off != notificationsOff { notificationsOff = off }
     }
 
     /// Each store's queue and reviews land as soon as they arrive, so one slow server doesn't hold up the others;
@@ -193,6 +207,11 @@ final class Monitor {
     /// Approvals waiting or merging across every repository, and those that need attention.
     var queueCounts: (pending: Int, attention: Int) {
         queues.values.compactMap(\.queue).reduce((0, 0)) { ($0.0 + $1.pending.count, $0.1 + $1.attention.count) }
+    }
+
+    var iconContent: StatusIcon.Content {
+        let queue = queueCounts
+        return StatusIcon.content(broker: brokerStatus, pending: queue.pending, attention: queue.attention, ready: reviewCounts.ready)
     }
 
     /// The repository's review title, with the repository's folder when another store has the same title.

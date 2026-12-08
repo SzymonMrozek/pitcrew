@@ -31,6 +31,8 @@ struct MenuContent: View {
             .padding(.vertical, 5)
             Divider().padding(.horizontal, 14)
             VStack(spacing: 0) {
+                MenuRow(title: monitor.notificationsOff ? "Turn on notifications…" : "Notification settings…",
+                        systemImage: monitor.notificationsOff ? "bell.slash" : "bell") { ReviewNotifier.openSettings() }
                 MenuRow(title: "Launch at login", checked: launchAtLogin) { toggleLaunchAtLogin() }
                 MenuRow(title: "Quit Pitcrew", shortcut: "⌘Q") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
