@@ -19,11 +19,7 @@ enum MenuRenderer {
                     write(menu(monitor, scheme), to: directory.appendingPathComponent(name))
                 }
             }
-            let counts = monitor.queueCounts
-            let icon = StatusIcon.image(StatusIcon.content(
-                broker: monitor.brokerStatus, pending: counts.pending, attention: counts.attention
-            ))
-            write(icon, scale: 4, to: directory.appendingPathComponent("icon.png"))
+            write(StatusIcon.image(monitor.iconContent), scale: 4, to: directory.appendingPathComponent("icon.png"))
             print(directory.path)
             exit(0)
         }

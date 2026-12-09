@@ -35,6 +35,18 @@ final class ReviewNotifier: NSObject, UNUserNotificationCenterDelegate {
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
+    /// macOS accepts a notification even then, and only lists it in Notification Center.
+    func bannersAreOff() async -> Bool {
+        let settings = await center.notificationSettings()
+        return settings.authorizationStatus != .authorized || settings.alertStyle == .none
+    }
+
+    static func openSettings() {
+        let pane = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        guard let identifier = Bundle.main.bundleIdentifier, let url = URL(string: "\(pane)?id=\(identifier)") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     func post(for reviews: [ActiveReviews.Review], in store: ReviewStore) {
         let due = ReviewNotification.due(in: reviews, since: launched, notified: Set(notified).union(posting))
         for notification in due {

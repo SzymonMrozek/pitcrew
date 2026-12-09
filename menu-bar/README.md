@@ -10,8 +10,11 @@ The layout follows [CodexBar](https://github.com/steipete/CodexBar): a small
 two-meter icon in the menu bar, and a card per source behind a switcher.
 
 - **Icon.** The top meter is how busy the CPU is, the bottom one how much of
-  the broker's base budget is committed. A number after it counts approvals
-  waiting or merging across every repository; `!` means one needs attention.
+  the broker's base budget is committed. A plain number after it counts
+  approvals waiting or merging across every repository; `!` means one needs
+  attention. A number in a filled badge counts reviews that are **Ready for
+  review**; a review leaves the badge once you have spent time on its page
+  with the latest interaction in view, or when its agent starts working again.
   Without a broker both meters show only their tracks.
 - **Broker card.** CPU busy cores split into commands the broker admitted
   (their measured use) and everything else, with each performance level's idle
@@ -34,7 +37,9 @@ two-meter icon in the menu bar, and a card per source behind a switcher.
   **Agent answered your review** if it answered a review sent from the page,
   else **New iteration ready to review**. Clicking one opens that
   interaction. Only interactions that finish while the app runs are notified,
-  each once. macOS asks to allow notifications on the first launch.
+  each once. macOS asks to allow notifications on the first launch. **Notification
+  settings…** in the menu opens their page in System Settings, and reads
+  **Turn on notifications…** while they are off or have no banners.
 
 Everything refreshes every two seconds while the app runs. Every card has the
 same height and scrolls when its content is taller, and the tabs and the rows
