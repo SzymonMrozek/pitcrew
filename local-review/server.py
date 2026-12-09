@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.26.0'
+RELEASE = '0.27.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -748,6 +748,65 @@ def active_requests(store):
     return [r for r in queue_requests(store) if r['status'] in ('pending', 'working')]
 
 
+# Redelivery starts over with the same approval: its ID, queue position, snapshot and conversation stay.
+REDELIVERED = {'status': 'pending', 'delivery': 'not_sent', 'workerPid': None, 'mergePid': None, 'pickedUpAt': None, 'deliveredEarly': False,
+               'summary': 'Approval resumed. Waiting for its queue turn.'}
+
+
+def restart_blocker(store, request):
+    """Why a page cannot restart this blocked approval right now, if anything stops it."""
+    session_id = request.get('sessionId')
+    if (read_json(store / f'{session_id}-merge-request.json', None) or {}).get('id') != request['id']:
+        return 'A newer approval of this worktree replaced this one.'
+    git_dir = checkout_git_dir(request['repo'])
+    # A worktree recreated after the approval, with the same path and branch, is not the approved one.
+    commondir = git_dir and git_dir / 'commondir'
+    if checked_out_branch(git_dir) != request['branch'] or commondir.exists() and commondir.stat().st_mtime * 1000 > epoch_ms(request['requestedAt']):
+        return 'Its worktree is gone or on another branch.'
+    # The merge command can outlive the attempt that started it, and may still land.
+    if process_alive(request.get('workerPid')) or process_alive(request.get('mergePid')) or process_group_alive(request.get('mergePid')):
+        return 'Its last attempt is still stopping. Restart the merge once it has.'
+    # A failed attempt usually leaves its own interaction open, and the restarted one continues it.
+    pending = (read_json(store / f'{session_id}.json', None) or {}).get('pendingIteration')
+    if pending and pending['id'] != 'merge-' + request['id']:
+        return 'The agent is still working on another request. Restart the merge after it finishes its turn.'
+    handoff = read_json(store / f'{session_id}-review-handoff.json', None)
+    if handoff and handoff['status'] == 'running' and (not handoff.get('workerPid') or process_alive(handoff['workerPid'])):
+        return 'The agent is still handling a sent review. Restart the merge after it finishes.'
+    return None
+
+
+def restart_request(store, request_id):
+    """Return an approval that needs attention to its queue position and deliver it to its conversation again."""
+    def blocked():
+        request = next((r for r in queue_requests(store) if r['id'] == request_id), None)
+        if not request or request['status'] != 'blocked':
+            raise ValueError('That merge no longer needs attention')
+        if blocker := restart_blocker(store, request):
+            raise ValueError(blocker)
+        return request
+    with Path(blocked()['path']).with_suffix('.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Re-read after locking: another page or the CLI may have restarted it.
+        request = {**blocked(), **REDELIVERED}
+        write_json(Path(request['path']), request)
+        notify_merge_request(request)
+    if request['status'] == 'blocked':
+        raise ValueError(request['summary'])
+
+
+def notify_merge_request(request):
+    """Start the delivery process that waits for the approval's queue turn."""
+    path = Path(request['path'])
+    try:
+        with (path.parent / f'{request["id"]}-delivery.log').open('a') as log:
+            subprocess.Popen([sys.executable, str(AGENT_RUNTIME / 'agent.py'), request['path']],
+                             stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as error:
+        request.update(status='blocked', delivery='failed', summary=f'Approval saved, but agent delivery failed: {error}. Resume the saved request from its worktree.')
+        write_json(path, request)
+
+
 def next_while_merging(store, request_id):
     """Whether this approval is next and the one ahead already executes, so its preparation can overlap."""
     active = active_requests(store)
@@ -1011,7 +1070,8 @@ def merge_queue(store):
         entries.append({key: request.get(key) for key in ('id', 'branch', 'target', 'repo', 'requestedAt', 'finishedAt',
                         'title', 'sessionId', 'snapshotRef', 'snapshotCommit', 'snapshotBase', 'changedPaths', 'commits', 'mergedCommits')} |
                        {'status': request['status'], 'phase': phase, 'provider': request.get('agent', {}).get('provider'), 'keepCommits': bool(request.get('keepCommits')),
-                        'summary': request.get('summary', '')[-2000:] if request['status'] == 'blocked' else ''})
+                        'summary': request.get('summary', '')[-2000:] if request['status'] == 'blocked' else '',
+                        'restartBlocker': restart_blocker(store, request) if request['status'] == 'blocked' else None})
     pending = [r for r in entries if r['status'] in ('pending', 'working')]
     for position, request in enumerate(pending, 1):
         request['position'] = position
@@ -2068,7 +2128,7 @@ class Review:
                     'threadId': self.session.get('threadId'),
                     'agent': agent,
                     'threadTitle': thread_title(agent) or self.session['mergeDraft'].get('title') or None,
-                    'mergeRequest': (request := self.merge_request(merge_id)) and {**request, 'withdrawable': withdrawable(self.store, request)},
+                    'mergeRequest': (request := self.merge_request(merge_id)) and {**self.queued_request(request), 'withdrawable': withdrawable(self.store, request)},
                     'handoff': None if merge_id else self.handoff_state(),
                     'merge': {'revision': self.approval_revision(), 'fileCount': len(self.files), 'unresolved': sum(not c['resolved'] for c in self.session['comments']), 'draft': self.session['mergeDraft'],
                               'keepCommits': (keep := bool(self.session['mergeDraft'].get('keepCommits'))),
@@ -3326,6 +3386,12 @@ class Review:
                 return request
         raise ValueError('Unknown merge request')
 
+    def queued_request(self, request):
+        """The approval as the queue shows it: one whose processes all stopped needs attention, whatever its record says."""
+        if request['status'] not in ('pending', 'working'):
+            return request
+        return next((r for r in queue_requests(self.store) if r['id'] == request['id']), request)
+
     def merge_log_path(self, request_id=None):
         request = self.merge_request(request_id)
         if not request or not re.fullmatch(r'[0-9a-f]{24}', request['id']):
@@ -3567,13 +3633,7 @@ class Review:
         return request
 
     def notify_merge_request(self, request):
-        try:
-            with (self.store / f'{request["id"]}-delivery.log').open('a') as log:
-                subprocess.Popen([sys.executable, str(AGENT_RUNTIME / 'agent.py'), request['path']],
-                                 stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
-        except OSError as error:
-            request.update(status='blocked', delivery='failed', summary=f'Approval saved, but agent delivery failed: {error}. Resume the saved request from its worktree.')
-            write_json(Path(request['path']), request)
+        notify_merge_request(request)
 
     def cancel_merge_request(self, request_id):
         with self.merge_request_lock():
@@ -4248,11 +4308,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('Expected an object')
             url = urlparse(self.path)
             route = url.path
-            if route in ('/api/queue/push', '/api/queue/push/cancel'):
+            if route in ('/api/queue/push', '/api/queue/push/cancel', '/api/queue/restart'):
                 if not hasattr(self.server, 'registry'):
-                    raise ValueError('Scheduling a push needs the shared review server')
+                    raise ValueError('Changing the merge queue needs the shared review server')
                 store = self.server.registry.store
-                if route == '/api/queue/push':
+                if route == '/api/queue/restart':
+                    restart_request(store, body.get('id'))
+                elif route == '/api/queue/push':
                     if body.get('after') is not None and not isinstance(body['after'], str):
                         raise ValueError('Choose an approval in the queue')
                     schedule_push(store, body.get('after'), body.get('target', 'main'))
@@ -4486,8 +4548,7 @@ def main():
                 origin, saved = detect_agent(config['name']), request.get('agent') or {}
                 if origin and all(origin.get(key) == saved.get(key) for key in ('provider', 'sessionId')):
                     request['agent'] = {**saved, 'cli': origin.get('cli') or saved.get('cli')}
-                request.update(status='pending', delivery='not_sent', workerPid=None, mergePid=None, pickedUpAt=None, deliveredEarly=False,
-                               summary='Approval resumed. Waiting for its queue turn.')
+                request.update(REDELIVERED)
                 write_json(Path(request['path']), request)
             review.notify_merge_request(request)
             print('Resumed merge request ' + request['id'])

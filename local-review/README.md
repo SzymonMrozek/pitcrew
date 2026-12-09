@@ -622,8 +622,13 @@ git merge --no-edit refs/<name>/queue/<id>   # in your own worktree
 Wait for those dependencies to land before approving your own review, so their
 changes don't show up in your diff.
 
-`review --resume-merge-request <id>`, run from the request's worktree, restarts
-a stopped worker in its original queue position.
+**Restart merge**, on a **Needs attention** card and on the review page, sends
+that approval to its conversation again, in its original queue position and
+with no new approval. It waits for the failed attempt's agent to stop, and for
+any other interaction or sent review that conversation is working on. Once the
+worktree is gone, on another branch or approved again, the old approval can't
+restart. `review --resume-merge-request <id>`, run from the request's worktree,
+does the same for a stopped worker.
 
 The shared server also answers `GET /api/queue` and `GET /api/reviews` with
 the page's token in `X-Review-Token`, which the [menu bar app](../menu-bar)

@@ -36,9 +36,9 @@ function pushSection(state, actions) {
   return section;
 }
 
-export function renderQueue(root, state, token, pushActions = null) {
+export function renderQueue(root, state, token, queueActions = null) {
   const fragment = document.createDocumentFragment();
-  fragment.append(pushSection(state, pushActions));
+  fragment.append(pushSection(state, queueActions));
   for (const [title, entries, empty] of [['Current queue', state.pending, 'Queue is empty.'], ['Needs attention', state.attention, 'No blocked merges.'], ['Recently merged', state.recent, 'No recorded merges yet.']]) {
     const section = node('section', undefined, 'queue-section');
     section.append(node('h3', `${title} · ${entries.length}`));
@@ -62,9 +62,13 @@ export function renderQueue(root, state, token, pushActions = null) {
       const actions = node('p', undefined, 'queue-actions');
       const link = node('a', 'Review & agent output'); link.href = '/?merge=' + encodeURIComponent(entry.id) + (entry.sessionId ? '&review=' + encodeURIComponent(entry.sessionId) : '') + '#' + token;
       actions.append(link, node('code', entry.id));
-      if (entry.status !== 'merged' && entry.status !== 'blocked' && pushActions && state.push?.status !== 'pushing') {
+      if (entry.status !== 'merged' && entry.status !== 'blocked' && queueActions && state.push?.status !== 'pushing') {
         actions.append(state.push?.status === 'scheduled' && state.push.after === entry.id ? node('span', 'Push scheduled after this', 'queue-push-marker')
-          : actionButton('Push after this', () => pushActions.schedule(entry.id), `Push ${entry.target} to ${state.pushDestinations?.[entry.target] || 'its upstream'} once this approval leaves the queue`));
+          : actionButton('Push after this', () => queueActions.schedule(entry.id), `Push ${entry.target} to ${state.pushDestinations?.[entry.target] || 'its upstream'} once this approval leaves the queue`));
+      }
+      if (entry.status === 'blocked' && queueActions) {
+        actions.append(entry.restartBlocker ? node('span', entry.restartBlocker, 'muted')
+          : actionButton('Restart merge', () => queueActions.restart(entry.id), 'Send this approval to its agent conversation again, in its original queue position'));
       }
       card.append(actions);
       if (entry.status !== 'merged') {
@@ -84,18 +88,19 @@ export function renderQueue(root, state, token, pushActions = null) {
   root.replaceChildren(fragment);
 }
 
-export function mountQueue(root, token, onError, isShown = () => root.hasAttribute('data-standalone') || root.closest('dialog')?.open) {
+export function mountQueue(root, token, onError, isShown = () => root.hasAttribute('data-standalone') || root.closest('dialog')?.open, onRestart = () => {}) {
   let loading = false, rendered;
   const post = async (path, body) => {
     try {
       const response = await fetch(path, {method: 'POST', headers: {'X-Review-Token': token || '', 'Content-Type': 'application/json'}, body: JSON.stringify(body)});
       const state = await response.json();
       if (!response.ok) throw new Error(state.error || 'Request failed');
-      renderQueue(root, state, token, pushActions); rendered = JSON.stringify(state);
+      renderQueue(root, state, token, queueActions); rendered = JSON.stringify(state);
       onError(null);
+      return true;
     } catch (error) {onError(error);}
   };
-  const pushActions = {schedule: (after, target) => post('/api/queue/push', {after, ...(target ? {target} : {})}), cancel: () => post('/api/queue/push/cancel', {})};
+  const queueActions = {schedule: (after, target) => post('/api/queue/push', {after, ...(target ? {target} : {})}), cancel: () => post('/api/queue/push/cancel', {}), restart: async id => {if (await post('/api/queue/restart', {id})) onRestart();}};
   const refresh = async () => {
     if (loading) return;
     loading = true;
@@ -109,7 +114,7 @@ export function mountQueue(root, token, onError, isShown = () => root.hasAttribu
         document.title = `Merge queue · ${state.tool.title} review`;
       }
       const revision = JSON.stringify(state);
-      if (revision !== rendered) {renderQueue(root, state, token, pushActions); rendered = revision;}
+      if (revision !== rendered) {renderQueue(root, state, token, queueActions); rendered = revision;}
       onError(null);
     } catch (error) {onError(error);} finally {loading = false;}
   };
