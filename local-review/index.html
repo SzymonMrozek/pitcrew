@@ -28,6 +28,7 @@
 <button id="simulator" disabled>Open Simulator</button>
 <button id="dev-menu" disabled>Trigger Dev Menu</button>
 <button id="run" hidden>Run…</button>
+<a id="conversation" class="button-link" hidden>Open conversation</a>
 <button id="send-review" title="Send your new comments to the agent conversation that wrote this change">Send to agent</button>
 <span id="approve-blocker" role="status" hidden></span>
 <button id="approve" class="primary" aria-describedby="approve-blocker">Approve & merge</button>
@@ -47,10 +48,11 @@
 <div class="toolbar">
 <div class="tabs">
 <button data-tab="summary" class="selected" title="What was asked and built, the rules and flows it adds, its interface and key code, and what to check in the app">Summary</button>
-<button data-tab="all">Changes</button>
+<button data-tab="all" title="Code and other text changes. Snapshots and assets have their own tabs">Changes</button>
 <button data-tab="snapshot">Snapshots <span id="snapshot-count">
 </span>
 </button>
+<button data-tab="assets" title="Images, asset catalogs, fonts, media and other binary files">Assets <span id="asset-count"></span></button>
 <button data-tab="demos" title="Recordings of the running app that show this change working">Demos <span id="demo-count">
 </span>
 </button>
@@ -60,6 +62,7 @@
 <button data-tab="stats">Stats</button>
 </div>
 <div class="toolbar-controls">
+<details id="type-filter" class="type-filter" hidden><summary id="type-filter-summary">File types</summary><div id="type-filter-options" class="type-filter-options" role="group" aria-label="File types"></div></details>
 <span id="ranking">Jev importance</span>
 <button id="rank">Re-evaluate</button>
 <label>

@@ -3628,6 +3628,44 @@ if '--output-last-message' in sys.argv:
                 self.review.open_claude_conversation()
             launch.assert_not_called()
 
+    def test_state_links_the_conversation_that_wrote_the_change(self):
+        def link(agent, platform='darwin'):
+            self.review.session['agent'] = agent
+            self.review.session['threadId'] = None
+            self.review.save_session('agent', 'threadId')
+            with patch.object(m.sys, 'platform', platform):
+                return self.review.state()['conversation']
+        self.assertIsNone(link(None))
+        self.assertEqual(link({'provider': 'codex', 'sessionId': '019a/b c'}), {'provider': 'codex', 'url': 'codex://threads/019a%2Fb%20c'})
+        self.assertEqual(link({'provider': 'claude', 'sessionId': '2befae3d-cfca-4511'}), {'provider': 'claude', 'available': True})
+        self.assertIsNone(link({'provider': 'claude', 'sessionId': '2befae3d-cfca-4511'}, 'linux'), 'Claude Desktop opens only on macOS')
+        self.assertIsNone(link({'provider': 'claude', 'sessionId': '../escape'}))
+        self.assertIsNone(link({'provider': 'antigravity', 'sessionId': 'conversation'}))
+
+    def test_open_origin_conversation_resumes_the_claude_session_in_desktop(self):
+        cli = self.root / 'claude'
+        cli.write_text('fake')
+        self.review.session['agent'] = {'provider': 'claude', 'sessionId': 'claude-session-1', 'cli': str(cli)}
+        self.review.save_session('agent')
+        with patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': 'server-session', 'CODEX_THREAD_ID': 'thread'}), patch.object(m.sys, 'platform', 'darwin'), \
+                patch.object(m.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], 0, '  --desktop   Open in the Claude Desktop app\n', ''),
+                                                               subprocess.CompletedProcess([], 0, '', '')]) as launch:
+            self.assertEqual(self.review.open_origin_conversation(), {'destination': 'Claude Desktop'})
+        self.assertEqual(launch.call_args.args[0], [str(cli), '--desktop', '--resume', 'claude-session-1'])
+        self.assertEqual(launch.call_args.kwargs['cwd'], self.review.repo)
+        self.assertNotIn('CLAUDE_CODE_SESSION_ID', launch.call_args.kwargs['env'])
+        self.assertNotIn('CODEX_THREAD_ID', launch.call_args.kwargs['env'])
+        with patch.object(m.sys, 'platform', 'darwin'), patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '--resume\n', '')) as launch:
+            with self.assertRaisesRegex(ValueError, "cannot open Claude Desktop. Run claude --resume claude-session-1"):
+                self.review.open_origin_conversation()
+            self.assertEqual(launch.call_count, 1)
+        self.review.session['agent'] = {'provider': 'codex', 'sessionId': 'thread'}
+        self.review.save_session('agent')
+        with patch.object(m.sys, 'platform', 'darwin'), patch.object(m.subprocess, 'run') as launch:
+            with self.assertRaisesRegex(ValueError, 'No Claude conversation'):
+                self.review.open_origin_conversation()
+            launch.assert_not_called()
+
     def test_open_claude_conversation_uses_saved_identity_and_installed_capabilities(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
         cli = self.root / 'Claude CLI'

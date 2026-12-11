@@ -31,14 +31,14 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 import ssl
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.28.0'
+RELEASE = '0.29.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
-WEB_ASSETS = ('index.html', 'app.mjs', 'context.mjs', 'definitions.mjs', 'diff.mjs', 'highlight.mjs', 'modules.mjs', 'review-time.mjs', 'stats.mjs', 'summary.mjs', 'element-feedback.mjs', 'comment-cursor.svg', 'style.css', 'queue.html', 'queue.mjs', 'overview.html', 'overview.mjs', 'markdown.mjs', 'vendor/marked.mjs', 'vendor/mermaid.min.js')
+WEB_ASSETS = ('index.html', 'app.mjs', 'context.mjs', 'definitions.mjs', 'diff.mjs', 'highlight.mjs', 'modules.mjs', 'review-time.mjs', 'stats.mjs', 'summary.mjs', 'files.mjs', 'element-feedback.mjs', 'comment-cursor.svg', 'style.css', 'queue.html', 'queue.mjs', 'overview.html', 'overview.mjs', 'markdown.mjs', 'vendor/marked.mjs', 'vendor/mermaid.min.js')
 DEFAULTS = {
     "hideLocalization": True, "hideTests": True, "hideViews": False, "hideManifests": True, "hideGenerated": True,
     "exclude": [], "imageScale": 70, "diffMode": "split",
@@ -1268,6 +1268,22 @@ def parent_agent(with_cli=False):
     return None
 
 
+CLAUDE_CLI_MARKERS = ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_PID',
+                      'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE')
+
+
+def claude_cli_env():
+    # A CLI launched with these markers believes it runs inside the server's own agent session.
+    return {name: value for name, value in os.environ.items() if name not in CLAUDE_CLI_MARKERS}
+
+
+def claude_opens_desktop(cli, env):
+    result = subprocess.run([cli, '--help'], capture_output=True, text=True, timeout=15, env=env)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or 'Cannot inspect Claude CLI capabilities')
+    return bool(re.search(r'^\s*--desktop(?:\s|$)', result.stdout, re.M))
+
+
 def detect_agent(name=CONFIG['name']):
     if os.environ.get(env_prefix(name) + '_HANDOFF') == '1':
         return None  # A merge worker must not replace the originating conversation.
@@ -2142,6 +2158,7 @@ class Review:
                     'sessionId': self.session_id,
                     'threadId': self.session.get('threadId'),
                     'agent': agent,
+                    'conversation': None if merge_id else self.conversation_link(agent),
                     'threadTitle': thread_title(agent) or self.session['mergeDraft'].get('title') or None,
                     'mergeRequest': (request := self.merge_request(merge_id)) and {**self.queued_request(request), 'withdrawable': withdrawable(self.store, request)},
                     'handoff': None if merge_id else self.handoff_state(),
@@ -3497,15 +3514,9 @@ class Review:
         repo = next((Path(request[key]) for key in ('repo', 'mergeRoot') if Path(request[key]).is_dir()), None)
         if repo is None:
             raise ValueError('The session repository is unavailable. Use the Copy resume command button.')
-        env = dict(os.environ)
-        markers = ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_PID',
-                   'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE')
-        for name in markers:
-            env.pop(name, None)
-        help_result = subprocess.run([cli, '--help'], capture_output=True, text=True, timeout=15, env=env)
-        if help_result.returncode:
-            raise ValueError(help_result.stderr.strip() or 'Cannot inspect Claude CLI capabilities')
-        if Path(request['repo']).is_dir() and re.search(r'^\s*--desktop(?:\s|$)', help_result.stdout, re.M):
+        env = claude_cli_env()
+        markers = CLAUDE_CLI_MARKERS
+        if Path(request['repo']).is_dir() and claude_opens_desktop(cli, env):
             result = subprocess.run([cli, '--desktop', '--resume', progress['workerSessionId']],
                                     cwd=repo, capture_output=True, text=True, timeout=15, env=env)
             destination = 'Claude Desktop'
@@ -3523,6 +3534,35 @@ class Review:
         if result.returncode:
             raise ValueError(result.stderr.strip() or f'Could not open {destination}')
         return {'destination': destination}
+
+    def conversation_link(self, agent):
+        session = (agent or {}).get('sessionId')
+        if not session:
+            return None
+        if agent['provider'] == 'codex':
+            return {'provider': 'codex', 'url': 'codex://threads/' + quote(session, safe='')}
+        if agent['provider'] == 'claude' and sys.platform == 'darwin' and re.fullmatch(r'[A-Za-z0-9-]{1,80}', session):
+            return {'provider': 'claude', 'available': self.repo.is_dir()}
+        return None
+
+    def open_origin_conversation(self):
+        agent = self.origin_agent()
+        link = self.conversation_link(agent)
+        if not link or link['provider'] != 'claude':
+            raise ValueError('No Claude conversation is recorded for this review')
+        if not link['available']:
+            raise ValueError('The worktree that holds this conversation is gone')
+        resume = shlex.join(['claude', '--resume', agent['sessionId']])
+        cli = agent.get('cli') or shutil.which('claude')
+        if not cli or not Path(cli).is_file():
+            raise ValueError(f'Claude CLI is unavailable. Run {resume} in {self.repo}')
+        env = claude_cli_env()
+        if not claude_opens_desktop(cli, env):
+            raise ValueError(f'This Claude CLI cannot open Claude Desktop. Run {resume} in {self.repo}')
+        result = subprocess.run([cli, '--desktop', '--resume', agent['sessionId']], cwd=self.repo, capture_output=True, text=True, timeout=15, env=env)
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or 'Could not open Claude Desktop')
+        return {'destination': 'Claude Desktop'}
 
     @contextmanager
     def merge_request_lock(self):
@@ -4401,6 +4441,9 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('Saved merge views are read-only')
                     review.send_review(body.get('note', ''))
                     self.send(200, review.state(iteration))
+                    return
+                if route == '/api/conversation':
+                    self.send(200, review.open_origin_conversation())
                     return
                 if route == '/api/merge-conversation':
                     self.send(200, review.open_claude_conversation(parse_qs(url.query).get('merge', [None])[0]))

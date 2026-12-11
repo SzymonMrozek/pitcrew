@@ -381,9 +381,10 @@ test('filtered files explain matching defaults and custom exclusions', () => {
   assert.equal(context.filterReason({kind: 'generated', path: 'Sources/user.pb.swift'}), 'Generated code');
 });
 
-test('snapshot appearance filters the feed and keeps catalog images in Changes', () => {
+test('snapshot appearance filters the feed and catalog images move to Assets', async () => {
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
   const filter = source.slice(source.indexOf('function isSnapshot('), source.indexOf('function pageTitle('));
+  const helpers = await import('../files.mjs');
   const appearance = {value: 'all'};
   const controls = {'#snapshot-appearance': appearance, '#search': {value: ''}, '#show-hidden': {checked: false}, '#only-unviewed': {checked: false}};
   const files = [
@@ -391,9 +392,12 @@ test('snapshot appearance filters the feed and keeps catalog images in Changes',
     {id: 'dark', path: '__Snapshots__/home.DARK.1.png', kind: 'snapshot', image: true},
     {id: 'untagged', path: '__Snapshots__/suite.dark/home.png', kind: 'snapshot', image: true},
     {id: 'asset', path: 'Assets.xcassets/hero.dark.png', kind: 'image', image: true},
+    {id: 'catalog', path: 'Assets.xcassets/Brand.colorset/Contents.json', kind: 'code'},
     {id: 'text', path: '__Snapshots__/home.dark.txt', kind: 'snapshot', image: false},
+    {id: 'code', path: 'Sources/Home.swift', kind: 'code'},
+    {id: 'fixture', path: 'Fixtures/home.json', kind: 'code'},
   ];
-  const context = vm.createContext({state: {files}, tab: 'snapshot', $: selector => controls[selector], hidden: () => false, viewed: file => file.id === 'dark'});
+  const context = vm.createContext({state: {files}, tab: 'snapshot', $: selector => controls[selector], hidden: () => false, viewed: file => file.id === 'dark', hiddenTypes: {all: new Set(), assets: new Set()}, ...helpers});
   vm.runInContext(filter, context);
   const ids = () => Array.from(context.visibleFiles(), file => file.id);
   assert.deepEqual(ids(), ['light', 'dark', 'untagged']);
@@ -405,9 +409,59 @@ test('snapshot appearance filters the feed and keeps catalog images in Changes',
   assert.deepEqual(ids(), []);
   controls['#only-unviewed'].checked = false;
   context.tab = 'all';
-  assert.deepEqual(ids(), ['light', 'dark', 'untagged', 'asset', 'text']);
+  assert.deepEqual(ids(), ['text', 'code', 'fixture']);
+  context.tab = 'assets';
+  assert.deepEqual(ids(), ['asset', 'catalog']);
+  context.hiddenTypes.assets.add('json');
+  assert.deepEqual(ids(), ['asset']);
+  context.tab = 'all';
+  assert.deepEqual(ids(), ['text', 'code', 'fixture'], 'Changes keeps its own file types');
+  context.hiddenTypes.all.add('json');
+  assert.deepEqual(ids(), ['text', 'code']);
+  context.tab = 'summary';
+  assert.equal(ids().length, files.length, 'File types filter only Changes and Assets');
+  assert.deepEqual(files.map(file => context.tabFor(file)), ['snapshot', 'snapshot', 'snapshot', 'assets', 'assets', 'all', 'all', 'all']);
 });
 
+test('file type menu lists the current tab and toggles one or every type', async () => {
+  const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
+  const filter = source.slice(source.indexOf('function isSnapshot('), source.indexOf('function pageTitle('));
+  const helpers = await import('../files.mjs');
+  const node = (tag, className = '', text) => ({tag, className, textContent: text === undefined ? '' : String(text), children: [], append(...items) {this.children.push(...items);}, replaceChildren(...items) {this.children = items;}});
+  const nodes = {'#type-filter': {hidden: true, open: true}, '#type-filter-summary': {}, '#type-filter-options': node('div'), '#search': {value: ''}, '#show-hidden': {checked: true}, '#only-unviewed': {checked: false}};
+  const stored = [], loads = [];
+  const files = [{path: 'a.swift'}, {path: 'b.swift'}, {path: 'c.json'}, {path: 'Assets.xcassets/x.png', kind: 'image'}].map(file => ({kind: 'code', ...file}));
+  const context = vm.createContext({state: {files}, tab: 'summary', $: selector => nodes[selector], el: node, hidden: () => false, viewed: () => false,
+    hiddenTypes: {all: new Set(), assets: new Set(['png'])}, HIDDEN_TYPES_KEY: 'key', run: action => action(), load: async () => loads.push(1),
+    localStorage: {setItem: (key, value) => stored.push([key, value])}, ...helpers});
+  context.globalThis = context;
+  vm.runInContext(filter, context);
+  context.renderTypeFilter();
+  assert.equal(nodes['#type-filter'].hidden, true, 'Summary has no file types');
+  assert.equal(nodes['#type-filter'].open, false);
+  context.tab = 'all';
+  context.renderTypeFilter();
+  assert.equal(nodes['#type-filter'].hidden, false);
+  assert.equal(nodes['#type-filter-summary'].textContent, 'File types');
+  const labels = () => nodes['#type-filter-options'].children.map(label => label.children[1]);
+  assert.deepEqual(labels(), ['All file types', '.swift', '.json']);
+  const box = index => nodes['#type-filter-options'].children[index].children[0];
+  box(2).checked = false; await box(2).onchange();
+  assert.deepEqual([...context.hiddenTypes.all], ['json']);
+  assert.deepEqual(stored.at(-1), ['key', '{"all":["json"],"assets":["png"]}']);
+  context.renderTypeFilter();
+  assert.equal(nodes['#type-filter-summary'].textContent, 'File types · 1 of 2');
+  assert.equal(box(0).indeterminate, true);
+  box(0).checked = true; await box(0).onchange();
+  assert.deepEqual([...context.hiddenTypes.all], []);
+  box(0).checked = false; await box(0).onchange();
+  assert.deepEqual([...context.hiddenTypes.all].sort(), ['json', 'swift']);
+  assert.equal(loads.length, 3);
+  context.showType({path: 'Sources/c.swift', kind: 'code'});
+  assert.deepEqual([...context.hiddenTypes.all], ['json']);
+  context.showType({path: 'Assets.xcassets/x.png', kind: 'image'});
+  assert.deepEqual([...context.hiddenTypes.assets], [], 'Revealing an asset turns its type back on in Assets');
+});
 
 test('offscreen comparisons preserve height and invalidate late responses across remounts', () => {
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
@@ -725,17 +779,18 @@ test('diff jumps reveal filtered and viewed files, expand context, and skip text
   const requests = [], expanded = new Map(); let loaded = 0;
   const context = vm.createContext({$: selector => nodes[selector], tab: 'comments', hidden: () => true,
     linesFor: async file => requests.push('lines:' + file.id), api: async path => {requests.push(path); return {rows: [], oldCount: 50, newCount: 51};},
-    expansions: expanded, expansionKey: file => file.id, contextGaps: () => ['gap'], expandAll: gaps => gaps, load: async () => loaded++});
+    expansions: expanded, expansionKey: file => file.id, contextGaps: () => ['gap'], expandAll: gaps => gaps, load: async () => loaded++,
+    tabFor: file => file.image ? 'assets' : 'all', showType: file => requests.push('type:' + file.id)});
   vm.runInContext(fn, context);
   const file = {id: 'code'};
   await context.showInDiff(file, 40, 'old');
   assert.equal(context.tab, 'all'); assert.equal(context.active, 'code');
   assert.equal(nodes['#show-hidden'].checked, true); assert.equal(nodes['#only-unviewed'].checked, false); assert.equal(nodes['#search'].value, '');
-  assert.deepEqual(requests, ['lines:code', 'file?id=code']); assert.deepEqual(expanded.get('code'), ['gap']);
+  assert.deepEqual(requests, ['type:code', 'lines:code', 'file?id=code']); assert.deepEqual(expanded.get('code'), ['gap']);
   assert.equal(JSON.stringify(context.pendingLine), JSON.stringify({file: 'code', line: 40, side: 'old'}));
   requests.length = 0;
   await context.showInDiff({id: 'image', image: true}, 0, 'file');
-  assert.deepEqual(requests, []); assert.equal(context.pendingLine, null); assert.equal(context.active, 'image'); assert.equal(loaded, 2);
+  assert.deepEqual(requests, ['type:image']); assert.equal(context.pendingLine, null); assert.equal(context.active, 'image'); assert.equal(context.tab, 'assets'); assert.equal(loaded, 2);
 });
 
 test('pending diff jumps scroll and flash the matching row on either side', () => {
