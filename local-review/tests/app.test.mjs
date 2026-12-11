@@ -397,7 +397,7 @@ test('snapshot appearance filters the feed and catalog images move to Assets', a
     {id: 'code', path: 'Sources/Home.swift', kind: 'code'},
     {id: 'fixture', path: 'Fixtures/home.json', kind: 'code'},
   ];
-  const context = vm.createContext({state: {files}, tab: 'snapshot', $: selector => controls[selector], hidden: () => false, viewed: file => file.id === 'dark', hiddenTypes: {all: new Set(), assets: new Set()}, ...helpers});
+  const context = vm.createContext({state: {files}, tab: 'snapshot', $: selector => controls[selector], hidden: () => false, viewed: file => file.id === 'dark', hiddenTypes: {all: new Set(), assets: new Set()}, revealedFile: null, ...helpers});
   vm.runInContext(filter, context);
   const ids = () => Array.from(context.visibleFiles(), file => file.id);
   assert.deepEqual(ids(), ['light', 'dark', 'untagged']);
@@ -418,6 +418,15 @@ test('snapshot appearance filters the feed and catalog images move to Assets', a
   assert.deepEqual(ids(), ['text', 'code', 'fixture'], 'Changes keeps its own file types');
   context.hiddenTypes.all.add('json');
   assert.deepEqual(ids(), ['text', 'code']);
+  context.revealFile(files.find(file => file.id === 'fixture'));
+  assert.deepEqual(ids(), ['text', 'code', 'fixture'], 'A jump shows its file without turning its type back on');
+  assert.deepEqual([...context.hiddenTypes.all], ['json']);
+  context.revealedFile = null;
+  appearance.value = 'light';
+  context.revealFile(files.find(file => file.id === 'dark'));
+  assert.equal(context.tab, 'snapshot');
+  assert.equal(appearance.value, 'all', 'A jump to a snapshot of another appearance clears the appearance filter');
+  context.tab = 'all';
   context.tab = 'summary';
   assert.equal(ids().length, files.length, 'File types filter only Changes and Assets');
   assert.deepEqual(files.map(file => context.tabFor(file)), ['snapshot', 'snapshot', 'snapshot', 'assets', 'assets', 'all', 'all', 'all']);
@@ -427,12 +436,12 @@ test('file type menu lists the current tab and toggles one or every type', async
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
   const filter = source.slice(source.indexOf('function isSnapshot('), source.indexOf('function pageTitle('));
   const helpers = await import('../files.mjs');
-  const node = (tag, className = '', text) => ({tag, className, textContent: text === undefined ? '' : String(text), children: [], append(...items) {this.children.push(...items);}, replaceChildren(...items) {this.children = items;}});
+  const node = (tag, className = '', text) => ({tag, className, dataset: {}, textContent: text === undefined ? '' : String(text), children: [], append(...items) {this.children.push(...items);}, replaceChildren(...items) {this.children = items;}});
   const nodes = {'#type-filter': {hidden: true, open: true}, '#type-filter-summary': {}, '#type-filter-options': node('div'), '#search': {value: ''}, '#show-hidden': {checked: true}, '#only-unviewed': {checked: false}};
   const stored = [], loads = [];
   const files = [{path: 'a.swift'}, {path: 'b.swift'}, {path: 'c.json'}, {path: 'Assets.xcassets/x.png', kind: 'image'}].map(file => ({kind: 'code', ...file}));
   const context = vm.createContext({state: {files}, tab: 'summary', $: selector => nodes[selector], el: node, hidden: () => false, viewed: () => false,
-    hiddenTypes: {all: new Set(), assets: new Set(['png'])}, HIDDEN_TYPES_KEY: 'key', run: action => action(), load: async () => loads.push(1),
+    hiddenTypes: {all: new Set(), assets: new Set(['png'])}, HIDDEN_TYPES_KEY: 'key', revealedFile: null, run: action => action(), load: async () => loads.push(1),
     localStorage: {setItem: (key, value) => stored.push([key, value])}, ...helpers});
   context.globalThis = context;
   vm.runInContext(filter, context);
@@ -457,10 +466,9 @@ test('file type menu lists the current tab and toggles one or every type', async
   box(0).checked = false; await box(0).onchange();
   assert.deepEqual([...context.hiddenTypes.all].sort(), ['json', 'swift']);
   assert.equal(loads.length, 3);
-  context.showType({path: 'Sources/c.swift', kind: 'code'});
-  assert.deepEqual([...context.hiddenTypes.all], ['json']);
-  context.showType({path: 'Assets.xcassets/x.png', kind: 'image'});
-  assert.deepEqual([...context.hiddenTypes.assets], [], 'Revealing an asset turns its type back on in Assets');
+  context.revealedFile = 'jumped';
+  box(1).checked = true; await box(1).onchange();
+  assert.equal(context.revealedFile, null, 'Choosing types ends a jump reveal');
 });
 
 test('offscreen comparisons preserve height and invalidate late responses across remounts', () => {
@@ -780,17 +788,17 @@ test('diff jumps reveal filtered and viewed files, expand context, and skip text
   const context = vm.createContext({$: selector => nodes[selector], tab: 'comments', hidden: () => true,
     linesFor: async file => requests.push('lines:' + file.id), api: async path => {requests.push(path); return {rows: [], oldCount: 50, newCount: 51};},
     expansions: expanded, expansionKey: file => file.id, contextGaps: () => ['gap'], expandAll: gaps => gaps, load: async () => loaded++,
-    tabFor: file => file.image ? 'assets' : 'all', showType: file => requests.push('type:' + file.id)});
+    revealFile: file => {requests.push('reveal:' + file.id); context.tab = file.image ? 'assets' : 'all';}});
   vm.runInContext(fn, context);
   const file = {id: 'code'};
   await context.showInDiff(file, 40, 'old');
   assert.equal(context.tab, 'all'); assert.equal(context.active, 'code');
   assert.equal(nodes['#show-hidden'].checked, true); assert.equal(nodes['#only-unviewed'].checked, false); assert.equal(nodes['#search'].value, '');
-  assert.deepEqual(requests, ['type:code', 'lines:code', 'file?id=code']); assert.deepEqual(expanded.get('code'), ['gap']);
+  assert.deepEqual(requests, ['reveal:code', 'lines:code', 'file?id=code']); assert.deepEqual(expanded.get('code'), ['gap']);
   assert.equal(JSON.stringify(context.pendingLine), JSON.stringify({file: 'code', line: 40, side: 'old'}));
   requests.length = 0;
   await context.showInDiff({id: 'image', image: true}, 0, 'file');
-  assert.deepEqual(requests, ['type:image']); assert.equal(context.pendingLine, null); assert.equal(context.active, 'image'); assert.equal(context.tab, 'assets'); assert.equal(loaded, 2);
+  assert.deepEqual(requests, ['reveal:image']); assert.equal(context.pendingLine, null); assert.equal(context.active, 'image'); assert.equal(context.tab, 'assets'); assert.equal(loaded, 2);
 });
 
 test('pending diff jumps scroll and flash the matching row on either side', () => {

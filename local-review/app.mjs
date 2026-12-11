@@ -31,6 +31,7 @@ const expansions = new Map(), fileLines = new Map(), sources = new Map();
 let definitionNames = new Map(), definitionMenu, sourceHistory = [], pendingLine, feedbackTab = 'open';
 const HIDDEN_TYPES_KEY = 'local-review:hidden-file-types';
 const hiddenTypes = readHiddenTypes();
+let revealedFile;
 let feedObserver, scrollFrame, scrollTarget, moduleColorMap = new Map();
 const el = (tag, className, text) => {const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node;};
 const button = (text, action, className) => {const node = el('button', className, text); node.type = 'button'; node.onclick = () => run(action); return node;};
@@ -84,7 +85,7 @@ function visibleFiles() {
   return filesInTab().filter(file => ($('#show-hidden').checked || !hidden(file)) && (!$('#only-unviewed').checked || !viewed(file)) && file.path.toLowerCase().includes(search) && typeShown(file));
 }
 function filtersTypes() {return tab === 'all' || tab === 'assets';}
-function typeShown(file) {return !filtersTypes() || !hiddenTypes[tab].has(fileExtension(file.path));}
+function typeShown(file) {return !filtersTypes() || file.id === revealedFile || !hiddenTypes[tab].has(fileExtension(file.path));}
 function readHiddenTypes() {
   let stored = {};
   try {stored = JSON.parse(globalThis.localStorage?.getItem(HIDDEN_TYPES_KEY) ?? '{}') ?? {};}
@@ -96,10 +97,13 @@ function saveHiddenTypes() {
   try {globalThis.localStorage?.setItem(HIDDEN_TYPES_KEY, JSON.stringify({all: [...hiddenTypes.all], assets: [...hiddenTypes.assets]}));}
   catch {}
 }
-function showType(file) {const types = hiddenTypes[tabFor(file)]; if (types?.delete(fileExtension(file.path))) saveHiddenTypes();}
+function revealFile(file) {
+  tab = tabFor(file); revealedFile = file.id;
+  if (tab === 'snapshot' && !filesInTab().includes(file)) $('#snapshot-appearance').value = 'all';
+}
 function typeOption(text, checked, onchange, className = 'type-option') {
   const label = el('label', className), box = el('input');
-  box.type = 'checkbox'; box.checked = checked; box.onchange = () => run(async () => {onchange(box.checked); saveHiddenTypes(); await load();});
+  box.type = 'checkbox'; box.checked = checked; box.onchange = () => run(async () => {onchange(box.checked); revealedFile = null; saveHiddenTypes(); await load();});
   label.append(box, text);
   return {label, box};
 }
@@ -109,13 +113,15 @@ function renderTypeFilter() {
   if (!counts.length) {menu.open = false; return;}
   const hiddenExtensions = hiddenTypes[tab], off = counts.filter(({extension}) => hiddenExtensions.has(extension)).length;
   $('#type-filter-summary').textContent = off ? `File types · ${counts.length - off} of ${counts.length}` : 'File types';
+  const current = globalThis.document?.activeElement, focused = current?.closest?.('#type-filter-options') ? current.dataset.extension : undefined;
   const all = typeOption('All file types', !off, checked => {for (const {extension} of counts) checked ? hiddenExtensions.delete(extension) : hiddenExtensions.add(extension);}, 'type-option type-all');
-  all.box.indeterminate = off > 0 && off < counts.length;
+  all.box.indeterminate = off > 0 && off < counts.length; all.box.dataset.extension = '*';
   $('#type-filter-options').replaceChildren(all.label, ...counts.map(({extension, count}) => {
     const option = typeOption(extensionLabel(extension), !hiddenExtensions.has(extension), checked => {checked ? hiddenExtensions.delete(extension) : hiddenExtensions.add(extension);});
-    option.label.append(el('span', 'type-count', count));
+    option.box.dataset.extension = extension; option.label.append(el('span', 'type-count', count));
     return option.label;
   }));
+  if (focused !== undefined) [...$('#type-filter-options').querySelectorAll('input')].find(box => box.dataset.extension === focused)?.focus();
 }
 function pageTitle(state) {return `${state.threadTitle || state.branch || 'Detached HEAD'} · ${state.tool?.title || 'Local'} review`;}
 function moduleNode(file) {
@@ -221,7 +227,7 @@ function updateChrome() {
   reorderFeed(files);
   $('#filtered-summary').textContent = `Filtered out · ${excluded.length}`;
   $('#filtered-list').replaceChildren(...excluded.map(file => {
-    const node = button('', async () => {$('#show-hidden').checked = true; $('#search').value = ''; $('#only-unviewed').checked = false; tab = tabFor(file); showType(file); active = file.id; await load();}, 'file-button');
+    const node = button('', async () => {$('#show-hidden').checked = true; $('#search').value = ''; $('#only-unviewed').checked = false; revealFile(file); active = file.id; await load();}, 'file-button');
     const name = el('span', 'file-name'); name.append(el('strong', '', file.path), el('small', '', filterReason(file))); node.append(name); return node;
   }));
   $('#filtered-files').hidden = !excluded.length;
@@ -254,7 +260,7 @@ async function load(refresh = false) {
   if (active) {renderFeed(); await selectFile(active);}
   else {
     let message = state.files.length ? 'No files match these filters. Enable “Show filtered files” to see all changes.' : 'No changes to review.';
-    if (filtersTypes() && filesInTab().some(file => !typeShown(file))) message = 'No files match these filters. Turn file types back on in the File types menu, or enable “Show filtered files”.';
+    if (filtersTypes() && filesInTab().some(file => !typeShown(file))) message = 'No files match these file types. Turn a type back on in the File types menu.';
     else if (tab === 'all' && state.files.length && !filesInTab().length) message = 'No code changes. Snapshots and assets have their own tabs.';
     else if (tab === 'assets' && !filesInTab().length) message = 'No asset changes to review.';
     if (tab === 'snapshot') {
@@ -745,8 +751,7 @@ async function openInChanges(path) {
   const file = state.files.find(f => f.path === path);
   if (!file) {notice(`${path} is not in this review scope.`); return;}
   if (hidden(file)) $('#show-hidden').checked = true;
-  showType(file);
-  $('#search').value = ''; $('#only-unviewed').checked = false; tab = tabFor(file); active = file.id; await load();
+  $('#search').value = ''; $('#only-unviewed').checked = false; revealFile(file); active = file.id; await load();
 }
 function fileChip(path) {
   const file = state.files.find(f => f.path === path), known = Boolean(file), chip = button(path.split('/').pop(), () => openInChanges(path), 'summary-file' + (known ? '' : ' missing'));
@@ -1194,7 +1199,7 @@ $('#rank').onclick = () => run(async () => {state = await api('rank', {}); updat
 document.addEventListener('pointerdown', event => {const menu = $('#type-filter'); if (menu.open && !menu.contains(event.target)) menu.open = false;});
 for (const id of ['search', 'show-hidden', 'only-unviewed', 'snapshot-appearance', 'hide-agent-comments']) $('#' + id).addEventListener(id === 'search' ? 'input' : 'change', () => run(() => load()));
 $('#mode').onchange = () => run(async () => {state = await api('settings', {diffMode: $('#mode').value}); await load();});
-document.querySelectorAll('[data-tab]').forEach(node => node.onclick = () => run(async () => {tab = node.dataset.tab; await load();}));
+document.querySelectorAll('[data-tab]').forEach(node => node.onclick = () => run(async () => {tab = node.dataset.tab; revealedFile = null; await load();}));
 document.querySelectorAll('[data-close]').forEach(node => node.onclick = () => node.closest('dialog').close());
 $('#settings').onclick = () => {const form = $('#defaults-form'), s = state.settings; for (const key of ['hideLocalization', 'hideTests', 'hideViews', 'hideManifests', 'hideGenerated']) form.elements[key].checked = s[key]; form.elements.exclude.value = s.exclude.join('\n'); form.elements.imageScale.value = s.imageScale; form.elements.rubric.value = s.rubric; $('#scale-label').textContent = s.imageScale + '%'; $('#defaults-dialog').showModal();};
 $('#defaults-form').elements.imageScale.oninput = event => $('#scale-label').textContent = event.target.value + '%';
@@ -1427,7 +1432,7 @@ $('#source-back').onclick = () => run(async () => {sourceHistory.pop(); const pr
 $('#source-dialog').addEventListener('close', () => {sourceHistory = []; closeDefinitionMenu();});
 async function showInDiff(file, line, side = 'new') {
   $('#source-dialog').close(); $('#search-dialog').close();
-  tab = tabFor(file); showType(file);
+  revealFile(file);
   if (hidden(file)) $('#show-hidden').checked = true;
   $('#search').value = ''; $('#only-unviewed').checked = false;
   if (line) {
