@@ -3641,6 +3641,12 @@ if '--output-last-message' in sys.argv:
         self.assertIsNone(link({'provider': 'claude', 'sessionId': '2befae3d-cfca-4511'}, 'linux'), 'Claude Desktop opens only on macOS')
         self.assertIsNone(link({'provider': 'claude', 'sessionId': '../escape'}))
         self.assertIsNone(link({'provider': 'antigravity', 'sessionId': 'conversation'}))
+        self.review.session['agent'] = {'provider': 'claude', 'sessionId': 'worktree-session'}
+        self.review.session['iterations'] = [{'id': 'first', 'agent': {'provider': 'codex', 'sessionId': 'first-thread'}}]
+        self.review.save_session('agent', 'iterations')
+        with patch.object(m.sys, 'platform', 'darwin'):
+            self.assertEqual(self.review.conversation_link(self.review.scope_author('first'))['url'], 'codex://threads/first-thread', 'An iteration links the conversation that wrote it')
+            self.assertEqual(self.review.state()['conversation']['provider'], 'claude', 'The full review links the worktree conversation')
 
     def test_open_origin_conversation_resumes_the_claude_session_in_desktop(self):
         cli = self.root / 'claude'
@@ -3663,8 +3669,14 @@ if '--output-last-message' in sys.argv:
         self.review.save_session('agent')
         with patch.object(m.sys, 'platform', 'darwin'), patch.object(m.subprocess, 'run') as launch:
             with self.assertRaisesRegex(ValueError, 'No Claude conversation'):
-                self.review.open_origin_conversation()
+                self.review.open_origin_conversation('full')
             launch.assert_not_called()
+        self.review.session['iterations'] = [{'id': 'first', 'agent': {'provider': 'claude', 'sessionId': 'claude-session-2', 'cli': str(cli)}}]
+        self.review.save_session('iterations')
+        with patch.object(m.sys, 'platform', 'darwin'), patch.object(m.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], 0, '  --desktop\n', ''),
+                                                                                                   subprocess.CompletedProcess([], 0, '', '')]) as launch:
+            self.review.open_origin_conversation('first')
+        self.assertEqual(launch.call_args.args[0], [str(cli), '--desktop', '--resume', 'claude-session-2'])
 
     def test_open_claude_conversation_uses_saved_identity_and_installed_capabilities(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')

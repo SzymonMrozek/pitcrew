@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.29.0'
+RELEASE = '0.29.1'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -2158,7 +2158,7 @@ class Review:
                     'sessionId': self.session_id,
                     'threadId': self.session.get('threadId'),
                     'agent': agent,
-                    'conversation': None if merge_id else self.conversation_link(agent),
+                    'conversation': None if merge_id else self.conversation_link(self.scope_author(scope)),
                     'threadTitle': thread_title(agent) or self.session['mergeDraft'].get('title') or None,
                     'mergeRequest': (request := self.merge_request(merge_id)) and {**self.queued_request(request), 'withdrawable': withdrawable(self.store, request)},
                     'handoff': None if merge_id else self.handoff_state(),
@@ -3545,8 +3545,12 @@ class Review:
             return {'provider': 'claude', 'available': self.repo.is_dir()}
         return None
 
-    def open_origin_conversation(self):
-        agent = self.origin_agent()
+    def scope_author(self, scope):
+        recorded = next((item.get('agent') for item in self.session['iterations'] if item.get('id') == scope), None)
+        return recorded or self.origin_agent()
+
+    def open_origin_conversation(self, iteration=None):
+        agent = self.scope_author(iteration or 'full')
         link = self.conversation_link(agent)
         if not link or link['provider'] != 'claude':
             raise ValueError('No Claude conversation is recorded for this review')
@@ -4443,7 +4447,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(200, review.state(iteration))
                     return
                 if route == '/api/conversation':
-                    self.send(200, review.open_origin_conversation())
+                    self.send(200, review.open_origin_conversation(iteration))
                     return
                 if route == '/api/merge-conversation':
                     self.send(200, review.open_claude_conversation(parse_qs(url.query).get('merge', [None])[0]))
