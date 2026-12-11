@@ -102,7 +102,11 @@ trigger actions you didn't take. The tool doesn't open browsers either.
   **Defaults** can also hide views or match extra exclusion globs (`*` and `?`
   match across slashes). Expand **Filtered out** in the sidebar to see what's
   hidden and why. Snapshot images stay visible, even when they live next to tests.
-- **Feeds.** **Changes** and **Snapshots** are continuous scrolling feeds. `J`/`K`
+- **Feeds.** **Changes**, **Snapshots** and **Assets** are continuous scrolling
+  feeds. **Changes** holds code and other text files. **Assets** holds images,
+  everything inside `.xcassets` catalogs, PDFs, fonts, media and other binary
+  files. **File types** on either feed picks which extensions it shows, like
+  GitHub's file filter; the choice is kept per feed in this browser. `J`/`K`
   move between files and `S` toggles snapshots. Marking a file viewed, with its
   checkbox, **Viewed → next** or `V`, jumps to the next unreviewed file, wrapping
   to the top. It's always explicit, never automatic on scroll.
@@ -110,7 +114,7 @@ trigger actions you didn't take. The tool doesn't open browsers either.
   including size changes) for images matching `files.snapshot`. Use the
   appearance selector to see only `.light` or `.dark` snapshots. All
   appearances includes snapshots with no appearance suffix. Other images
-  are available in **Changes**. The default looks under `__Snapshots__`.
+  are in **Assets**. The default looks under `__Snapshots__`.
   Set `files.snapshot` to match your snapshot directories if you use another
   layout, such as `ReferenceImages_64`.
 
@@ -387,6 +391,14 @@ to the author's provider, whose blind spots it shares; set `reviewer` to choose
 one explicitly. Antigravity can't review: it has no read-only mode or report
 schema, so Claude reviews its changes under `opposite`. Logs, diffs and reports are kept in
 `<git-common-dir>/<name>/agent-reviews/`.
+
+## Open the conversation
+
+**Open in Codex** links to `codex://threads/<id>`, the Codex thread that wrote
+the change, so you can copy or bookmark the link. **Open in Claude** runs
+`claude --desktop --resume <session>` in the review's worktree and opens that
+conversation in Claude Desktop. It needs macOS and a Claude CLI with `--desktop`.
+Antigravity conversations have no link yet.
 
 ## Send a review to the agent
 

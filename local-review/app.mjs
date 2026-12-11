@@ -9,6 +9,7 @@ import {isMarkdown, renderMarkdown} from './markdown.mjs';
 import {diffStats, signed} from './stats.mjs';
 import {codeSpans, moduleFootprint, hotspots, moduleGraphDrawing, graphMermaid, summaryFiles, topFindings, TEST_KINDS} from './summary.mjs';
 import {feedbackWhere, mountElementFeedback} from './element-feedback.mjs';
+import {extensionCounts, extensionLabel, fileExtension, isAssetFile} from './files.mjs';
 const $ = selector => document.querySelector(selector);
 const token = location.hash.slice(1) || sessionStorage.getItem('review-token');
 if (token) sessionStorage.setItem('review-token', token);
@@ -28,6 +29,8 @@ const images = new Map();
 // Expanded context survives lazy remounting; keyed by scope, file and fingerprint so edits reset it.
 const expansions = new Map(), fileLines = new Map(), sources = new Map();
 let definitionNames = new Map(), definitionMenu, sourceHistory = [], pendingLine, feedbackTab = 'open';
+const HIDDEN_TYPES_KEY = 'local-review:hidden-file-types';
+const hiddenTypes = readHiddenTypes();
 let feedObserver, scrollFrame, scrollTarget, moduleColorMap = new Map();
 const el = (tag, className, text) => {const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node;};
 const button = (text, action, className) => {const node = el('button', className, text); node.type = 'button'; node.onclick = () => run(action); return node;};
@@ -66,7 +69,11 @@ function commentAnchor(comment) {
   return comment.author?.kind === 'agent-review' ? comment.line : (comment.endLine ?? comment.line);
 }
 function isSnapshot(file) {return file.kind === 'snapshot' && file.image;}
+function isAsset(file) {return !isSnapshot(file) && isAssetFile(file);}
+function tabFor(file) {return isSnapshot(file) ? 'snapshot' : isAsset(file) ? 'assets' : 'all';}
 function filesInTab() {
+  if (tab === 'all') return state.files.filter(file => tabFor(file) === 'all');
+  if (tab === 'assets') return state.files.filter(isAsset);
   if (tab !== 'snapshot') return state.files;
   const appearance = $('#snapshot-appearance').value;
   return state.files.filter(file => isSnapshot(file) &&
@@ -74,7 +81,41 @@ function filesInTab() {
 }
 function visibleFiles() {
   const search = $('#search').value.toLowerCase();
-  return filesInTab().filter(file => ($('#show-hidden').checked || !hidden(file)) && (!$('#only-unviewed').checked || !viewed(file)) && file.path.toLowerCase().includes(search));
+  return filesInTab().filter(file => ($('#show-hidden').checked || !hidden(file)) && (!$('#only-unviewed').checked || !viewed(file)) && file.path.toLowerCase().includes(search) && typeShown(file));
+}
+function filtersTypes() {return tab === 'all' || tab === 'assets';}
+function typeShown(file) {return !filtersTypes() || !hiddenTypes[tab].has(fileExtension(file.path));}
+function readHiddenTypes() {
+  let stored = {};
+  try {stored = JSON.parse(globalThis.localStorage?.getItem(HIDDEN_TYPES_KEY) ?? '{}') ?? {};}
+  catch {}
+  const types = name => new Set(Array.isArray(stored[name]) ? stored[name].filter(value => typeof value === 'string') : []);
+  return {all: types('all'), assets: types('assets')};
+}
+function saveHiddenTypes() {
+  try {globalThis.localStorage?.setItem(HIDDEN_TYPES_KEY, JSON.stringify({all: [...hiddenTypes.all], assets: [...hiddenTypes.assets]}));}
+  catch {}
+}
+function showType(file) {const types = hiddenTypes[tabFor(file)]; if (types?.delete(fileExtension(file.path))) saveHiddenTypes();}
+function typeOption(text, checked, onchange, className = 'type-option') {
+  const label = el('label', className), box = el('input');
+  box.type = 'checkbox'; box.checked = checked; box.onchange = () => run(async () => {onchange(box.checked); saveHiddenTypes(); await load();});
+  label.append(box, text);
+  return {label, box};
+}
+function renderTypeFilter() {
+  const menu = $('#type-filter'), counts = filtersTypes() ? extensionCounts(filesInTab()) : [];
+  menu.hidden = !counts.length;
+  if (!counts.length) {menu.open = false; return;}
+  const hiddenExtensions = hiddenTypes[tab], off = counts.filter(({extension}) => hiddenExtensions.has(extension)).length;
+  $('#type-filter-summary').textContent = off ? `File types · ${counts.length - off} of ${counts.length}` : 'File types';
+  const all = typeOption('All file types', !off, checked => {for (const {extension} of counts) checked ? hiddenExtensions.delete(extension) : hiddenExtensions.add(extension);}, 'type-option type-all');
+  all.box.indeterminate = off > 0 && off < counts.length;
+  $('#type-filter-options').replaceChildren(all.label, ...counts.map(({extension, count}) => {
+    const option = typeOption(extensionLabel(extension), !hiddenExtensions.has(extension), checked => {checked ? hiddenExtensions.delete(extension) : hiddenExtensions.add(extension);});
+    option.label.append(el('span', 'type-count', count));
+    return option.label;
+  }));
 }
 function pageTitle(state) {return `${state.threadTitle || state.branch || 'Detached HEAD'} · ${state.tool?.title || 'Local'} review`;}
 function moduleNode(file) {
@@ -134,6 +175,8 @@ function updateChrome() {
   if (iteration === 'target') context.append(el('strong', '', `Latest local ${state.target}`), el('p', 'muted', `Current contents compared directly with local ${state.target} at ${state.base.slice(0, 8)}. Refresh to pick up local target updates. Approval covers the full branch diff against its merge base.`));
   $('#progress').textContent = `${state.files.filter(viewed).length} / ${state.files.length} reviewed`;
   $('#snapshot-count').textContent = state.files.filter(isSnapshot).length;
+  $('#asset-count').textContent = state.files.filter(isAsset).length;
+  renderTypeFilter();
   $('#snapshot-appearance').hidden = tab !== 'snapshot';
   $('#demo-count').textContent = state.demos.items.length;
   $('[data-tab="demos"]').classList.toggle('attention', demoMissing(state.demos));
@@ -150,6 +193,7 @@ function updateChrome() {
   $('#approve-blocker').textContent = $('#approve-blocker').title = state.mergeBlocker || '';
   renderMergeRequest();
   renderHandoff();
+  renderConversation();
   run(updateMergeProgress);
   $('#simulator').disabled = simulatorOpening || !state.simulator || state.job.status === 'running' || state.job.status === 'merged';
   $('#simulator').title = state.simulator ? `Open ${state.simulator.name}` : 'No dedicated simulator is assigned to this worktree';
@@ -177,7 +221,7 @@ function updateChrome() {
   reorderFeed(files);
   $('#filtered-summary').textContent = `Filtered out · ${excluded.length}`;
   $('#filtered-list').replaceChildren(...excluded.map(file => {
-    const node = button('', async () => {$('#show-hidden').checked = true; $('#search').value = ''; $('#only-unviewed').checked = false; if (['summary', 'comments', 'stats', 'demos'].includes(tab)) tab = 'all'; active = file.id; await load();}, 'file-button');
+    const node = button('', async () => {$('#show-hidden').checked = true; $('#search').value = ''; $('#only-unviewed').checked = false; tab = tabFor(file); showType(file); active = file.id; await load();}, 'file-button');
     const name = el('span', 'file-name'); name.append(el('strong', '', file.path), el('small', '', filterReason(file))); node.append(name); return node;
   }));
   $('#filtered-files').hidden = !excluded.length;
@@ -210,6 +254,9 @@ async function load(refresh = false) {
   if (active) {renderFeed(); await selectFile(active);}
   else {
     let message = state.files.length ? 'No files match these filters. Enable “Show filtered files” to see all changes.' : 'No changes to review.';
+    if (filtersTypes() && filesInTab().some(file => !typeShown(file))) message = 'No files match these filters. Turn file types back on in the File types menu, or enable “Show filtered files”.';
+    else if (tab === 'all' && state.files.length && !filesInTab().length) message = 'No code changes. Snapshots and assets have their own tabs.';
+    else if (tab === 'assets' && !filesInTab().length) message = 'No asset changes to review.';
     if (tab === 'snapshot') {
       message = state.files.some(isSnapshot) ? 'No snapshots match these filters.' : 'No snapshots to review.';
       if (!$('#show-hidden').checked && filesInTab().some(hidden)) message += ' Enable “Show filtered files” to include excluded snapshots.';
@@ -236,6 +283,19 @@ function renderMergeRequest() {
 }
 function restartButton(request) {return button('Restart merge', async () => {await api('queue/restart', {id: request.id}); state = await api('state'); updateChrome(); notice('Merge restarted. The request goes to the original agent conversation again when its queue turn begins.');});}
 function withdrawButton(request) {return button('Withdraw approval', async () => {state = await api('merge/cancel', {id: request.id}); updateChrome();});}
+function renderConversation() {
+  const link = $('#conversation'), conversation = state.conversation, name = agentName({provider: conversation?.provider});
+  link.hidden = !conversation;
+  if (!conversation) return;
+  link.textContent = `Open in ${name}`;
+  link.title = `Open the ${name} conversation that wrote this change${state.threadTitle ? `: ${state.threadTitle}` : ''}`;
+  if (conversation.url) {link.href = conversation.url; link.onclick = null; link.removeAttribute('aria-disabled'); return;}
+  link.removeAttribute('href'); link.setAttribute('role', 'button'); link.tabIndex = 0;
+  link.toggleAttribute('aria-disabled', !conversation.available);
+  if (!conversation.available) link.title = 'The worktree that holds this conversation is gone';
+  link.onclick = event => {event.preventDefault(); if (!conversation.available) return; run(async () => {const result = await api('conversation', {}); notice(`Opened the conversation in ${result.destination}.`);});};
+  link.onkeydown = event => {if (event.key === 'Enter' || event.key === ' ') link.onclick(event);};
+}
 function agentName(agent, fallback = 'Codex') {return {claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity'}[agent?.provider] || fallback;}
 function queuesMessages(agent) {return ['codex', 'antigravity'].includes(agent?.provider);}
 function renderHandoff() {
@@ -685,11 +745,12 @@ async function openInChanges(path) {
   const file = state.files.find(f => f.path === path);
   if (!file) {notice(`${path} is not in this review scope.`); return;}
   if (hidden(file)) $('#show-hidden').checked = true;
-  $('#search').value = ''; $('#only-unviewed').checked = false; tab = 'all'; active = file.id; await load();
+  showType(file);
+  $('#search').value = ''; $('#only-unviewed').checked = false; tab = tabFor(file); active = file.id; await load();
 }
 function fileChip(path) {
-  const known = state.files.some(f => f.path === path), chip = button(path.split('/').pop(), () => openInChanges(path), 'summary-file' + (known ? '' : ' missing'));
-  chip.title = known ? `${path}\nOpen in Changes` : `${path}\nNot changed in this scope`;
+  const file = state.files.find(f => f.path === path), known = Boolean(file), chip = button(path.split('/').pop(), () => openInChanges(path), 'summary-file' + (known ? '' : ' missing'));
+  chip.title = file ? `${path}\nOpen in ${{snapshot: 'Snapshots', assets: 'Assets', all: 'Changes'}[tabFor(file)]}` : `${path}\nNot changed in this scope`;
   chip.disabled = !known;
   return chip;
 }
@@ -1130,6 +1191,7 @@ $('#run').onclick = () => {$('#run-dialog').showModal(); renderRun(); run(loadRu
 $('#run-reload').onclick = () => run(loadRunDestinations);
 $('#run-cancel').onclick = () => run(async () => {state = await api('run/cancel', {}); updateChrome(); renderRun();});
 $('#rank').onclick = () => run(async () => {state = await api('rank', {}); updateChrome();});
+document.addEventListener('pointerdown', event => {const menu = $('#type-filter'); if (menu.open && !menu.contains(event.target)) menu.open = false;});
 for (const id of ['search', 'show-hidden', 'only-unviewed', 'snapshot-appearance', 'hide-agent-comments']) $('#' + id).addEventListener(id === 'search' ? 'input' : 'change', () => run(() => load()));
 $('#mode').onchange = () => run(async () => {state = await api('settings', {diffMode: $('#mode').value}); await load();});
 document.querySelectorAll('[data-tab]').forEach(node => node.onclick = () => run(async () => {tab = node.dataset.tab; await load();}));
@@ -1195,7 +1257,7 @@ $('#feedback-export').onclick = () => run(async () => {
 });
 const elementFeedback = mountElementFeedback({token,
   view: () => ({agent: state?.agent ? agentName(state.agent) : null, tabLabel: document.querySelector('[data-tab].selected')?.firstChild.textContent.trim() ?? tab, tab, scope: reviewScope, comparison, mode: $('#mode').value, activeFile: state?.files.find(file => file.id === active)?.path ?? null,
-    filters: {search: $('#search').value, showHidden: $('#show-hidden').checked, onlyUnviewed: $('#only-unviewed').checked, snapshotAppearance: $('#snapshot-appearance').value}, contentScrollTop: Math.round($('#content').scrollTop), viewport: {width: innerWidth, height: innerHeight}}),
+    filters: {search: $('#search').value, hiddenFileTypes: filtersTypes() ? [...hiddenTypes[tab]] : [], showHidden: $('#show-hidden').checked, onlyUnviewed: $('#only-unviewed').checked, snapshotAppearance: $('#snapshot-appearance').value}, contentScrollTop: Math.round($('#content').scrollTop), viewport: {width: innerWidth, height: innerHeight}}),
   save: async feedback => {await api('feedback', feedback); await loadFeedback();}});
 $('#feedback-comment').onclick = () => {$('#feedback-dialog').close(); elementFeedback.start();};
 function flash(node) {node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash');}
@@ -1365,7 +1427,7 @@ $('#source-back').onclick = () => run(async () => {sourceHistory.pop(); const pr
 $('#source-dialog').addEventListener('close', () => {sourceHistory = []; closeDefinitionMenu();});
 async function showInDiff(file, line, side = 'new') {
   $('#source-dialog').close(); $('#search-dialog').close();
-  if (tab !== 'all') tab = 'all';
+  tab = tabFor(file); showType(file);
   if (hidden(file)) $('#show-hidden').checked = true;
   $('#search').value = ''; $('#only-unviewed').checked = false;
   if (line) {
