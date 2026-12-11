@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import urlparse, parse_qs
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.27.0'
+RELEASE = '0.28.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -1294,6 +1294,21 @@ def detect_agent(name=CONFIG['name']):
     return None
 
 
+def build_identity(store, agent):
+    """The agent thread's build number: allocated from 1 the first time a thread builds, then the same for every build it makes."""
+    if not agent or not agent.get('sessionId'):
+        return None
+    thread = f'{agent["provider"]}:{agent["sessionId"]}'
+    path = store / 'build-numbers.json'
+    with (store / 'build-numbers.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        numbers = read_json(path, {})
+        if thread not in numbers:
+            numbers[thread] = max(numbers.values(), default=0) + 1
+            write_json(path, numbers)
+    return {'number': numbers[thread], 'provider': agent['provider'], 'sessionId': agent['sessionId'], 'label': thread}
+
+
 TITLE_SCANS = {}
 TITLE_SCAN_LOCK = threading.Lock()
 
@@ -2546,8 +2561,9 @@ class Review:
                 log.write(f'$ {shlex.join(command)}\n')
                 log.flush()
                 # Its own process group lets Cancel stop the build tools it starts too.
+                # Without the server's inherited agent markers, a build names the thread that owns this review.
                 process = subprocess.Popen(command, cwd=self.repo, stdout=log, stderr=subprocess.STDOUT,
-                                           stdin=subprocess.DEVNULL, start_new_session=True)
+                                           stdin=subprocess.DEVNULL, start_new_session=True, env=clean_env())
             run = {'id': secrets.token_hex(8), 'pid': process.pid, 'destination': destination, 'status': 'running',
                    'startedAt': datetime.now(timezone.utc).isoformat()}
             write_json(path, run)
@@ -4487,6 +4503,8 @@ def main():
     iterations.add_argument('--remove-demo', metavar='ID', help='Delete a demo recording from the review')
     iterations.add_argument('--skip-demo', metavar='REASON', help='Explain why changes to UI paths need no demo recording')
     iterations.add_argument('--demos', action='store_true', help="Print this review's demo recordings as JSON")
+    iterations.add_argument('--build-identity', action='store_true',
+                            help="Print the agent thread's build number and label as JSON: the calling agent's, else the review's origin; null without one")
     iterations.add_argument('--agent-review', nargs='?', const='iteration', choices=('iteration', 'full'), metavar='SCOPE',
                             help='Have a fresh reviewer agent review this interaction (default) or the full branch, and print its findings as JSON')
     iterations.add_argument('--skip-agent-review', metavar='REASON', help='Explain why this interaction finishes without an agent review')
@@ -4534,6 +4552,10 @@ def main():
             print(f'https://{host}/overview.html#{token}')
         else:
             print(f'Accepting {host}. Start a review, then run --remote-host again for the overview URL.')
+        return
+    if args.build_identity:
+        agent = detect_agent(config['name']) or Review(root, args.base, auto_rank=False).origin_agent()
+        print(json.dumps(build_identity(store, agent)))
         return
     if not args.serve:
         review = Review(root, args.base, auto_rank=False)

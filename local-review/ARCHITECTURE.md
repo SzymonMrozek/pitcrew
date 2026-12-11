@@ -163,6 +163,9 @@ Each of these cost real debugging time.
   agent process in the ancestry decides which one is calling. Workers clear every
   inherited marker and set `<NAME>_HANDOFF`, so a worker can't overwrite the
   original conversation.
+  The shared server carries the markers of whichever agent started it, so
+  **Run…** clears them too; otherwise `--build-identity` would credit that
+  agent with the build instead of the review's owner.
 - **A fresh private index rehashes the whole worktree.** `read-tree HEAD` leaves
   no stat data, so `git add --all` read every tracked file and ran each Git LFS
   file through its filter: seconds per snapshot. Snapshots copy the worktree's

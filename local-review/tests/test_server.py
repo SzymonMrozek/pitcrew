@@ -1730,7 +1730,8 @@ class ReviewTests(unittest.TestCase):
         scripts = self.homes / 'run'
         scripts.mkdir(exist_ok=True)
         (scripts / 'list.py').write_text(f'import json; print(json.dumps({destinations!r}))\n')
-        (scripts / 'launch.py').write_text(f'import sys, time\nprint("building for", sys.argv[1], flush=True)\ntime.sleep({sleep})\nsys.exit({exit_code})\n')
+        (scripts / 'launch.py').write_text(f'import os, sys, time\nprint("building for", sys.argv[1], "as", os.environ.get("CODEX_THREAD_ID"), flush=True)\n'
+                                           f'time.sleep({sleep})\nsys.exit({exit_code})\n')
         self.write('.config/local-review.toml', '[run]\n' + f'destinations = ["{sys.executable}", "{scripts / "list.py"}"]\n'
                    + f'command = ["{sys.executable}", "{scripts / "launch.py"}", "{{destination}}"]\n')
         return m.Review(self.root, 'main')
@@ -1769,7 +1770,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual((last['destination'], last['exitCode']), (phone, 0))
         log = review.run_log().decode()
         self.assertIn('launch.py 00008120-PHONE\n', log.splitlines()[0] + '\n', 'The log starts with the command')
-        self.assertIn('building for 00008120-PHONE', log)
+        self.assertIn('building for 00008120-PHONE as None', log, "A run doesn't inherit the agent that started the server")
         self.assertEqual(m.Review(self.root, 'main').state()['run']['last']['status'], 'succeeded', 'Run results outlive the server')
 
     def test_run_reports_failures_and_rejects_bad_destination_lists(self):
@@ -3673,6 +3674,26 @@ if '--output-last-message' in sys.argv:
                 self.review.open_claude_conversation()
             launch.assert_not_called()
 
+
+    def test_build_identity_gives_each_agent_thread_its_own_stable_number(self):
+        store = self.review.store
+        first = m.build_identity(store, {'provider': 'claude', 'sessionId': 'chat-a', 'cli': '/path/claude'})
+        second = m.build_identity(store, {'provider': 'codex', 'sessionId': 'chat-a'})
+        self.assertEqual((first['number'], second['number']), (1, 2), 'The provider is part of the thread')
+        self.assertEqual(first, {'number': 1, 'provider': 'claude', 'sessionId': 'chat-a', 'label': 'claude:chat-a'})
+        self.assertEqual(m.build_identity(store, {'provider': 'claude', 'sessionId': 'chat-a'}), first, 'A thread keeps its number')
+        self.assertIsNone(m.build_identity(store, None))
+        self.assertIsNone(m.build_identity(store, {'provider': 'claude', 'sessionId': None}))
+
+    def test_build_identity_command_names_the_calling_thread_else_the_review_origin(self):
+        def identity(env):
+            argv = ['server.py', '--repo', str(self.root), '--build-identity']
+            with patch.dict(os.environ, env), patch.object(sys, 'argv', argv), patch('sys.stdout', new=io.StringIO()) as output:
+                m.main()
+            return json.loads(output.getvalue())
+        self.assertEqual(identity({'CLAUDECODE': '1', 'CLAUDE_CODE_SESSION_ID': 'claude-chat'})['label'], 'claude:claude-chat')
+        self.assertEqual(identity({'LOCAL_REVIEW_HANDOFF': '1'})['label'], 'codex:original-codex-chat', "A merge worker builds as the review's origin")
+        self.assertEqual(self.review.origin_agent()['sessionId'], 'original-codex-chat', 'Building never records a new origin')
 
     def test_origin_detection_and_switching_survive_server_environment(self):
         self.assertEqual(m.detect_agent()['provider'], 'codex')
