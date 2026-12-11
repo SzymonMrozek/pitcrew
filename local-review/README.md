@@ -750,6 +750,25 @@ destination the listing command returned, runs one at a time per review, and
 kept in `<git-common-dir>/<name>/runs/`. Without `[run]`, the button stays
 hidden.
 
+## Build identity
+
+Builds made by agents look alike: every local build reports the same version.
+`--build-identity` gives each agent thread its own build number, so a crash
+report or log line points back to the conversation that built the app:
+
+```bash
+review --build-identity
+# {"number": 7, "provider": "claude", "sessionId": "6f1c…", "label": "claude:6f1c…"}
+```
+
+The thread is the agent running the command, or, from a plain terminal, a
+merge worker or **Run…**, the agent that owns the worktree's review. A thread
+gets the next free number the first time it asks and keeps it for every later
+build. Numbers are shared by all worktrees and kept in `build-numbers.json` in
+the state directory. Without any agent the command prints `null`. Pass the
+number to the build as its build version and the label as a custom setting, for
+example `CURRENT_PROJECT_VERSION` and an `Info.plist` key in Xcode.
+
 ## Demo recordings
 
 A diff can't show that a screen works. For changes people will see, the agent
