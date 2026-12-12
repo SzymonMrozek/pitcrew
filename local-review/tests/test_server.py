@@ -1730,7 +1730,7 @@ class ReviewTests(unittest.TestCase):
         scripts = self.homes / 'run'
         scripts.mkdir(exist_ok=True)
         (scripts / 'list.py').write_text(f'import json; print(json.dumps({destinations!r}))\n')
-        (scripts / 'launch.py').write_text(f'import os, sys, time\nprint("building for", sys.argv[1], "as", os.environ.get("CODEX_THREAD_ID"), flush=True)\n'
+        (scripts / 'launch.py').write_text(f'import os, sys, time\nprint("building for", sys.argv[1], "as", os.environ.get("CODEX_THREAD_ID"), "for", os.environ.get("LOCAL_REVIEW_REVIEW_TARGET"), flush=True)\n'
                                            f'time.sleep({sleep})\nsys.exit({exit_code})\n')
         self.write('.config/local-review.toml', '[run]\n' + f'destinations = ["{sys.executable}", "{scripts / "list.py"}"]\n'
                    + f'command = ["{sys.executable}", "{scripts / "launch.py"}", "{{destination}}"]\n')
@@ -1770,7 +1770,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual((last['destination'], last['exitCode']), (phone, 0))
         log = review.run_log().decode()
         self.assertIn('launch.py 00008120-PHONE\n', log.splitlines()[0] + '\n', 'The log starts with the command')
-        self.assertIn('building for 00008120-PHONE as None', log, "A run doesn't inherit the agent that started the server")
+        self.assertIn('building for 00008120-PHONE as None for main', log, "A run doesn't inherit the agent that started the server, and names its review's target")
         self.assertEqual(m.Review(self.root, 'main').state()['run']['last']['status'], 'succeeded', 'Run results outlive the server')
 
     def test_run_reports_failures_and_rejects_bad_destination_lists(self):
@@ -3744,6 +3744,16 @@ if '--output-last-message' in sys.argv:
         self.assertEqual(identity({'CLAUDECODE': '1', 'CLAUDE_CODE_SESSION_ID': 'claude-chat'})['label'], 'claude:claude-chat')
         self.assertEqual(identity({'LOCAL_REVIEW_HANDOFF': '1'})['label'], 'codex:original-codex-chat', "A merge worker builds as the review's origin")
         self.assertEqual(self.review.origin_agent()['sessionId'], 'original-codex-chat', 'Building never records a new origin')
+        self.assertEqual(identity({'LOCAL_REVIEW_HANDOFF': '1', 'LOCAL_REVIEW_REVIEW_TARGET': 'release'}), None,
+                         "Run names its review's target, and no review of this branch targets release")
+        self.git('checkout', '-q', '-b', 'unreviewed')
+        store = self.review.store
+        def state():
+            return sorted(path.name for path in store.iterdir()), self.git('for-each-ref', 'refs/local-review')
+        before = state()
+        self.assertIsNone(identity({'LOCAL_REVIEW_HANDOFF': '1'}))
+        self.assertEqual(state(), before,
+                         'Looking up a build number records nothing for a worktree without a review')
 
     def test_origin_detection_and_switching_survive_server_environment(self):
         self.assertEqual(m.detect_agent()['provider'], 'codex')

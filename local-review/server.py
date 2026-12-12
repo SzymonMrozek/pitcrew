@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.29.1'
+RELEASE = '0.29.2'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -1834,7 +1834,7 @@ def diff_module_graphs(before, after):
 
 
 class Review:
-    def __init__(self, repo, target, state_dir=None, auto_rank=True, saved=None):
+    def __init__(self, repo, target, state_dir=None, auto_rank=True, saved=None, identity_only=False):
         self.repo = Path(repo).resolve()
         self.target = target
         self.auto_rank = auto_rank
@@ -1865,6 +1865,11 @@ class Review:
             if self.worktree_available():
                 self.remember_branch_start()
             self.apply_scores()
+        elif identity_only:
+            # Reads which review this worktree has without capturing a diff or recording anything for it.
+            self.branch = self.git('branch', '--show-current').strip()
+            self.session_id = self.review_identity(self.branch)
+            self.session = read_json(self.store / f'{self.session_id}.json', {})
         else:
             self.git('rev-parse', '--verify', target + '^{commit}')
             self.refresh()
@@ -2580,7 +2585,8 @@ class Review:
                 # Its own process group lets Cancel stop the build tools it starts too.
                 # Without the server's inherited agent markers, a build names the thread that owns this review.
                 process = subprocess.Popen(command, cwd=self.repo, stdout=log, stderr=subprocess.STDOUT,
-                                           stdin=subprocess.DEVNULL, start_new_session=True, env=clean_env())
+                                           stdin=subprocess.DEVNULL, start_new_session=True,
+                                           env={**clean_env(), env_prefix(self.config['name']) + '_REVIEW_TARGET': self.target})
             run = {'id': secrets.token_hex(8), 'pid': process.pid, 'destination': destination, 'status': 'running',
                    'startedAt': datetime.now(timezone.utc).isoformat()}
             write_json(path, run)
@@ -4601,7 +4607,8 @@ def main():
             print(f'Accepting {host}. Start a review, then run --remote-host again for the overview URL.')
         return
     if args.build_identity:
-        agent = detect_agent(config['name']) or Review(root, args.base, auto_rank=False).origin_agent()
+        target = os.environ.get(env_prefix(config['name']) + '_REVIEW_TARGET') or args.base
+        agent = detect_agent(config['name']) or Review(root, target, identity_only=True).origin_agent()
         print(json.dumps(build_identity(store, agent)))
         return
     if not args.serve:

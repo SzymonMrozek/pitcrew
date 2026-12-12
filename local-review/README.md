@@ -777,7 +777,9 @@ The thread is the agent running the command, or, from a plain terminal, a
 merge worker or **Run…**, the agent that owns the worktree's review. A thread
 gets the next free number the first time it asks and keeps it for every later
 build. Numbers are shared by all worktrees and kept in `build-numbers.json` in
-the state directory. Without any agent the command prints `null`. Pass the
+the state directory. Looking a number up never creates a review. **Run…**
+tells the build which review it belongs to through `<NAME>_REVIEW_TARGET`.
+Without any agent the command prints `null`. Pass the
 number to the build as its build version and the label as a custom setting, for
 example `CURRENT_PROJECT_VERSION` and an `Info.plist` key in Xcode.
 
