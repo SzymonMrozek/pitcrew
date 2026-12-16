@@ -20,6 +20,7 @@ import unittest
 import urllib.request
 import urllib.error
 from contextlib import redirect_stderr
+from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
 TOOL = Path(__file__).resolve().parent.parent
@@ -1645,6 +1646,75 @@ class ReviewTests(unittest.TestCase):
             self.review.stop_demo_recording()
         self.assertFalse((directory / 'recording.json').exists())
         self.assertEqual([d['title'] for d in self.review.saved_demos()], ['Open the screen'])
+
+    def fake_recording(self, simulator, state='Booted'):
+        """Patches simctl recordVideo with FAKE_RECORDER on a device in state; other simctl calls go to the test's own stub."""
+        real_popen = subprocess.Popen
+        def recorder(args, **options):
+            if args[0] != 'xcrun':
+                return real_popen(args, **options)
+            return real_popen([sys.executable, '-c', FAKE_RECORDER, *args[1:]], **options)
+        for stub in (patch.object(m.sys, 'platform', 'darwin'), patch.object(m.subprocess, 'Popen', side_effect=recorder),
+                     patch.object(m.Review, 'simulator_device', return_value=(simulator, {'state': state}))):
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def test_demo_checks_attach_to_the_running_recording_in_time_order(self):
+        simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
+        directory = self.review.store / 'demos' / self.review.session_id
+        self.assertEqual(self.review.add_demo_check('Nothing is recording', 'pass'), {'attached': False}, 'Drivers check unconditionally')
+        for text, result, detail in [('', 'pass', None), ('Two\nlines', 'pass', None), ('x' * 301, 'pass', None),
+                                     ('Valid', 'skipped', None), ('Valid', 'fail', 'x' * 2001)]:
+            with self.assertRaises(ValueError, msg=text[:20]):
+                self.review.add_demo_check(text, result, detail)
+        self.fake_appearance('dark')
+        self.fake_recording(simulator)
+        recording = self.review.start_demo_recording('Reorder')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        started = datetime.fromisoformat(recording['startedAt'])
+        m.write_json(directory / 'recording.json', {**recording, 'startedAt': (started - timedelta(seconds=6.4)).isoformat()})
+        attached = self.review.add_demo_check('  Total shows $12  ', 'pass', '  ')
+        self.assertEqual((attached['attached'], attached['demo']), (True, 'Reorder'))
+        self.assertTrue(6.4 <= attached['at'] < 9, attached)
+        m.write_json(directory / 'recording.json', {**recording, 'startedAt': (started - timedelta(seconds=2)).isoformat()})
+        threads = [threading.Thread(target=self.review.add_demo_check, args=(f'Row {index} appears', 'fail' if index % 3 == 0 else 'pass'),
+                                    kwargs={'detail': f'Row {index} missing' if index % 3 == 0 else None}) for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        demo = m.Review(self.root, 'main').stop_demo_recording()
+        checks = demo['checks']
+        self.assertEqual(len(checks), 9, 'Concurrent checks never drop one')
+        self.assertEqual(checks[-1], {'at': attached['at'], 'text': 'Total shows $12', 'result': 'pass'}, 'Checks sort by time; a blank detail is dropped')
+        self.assertEqual(sorted(c['text'] for c in checks[:-1]), [f'Row {index} appears' for index in range(8)])
+        self.assertEqual({c['text']: c.get('detail') for c in checks if c['result'] == 'fail'},
+                         {'Row 0 appears': 'Row 0 missing', 'Row 3 appears': 'Row 3 missing', 'Row 6 appears': 'Row 6 missing'})
+        self.assertEqual(self.review.state()['demos']['items'][0]['checks'], checks)
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), [demo['file']], 'The checks file is cleaned up with the recorder files')
+        self.assertEqual(self.review.add_demo_check('Too late', 'pass'), {'attached': False})
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), [demo['file']], 'A late check leaves nothing behind')
+        self.assertRegex(self.review.demo_reminder(), r'^1 demo has failed checks: "Reorder" \(3 failed\)\. ')
+        plain = self.review.add_demo('Empty state', self.write_movie('empty.mov'))
+        self.assertNotIn('checks', plain, 'Demos without checks keep their earlier shape')
+        # An interrupted recording discards its checks with its other files.
+        m.write_json(directory / 'recording.json', {'id': 'f' * 16, 'title': 'Lost', 'pid': os.getpid(), 'path': str(directory / 'recording-lost.mov'),
+                                                    'log': str(directory / 'recording-lost.log'), 'iteration': None})
+        (directory / f'recording-{"f" * 16}.checks.jsonl').write_text('{"at": 1, "text": "x", "result": "pass"}\n')
+        with self.assertRaisesRegex(ValueError, 'without a movie'):
+            self.review.stop_demo_recording()
+        self.assertFalse((directory / f'recording-{"f" * 16}.checks.jsonl').exists())
+
+    def test_demo_check_cli_requires_a_result_and_reports_when_nothing_records(self):
+        argv = ['server.py', '--repo', str(self.root), '--demo-check', 'Total shows', '--result', 'pass', '--detail', 'Seen']
+        with patch.object(sys, 'argv', argv), patch('sys.stdout', new=io.StringIO()) as output:
+            m.main()
+        self.assertEqual(json.loads(output.getvalue()), {'attached': False})
+        for invalid in (['--demo-check', 'Total shows'], ['--result', 'pass'], ['--stop-demo', '--detail', 'x'],
+                        ['--demo-check', 'x', '--result', 'maybe'], ['--demo-check', '', '--result', 'pass']):
+            with patch.object(sys, 'argv', ['server.py', '--repo', str(self.root), *invalid]), patch('sys.stderr', new=io.StringIO()):
+                with self.assertRaises(SystemExit, msg=invalid):
+                    m.main()
 
     def test_recording_appearance_follows_the_flag_then_config_and_rejects_others(self):
         simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}

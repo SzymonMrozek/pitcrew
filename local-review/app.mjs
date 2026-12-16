@@ -1076,6 +1076,32 @@ function demoPlayer(demo) {
   video.title = demo.title;
   return video;
 }
+function demoCheckCount(checks) {
+  const failed = checks.filter(check => check.result === 'fail').length, count = el('span', 'demo-check-count', `${checks.length} check${checks.length === 1 ? '' : 's'}`);
+  if (failed) count.append(' · ', el('strong', 'demo-failed', `${failed} failed`));
+  return count;
+}
+// Each check seeks its demo's player to the second it was made.
+function demoChecks(checks, player) {
+  const list = el('ol', 'demo-checks');
+  list.append(...[...checks].sort((a, b) => a.at - b.at).map(check => {
+    const failed = check.result === 'fail', row = el('li', `demo-check ${failed ? 'fail' : 'pass'}`), body = el('div', 'demo-check-body');
+    const mark = el('span', 'demo-check-mark', failed ? '✕' : '✓'); mark.title = failed ? 'Failed' : 'Passed';
+    const time = button(formatDuration(check.at), () => {
+      // Simulator movies end at their last changed frame, which can come before a check made on a still screen: show that frame,
+      // since playing from the end would restart the movie.
+      const end = Number.isFinite(player.duration) ? player.duration : Infinity;
+      player.currentTime = Math.min(check.at, end); player.scrollIntoView?.({block: 'nearest'});
+      if (check.at < end) void player.play()?.catch(() => {}); else player.pause?.();
+    }, 'demo-check-time');
+    time.disabled = player.tagName !== 'VIDEO'; time.title = time.disabled ? 'The recording cannot play here' : `Play from ${formatDuration(check.at)}`;
+    body.append(el('span', 'demo-check-text', check.text));
+    if (check.detail) body.append(el('small', 'demo-check-detail', check.detail));
+    row.append(mark, body, time);
+    return row;
+  }));
+  return list;
+}
 function renderDemos() {
   feedObserver?.disconnect(); ++renderVersion;
   const demos = state.demos, items = demos.items, main = $('#content');
@@ -1096,11 +1122,14 @@ function renderDemos() {
     const card = el('section', 'demo'), info = el('div', 'demo-info');
     const appearance = demo.appearance && demo.appearance[0].toUpperCase() + demo.appearance.slice(1);
     const title = el('strong', '', demo.title); title.dataset.content = `agent-demo:${demo.id}`;
-    info.append(title, el('small', '', [formatDuration(demo.durationSeconds), formatBytes(demo.bytes), demoInteraction(demo), demo.device, appearance, new Date(demo.recordedAt).toLocaleString()].filter(Boolean).join(' · ')));
+    const meta = el('small', '', [formatDuration(demo.durationSeconds), formatBytes(demo.bytes), demoInteraction(demo), demo.device, appearance, new Date(demo.recordedAt).toLocaleString()].filter(Boolean).join(' · '));
+    const checks = demo.checks || [], player = demoPlayer(demo);
+    info.append(title, meta);
+    if (checks.length) {meta.append(' · ', demoCheckCount(checks)); info.append(demoChecks(checks, player));}
     const quickTime = button('Open in QuickTime Player', () => openDemos([demo.id]), 'quicktime');
     quickTime.disabled = !demos.canOpen || !demo.available;
     quickTime.title = !demo.available ? 'The recording file is missing from the review store' : demos.canOpen ? `Play ${demo.title} in QuickTime Player` : 'QuickTime Player requires macOS';
-    card.append(demoPlayer(demo), info, quickTime);
+    card.append(player, info, quickTime);
     return card;
   }));
   main.append(grid);

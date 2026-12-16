@@ -49,6 +49,7 @@ MAX_TEXT = 2_000_000
 DEMO_TYPES = ('.mov', '.mp4', '.m4v')
 MAX_DEMO = 4_000_000_000
 APPEARANCES = ('dark', 'light')
+DEMO_CHECK_RESULTS = ('pass', 'fail')
 # QuickTime and MPEG-4 share a container. Browsers report no QuickTime support, so H.264 movies are served as MPEG-4.
 DEMO_MEDIA_TYPE = 'video/mp4'
 MAX_RUN_DESTINATIONS = 100
@@ -2327,6 +2328,8 @@ class Review:
                 'iteration': (recording or {}).get('iteration', pending),
                 'source': 'simulator' if recording else 'file', 'device': (recording or {}).get('device'),
                 'appearance': (recording or {}).get('appearance')}
+        if (recording or {}).get('checks'):
+            demo['checks'] = recording['checks']
         self.edit_session(lambda session: session.setdefault('demos', []).append(demo))
         return demo
 
@@ -2388,10 +2391,10 @@ class Review:
             if self.simulator_appearance(simulator['id'], appearance) != appearance:
                 raise ValueError(f'{simulator["name"]} cannot switch to {appearance} appearance')
             time.sleep(.5)  # Lets the app finish its appearance transition before the first frame.
+        demo_id = secrets.token_hex(8)
         try:
             directory = self.demo_directory()
             directory.mkdir(parents=True, exist_ok=True)
-            demo_id = secrets.token_hex(8)
             path, log_path = directory / f'recording-{demo_id}.mov', directory / f'recording-{demo_id}.log'
             with log_path.open('w') as log:
                 # A separate session keeps recording after this command returns; --stop-demo sends SIGINT to finalize the movie.
@@ -2412,8 +2415,59 @@ class Review:
             write_json(directory / 'recording.json', recording)
         except BaseException:
             self.restore_appearance({'udid': simulator['id'], 'appearance': appearance, 'previousAppearance': previous})
+            self.demo_checks_path({'id': demo_id}).unlink(missing_ok=True)
             raise
         return recording
+
+    def demo_checks_path(self, recording):
+        return self.demo_directory() / f'recording-{recording["id"]}.checks.jsonl'
+
+    def add_demo_check(self, text, result, detail=None):
+        """Note what the agent verified at this second of the running recording. Drivers check unconditionally, so no recording is no error."""
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 300 or '\n' in text or '\r' in text:
+            raise ValueError('Describe the check in 1–300 characters on one line')
+        if result not in DEMO_CHECK_RESULTS:
+            raise ValueError('A check result is pass or fail')
+        if detail is not None and (not isinstance(detail, str) or len(detail.strip()) > 2000):
+            raise ValueError('Keep a check detail to at most 2000 characters')
+        recording = self.demo_recording()
+        if not recording or not recording['running']:
+            return {'attached': False}
+        started = datetime.fromisoformat(recording['startedAt'])
+        check = {'at': round(max(0.0, (datetime.now(timezone.utc) - started).total_seconds()), 1), 'text': text.strip(), 'result': result}
+        if detail and detail.strip():
+            check['detail'] = detail.strip()
+        path = self.demo_checks_path(recording)
+        with path.open('a') as file:
+            # One line per check under the file's lock: concurrent checks never drop one, and --stop-demo collects under the same lock.
+            fcntl.flock(file, fcntl.LOCK_EX)
+            current = self.demo_recording()
+            if not os.fstat(file.fileno()).st_nlink or not current or not current['running'] or current['id'] != recording['id']:
+                if os.fstat(file.fileno()).st_nlink and not os.fstat(file.fileno()).st_size:
+                    path.unlink(missing_ok=True)
+                return {'attached': False}
+            file.write(json.dumps(check) + '\n')
+        return {'attached': True, 'demo': recording['title'], 'at': check['at']}
+
+    def collect_demo_checks(self, recording):
+        """The running recording's checks in time order; the file is gone afterwards, so a late check reports it wasn't attached."""
+        path = self.demo_checks_path(recording)
+        try:
+            with path.open() as file:
+                fcntl.flock(file, fcntl.LOCK_EX)
+                lines = file.read().splitlines()
+                path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            return []
+        checks = []
+        for line in lines:
+            try:
+                check = json.loads(line)
+            except ValueError:
+                continue  # A line cut short by a crash.
+            if isinstance(check, dict) and isinstance(check.get('at'), (int, float)) and isinstance(check.get('text'), str) and check.get('result') in DEMO_CHECK_RESULTS:
+                checks.append(check)
+        return sorted(checks, key=lambda check: check['at'])
 
     def stop_demo_recording(self):
         recording = self.demo_recording()
@@ -2436,11 +2490,12 @@ class Review:
         directory, path, log = self.demo_directory(), Path(recording['path']), Path(recording['log'])
         self.restore_appearance(recording)
         try:
+            checks = self.collect_demo_checks(recording)
             if not path.is_file():
                 raise ValueError('The recording stopped without a movie: ' + (log.read_text(errors='replace').strip()[-2000:] if log.is_file() else 'no recorder output'))
-            return self.add_demo(recording['title'], path, recording)
+            return self.add_demo(recording['title'], path, {**recording, 'checks': checks})
         finally:
-            for leftover in (directory / 'recording.json', path, log):
+            for leftover in (directory / 'recording.json', path, log, self.demo_checks_path(recording)):
                 leftover.unlink(missing_ok=True)
 
     def restore_appearance(self, recording):
@@ -2489,14 +2544,18 @@ class Review:
 
     def demo_reminder(self):
         """What an agent finishing an interaction still owes the reviewer about demos, if anything."""
-        demos = self.demo_state()
+        demos, reminders = self.demo_state(), []
         if demos['recording']:
-            return f'Demo "{demos["recording"]["title"]}" is still recording. Stop it so the reviewer can play it.'
-        if demos['uiPaths'] and not demos['total'] and not demos['skipped']:
+            reminders.append(f'Demo "{demos["recording"]["title"]}" is still recording. Stop it so the reviewer can play it.')
+        elif demos['uiPaths'] and not demos['total'] and not demos['skipped']:
             count = len(demos['uiPaths'])
-            return (('1 changed file affects' if count == 1 else f'{count} changed files affect') + ' the app UI, but this review has no demo recording. '
-                    'Record each reasonable scenario, or explain why no demo is needed.')
-        return None
+            reminders.append(('1 changed file affects' if count == 1 else f'{count} changed files affect') + ' the app UI, but this review has no demo recording. '
+                             'Record each reasonable scenario, or explain why no demo is needed.')
+        failed = [(demo['title'], sum(check.get('result') == 'fail' for check in demo.get('checks') or [])) for demo in demos['items']]
+        if failed := [f'"{title}" ({count} failed)' for title, count in failed if count]:
+            reminders.append(('1 demo has' if len(failed) == 1 else f'{len(failed)} demos have') + ' failed checks: ' + ', '.join(failed) + '. '
+                             'Fix the app and record the scenario again, or tell the reviewer why the failure is expected.')
+        return ' '.join(reminders) or None
 
     def open_demos(self, ids):
         if sys.platform != 'darwin':
@@ -4552,6 +4611,8 @@ def main():
     iterations.add_argument('--reopen-feedback', metavar='ID', action='append', help='Return review tool feedback to the open inbox (repeatable)')
     iterations.add_argument('--record-demo', metavar='SCENARIO', help="Start recording a demo of SCENARIO on the worktree's simulator")
     iterations.add_argument('--stop-demo', action='store_true', help='Stop the running demo recording and attach it to the review')
+    iterations.add_argument('--demo-check', metavar='TEXT', help='Note a check with --result at this second of the running demo recording; '
+                            'prints {"attached": false} when nothing is recording')
     iterations.add_argument('--add-demo', metavar='SCENARIO', help='Attach an existing movie (--file) as a demo of SCENARIO')
     iterations.add_argument('--remove-demo', metavar='ID', help='Delete a demo recording from the review')
     iterations.add_argument('--skip-demo', metavar='REASON', help='Explain why changes to UI paths need no demo recording')
@@ -4575,6 +4636,8 @@ def main():
                         help='With --finish-iteration: the next approval lands the branch as its own series of commits instead of one squashed commit')
     parser.add_argument('--file', type=Path, help='Movie for --add-demo')
     parser.add_argument('--appearance', choices=APPEARANCES, help='Appearance for --record-demo (default: [demos] appearance, dark)')
+    parser.add_argument('--result', choices=DEMO_CHECK_RESULTS, help='Whether the --demo-check passed or failed')
+    parser.add_argument('--detail', help='What --demo-check saw, such as the failure (at most 2000 characters)')
     args = parser.parse_args()
     if args.merge_worker and not args.execute_merge_request:
         parser.error('--merge-worker requires --execute-merge-request')
@@ -4582,6 +4645,10 @@ def main():
         parser.error('Use a local branch name for --base')
     if args.appearance and not args.record_demo:
         parser.error('--appearance applies to --record-demo')
+    if args.demo_check is not None and not args.result:
+        parser.error('--demo-check needs --result pass or fail')
+    if (args.result or args.detail is not None) and args.demo_check is None:
+        parser.error('--result and --detail apply to --demo-check')
     if args.keep_commits and not args.finish_iteration:
         parser.error('--keep-commits applies to --finish-iteration')
     root =subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=args.repo, capture_output=True, text=True, check=True).stdout.strip()
@@ -4610,6 +4677,13 @@ def main():
         target = os.environ.get(env_prefix(config['name']) + '_REVIEW_TARGET') or args.base
         agent = detect_agent(config['name']) or Review(root, target, identity_only=True).origin_agent()
         print(json.dumps(build_identity(store, agent)))
+        return
+    if args.demo_check is not None:
+        try:
+            result = Review(root, args.base, identity_only=True).add_demo_check(args.demo_check, args.result, args.detail)
+        except ValueError as error:
+            parser.error(str(error))
+        print(json.dumps(result))
         return
     if not args.serve:
         review = Review(root, args.base, auto_rank=False)

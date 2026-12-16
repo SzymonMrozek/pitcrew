@@ -816,6 +816,25 @@ commands:
 - `review --skip-demo "<reason>"` records why changes on UI paths need no demo,
   such as a refactor with no visible effect. The page shows the reason.
 
+While a recording runs, the agent or its UI driver notes what it verified at
+that second:
+
+```bash
+review --demo-check "Cart shows 3 items" --result pass
+review --demo-check "Error banner appears" --result fail --detail "Banner stayed hidden after 5 s"
+```
+
+`--result` is `pass` or `fail`; the text takes 1–300 characters on one line
+and `--detail` at most 2000. A check is stored with the seconds since the
+recording started, and prints `{"attached": true, "demo": "<title>", "at": 6.4}`.
+With nothing recording it prints `{"attached": false}` and still succeeds, so
+drivers can call it unconditionally. `--stop-demo` attaches the checks to the
+demo as `checks`, in time order, and `--demos` lists them. The **Demos** tab
+lists each demo's checks under it with a pass or fail mark and a timestamp that
+plays the recording from that second, and counts them, with failures, beside
+its length. `--finish-iteration` reminds the agent of demos with failed checks;
+like the other demo reminders, it never blocks a merge.
+
 A demo belongs to the interaction that was in progress when it was recorded.
 **Full diff** lists every demo, and an interaction or **This thread** lists the
 ones recorded during it. Movies live in `<git-common-dir>/<name>/demos/`,

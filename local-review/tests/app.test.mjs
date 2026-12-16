@@ -677,6 +677,46 @@ test('demos tab plays recordings inline, keeps QuickTime as an option and flags 
   assert.notEqual(main.children.at(-1).children[0].children[0], player[0], 'Players of removed demos are released');
 });
 
+test('demo checks list in time order, count failures and seek their player', () => {
+  const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
+  const demos = source.slice(source.indexOf('// Changed UI paths with neither'), source.indexOf('function renderJob('));
+  const node = (tag, className = '', text) => ({tag, tagName: tag.toUpperCase(), className, textContent: text, disabled: false, children: [], dataset: {}, append(...items) {this.children.push(...items);}, replaceChildren(...items) {this.children = items;}});
+  const main = node('main'), played = [];
+  const context = vm.createContext({
+    $: () => main, el: (tag, className, text) => {const item = node(tag, className, text); if (tag === 'video') item.play = () => {played.push(item.currentTime); return Promise.resolve();}; return item;},
+    button: (text, action, className) => ({...node('button', className, text), action}), feedObserver: null, renderVersion: 0,
+    state: {iterations: [], pendingIteration: null, demos: {uiPaths: [], total: 2, skipped: null, recording: null, canOpen: true, items: []}},
+  });
+  vm.runInContext(demos, context);
+  const demo = (id, extra) => ({id, iteration: null, available: true, src: `/demo?id=${id}`, title: `Demo ${id}`, durationSeconds: 20, bytes: 2_000_000, device: 'App feature', appearance: 'dark', recordedAt: '2026-10-20T10:00:00Z', ...extra});
+  const checks = [{at: 12.6, text: 'Error banner shows', result: 'fail', detail: 'The banner stayed hidden'}, {at: 6.4, text: 'Total shows $12', result: 'pass'}];
+  context.state.demos.items = [demo('a', {checks}), demo('b'), demo('c', {available: false, checks: [{at: 1, text: 'Opens', result: 'pass'}]})];
+  context.renderDemos();
+  const cards = main.children.at(-1).children, [first, plain, missing] = cards.map(card => card.children[1]);
+  const meta = first.children[1];
+  assert.equal(meta.children[0], ' · ');
+  assert.equal(meta.children[1].textContent, '2 checks');
+  assert.deepEqual(meta.children[1].children.map(item => item.textContent ?? item), [' · ', '1 failed']);
+  assert.equal(meta.children[1].children[1].tag, 'strong', 'The failed count stands out');
+  assert.equal(missing.children[1].children[1].textContent, '1 check');
+  assert.equal(missing.children[1].children[1].children.length, 0);
+  assert.equal(plain.children.length, 2, 'A demo without checks shows no list');
+  assert.equal(plain.children[1].children.length, 0);
+  const rows = first.children[2].children;
+  assert.deepEqual(rows.map(row => [row.className, row.children[0].textContent, row.children[1].children[0].textContent, row.children[1].children[1]?.textContent, row.children[2].textContent]),
+    [['demo-check pass', '✓', 'Total shows $12', undefined, '0:06'], ['demo-check fail', '✕', 'Error banner shows', 'The banner stayed hidden', '0:13']]);
+  rows[1].children[2].action();
+  rows[0].children[2].action();
+  const video = cards[0].children[0];
+  assert.deepEqual(played, [12.6, 6.4], 'A timestamp seeks to the exact second and plays');
+  assert.equal(video.currentTime, 6.4);
+  video.duration = 10.1; played.length = 0;
+  rows[1].children[2].action();
+  assert.deepEqual([video.currentTime, played], [10.1, []], 'A check after the last frame shows that frame instead of restarting the movie');
+  const unavailable = missing.children[2].children[0].children[2];
+  assert.equal(unavailable.disabled, true, 'A missing recording has nothing to seek');
+});
+
 test('run dialog lists destinations, starts one and summarizes the result', async () => {
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
   const runCode = source.slice(source.indexOf('let runDestinations;'), source.indexOf("$('#run').onclick"));
