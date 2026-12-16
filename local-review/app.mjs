@@ -1127,6 +1127,11 @@ function renderDemos() {
     const checks = demo.checks || [], player = demoPlayer(demo);
     info.append(title, meta);
     if (demo.verified) {const verified = el('small', 'demo-verified', demo.verified); verified.title = 'What [demos] verify checked before recording'; info.append(verified);}
+    if (demo.log && demo.logSrc) {
+      const log = el('a', 'demo-log', `App log (${demo.log.lines.toLocaleString()} line${demo.log.lines === 1 ? '' : 's'})`);
+      log.href = demo.logSrc; log.target = '_blank'; log.rel = 'noopener'; log.title = `${formatBytes(demo.log.bytes)} of the simulator log while recording`;
+      info.append(log);
+    } else if (demo.logError) info.append(el('small', 'demo-log-error', `No app log: ${demo.logError}`));
     if (checks.length) {meta.append(' · ', demoCheckCount(checks)); info.append(demoChecks(checks, player));}
     const quickTime = button('Open in QuickTime Player', () => openDemos([demo.id]), 'quicktime');
     quickTime.disabled = !demos.canOpen || !demo.available;

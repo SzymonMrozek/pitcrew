@@ -1945,6 +1945,94 @@ class ReviewTests(unittest.TestCase):
         (self.review.store / 'demos' / self.review.session_id / demo['file']).unlink()
         self.assertEqual(self.request(server, demo['src'])[0], 404)
 
+    def test_demo_app_log_is_collected_on_stop_served_signed_and_never_costs_the_movie(self):
+        simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
+        directory = self.review.store / 'demos' / self.review.session_id
+        predicate = 'subsystem == "com.example.app"'
+        self.write('.config/local-review.toml', "[demos]\nlog = 1\n")
+        with self.assertRaisesRegex(ValueError, 'log predicate'):
+            m.load_config(self.root)
+        self.write('.config/local-review.toml', '')
+        self.fake_device()
+        self.fake_recording(simulator)
+        real_run, shown = subprocess.run, []
+        log = {'output': b'Timestamp               Ty Process[PID:TID]\n2026-12-16 10:00:01.000 I  App[1:2] Loaded cart\n2026-12-16 10:00:02.000 E  App[1:2] Banner hidden',
+               'code': 0, 'error': None, 'during': None}
+        def run(args, **options):
+            if args[:3] != ['xcrun', 'simctl', 'spawn']:
+                return real_run(args, **options)
+            shown.append(args)
+            if log['during']:
+                log['during']()
+            if log['error']:
+                raise log['error']
+            options['stdout'].write(log['output'])
+            return subprocess.CompletedProcess(args, log['code'], None, b'log: Invalid predicate' if log['code'] else b'')
+        stub = patch.object(m.subprocess, 'run', side_effect=run)
+        stub.start()
+        self.addCleanup(stub.stop)
+        stops = []
+        def record(title):
+            review = m.Review(self.root, 'main')
+            recording = review.start_demo_recording(title, 'light')
+            self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+            stops.append(time.time())
+            return recording, review.stop_demo_recording()
+        recording, demo = record('Without a predicate')
+        self.assertEqual((shown, 'log' in demo, 'logError' in demo), ([], False, False), 'Without [demos] log nothing is read')
+        self.write('.config/local-review.toml', f"[demos]\nlog = '{predicate}'\n")
+        recording, demo = record('Cart')
+        start = m.datetime.fromisoformat(recording['startedAt']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
+        end = shown[-1][shown[-1].index('--end') + 1]
+        self.assertEqual(shown[-1], ['xcrun', 'simctl', 'spawn', simulator['id'], 'log', 'show', '--style', 'compact', '--info',
+                                     '--start', start, '--end', end, '--predicate', predicate])
+        ends = {m.datetime.fromtimestamp(second).strftime('%Y-%m-%d %H:%M:%S') for second in range(int(stops[-1]), int(stops[-1]) + 3)}
+        self.assertIn(end, ends, 'The log ends when the stop began, rounded up to the next second, before the device is restored')
+        self.assertEqual(demo['log'], {'file': demo['id'] + '.log', 'bytes': len(log['output']), 'lines': 3})
+        self.assertEqual((directory / demo['log']['file']).read_bytes(), log['output'])
+        listed = next(d for d in self.review.demo_state()['items'] if d['id'] == demo['id'])
+        self.assertEqual(listed['log']['path'], str(directory / demo['log']['file']), 'Agents get the absolute path')
+        self.assertIsNone(listed['logSrc'], 'Without a server there is nothing to open')
+        server, api = self.serve(), {'X-Review-Token': 'test-token'}
+        items = json.loads(self.request(server, f'/api/state?review={self.review.session_id}', api)[2])['demos']['items']
+        source = next(d for d in items if d['id'] == demo['id'])['logSrc']
+        self.assertRegex(source, rf'^/demo-log\?review={self.review.session_id}&id={demo["id"]}&key=[0-9a-f]{{32}}$')
+        status, headers, body = self.request(server, source)
+        self.assertEqual((status, headers['Content-Type'], body), (200, 'text/plain; charset=utf-8', log['output']))
+        for path in [source[:-32] + '0' * 32, source.replace('&key=', '&ignored='), source.replace(demo['id'], 'f' * 16)]:
+            self.assertEqual(self.request(server, path)[0], 403, path)
+        movie_source = next(d for d in items if d['id'] == demo['id'])['src']
+        plain = next(d for d in items if 'log' not in d)
+        self.assertEqual(self.request(server, movie_source.replace('/demo?', '/demo-log?').replace(demo['id'], plain['id'])
+                                      .replace(movie_source.rsplit('=', 1)[1], plain['src'].rsplit('=', 1)[1]))[0], 404, 'A demo without a log has none to serve')
+        with patch.object(m, 'MAX_DEMO_LOG', 60):
+            _, truncated = record('Long log')
+        text = (directory / truncated['log']['file']).read_text()
+        self.assertRegex(text.splitlines()[0], r'^\[Truncated: the log had 0\.0 MB, this file keeps its last 0\.0 MB\]$')
+        self.assertEqual(text.splitlines()[1:], ['2026-12-16 10:00:02.000 E  App[1:2] Banner hidden'], 'The end of the log is kept from a line start')
+        def next_recording_starts():
+            m.write_json(directory / 'recording.json', {'id': 'e' * 16, 'title': 'Next scenario', 'pid': os.getpid(),
+                                                        'path': str(directory / 'recording-next.mov'), 'log': str(directory / 'recording-next.log')})
+        log['during'] = next_recording_starts
+        _, overlapped = record('Overlapping start')
+        log['during'] = None
+        self.assertEqual(m.read_json(directory / 'recording.json', None)['id'], 'e' * 16,
+                         'A recording started while the log was read keeps its metadata')
+        (directory / 'recording.json').unlink()
+        self.review.remove_demo(overlapped['id'])
+        log['code'] = 1
+        _, failed = record('Bad predicate')
+        self.assertEqual((failed['logError'], 'log' in failed), ('Could not read the simulator log: log: Invalid predicate', False))
+        self.assertTrue((directory / failed['file']).is_file(), 'The movie is kept without its log')
+        log.update(code=0, error=subprocess.TimeoutExpired('log', 60))
+        _, slow = record('Slow log')
+        self.assertEqual(slow['logError'], 'Reading the simulator log took longer than 60 s')
+        self.assertEqual(sorted(p.name for p in directory.iterdir() if not p.name.endswith('.mov')), sorted([demo['log']['file'], truncated['log']['file']]),
+                         'Partial logs are never left behind')
+        self.review.remove_demo(demo['id'])
+        self.assertFalse((directory / demo['log']['file']).exists(), 'Removing a demo deletes its log')
+        self.assertEqual(self.request(server, source)[0], 404, 'A removed demo has no log to serve')
+
     def configure_run(self, destinations, exit_code=0, sleep=0):
         """Points [run] at small Python scripts: one prints destinations, the other records its argument."""
         scripts = self.homes / 'run'

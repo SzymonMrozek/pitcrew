@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.29.2'
+RELEASE = '0.30.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -56,6 +56,9 @@ FIXED_STATUS_BAR = ('--time', '9:41', '--dataNetwork', 'wifi', '--wifiMode', 'ac
                     '--cellularBars', '4', '--operatorName', '', '--batteryState', 'charged', '--batteryLevel', '100')
 # Seconds [demos] verify may take before the recording is refused.
 DEMO_VERIFY_TIMEOUT = 180
+# A demo's app log keeps its last bytes beyond this; collecting it may take this many seconds.
+MAX_DEMO_LOG = 5_000_000
+DEMO_LOG_TIMEOUT = 60
 # The content sizes `simctl ui <device> content_size` accepts, smallest first.
 TEXT_SIZES = ('extra-small', 'small', 'medium', 'large', 'extra-large', 'extra-extra-large', 'extra-extra-extra-large',
               'accessibility-medium', 'accessibility-large', 'accessibility-extra-large', 'accessibility-extra-extra-large',
@@ -182,7 +185,8 @@ CONFIG = {
     # such as "accessibility-large" for the recording, and "" leaves the device's own.
     # verify runs in the worktree before each recording, with {udid} replaced by the simulator's; a non-zero exit
     # refuses the recording, and the last line it prints describes what it verified.
-    'demos': {'paths': [], 'appearance': 'dark', 'status-bar': 'live', 'text-size': '', 'verify': []},
+    # log is a unified logging predicate: --stop-demo saves the simulator's matching log for the recording next to it.
+    'demos': {'paths': [], 'appearance': 'dark', 'status-bar': 'live', 'text-size': '', 'verify': [], 'log': ''},
     # Run builds and launches the app from the review page. destinations prints a JSON array of
     # {id, name, kind, detail}; command runs in the worktree with {destination} replaced by the chosen id.
     'run': {'destinations': [], 'command': []},
@@ -278,6 +282,8 @@ def load_config(root, strict=None):
         raise ValueError(f'[demos] text-size in {path} must be empty or one of {", ".join(TEXT_SIZES)}')
     if not isinstance(config['demos']['verify'], list) or not all(isinstance(arg, str) for arg in config['demos']['verify']):
         raise ValueError(f'[demos] verify in {path} must be a list of strings')
+    if not isinstance(config['demos']['log'], str):
+        raise ValueError(f'[demos] log in {path} must be a log predicate string')
     run = config['run']
     for key in ('destinations', 'command'):
         if not isinstance(run[key], list) or not all(isinstance(arg, str) for arg in run[key]):
@@ -2352,6 +2358,10 @@ class Review:
             demo.update(statusBar=recording.get('statusBar'), textSize=recording.get('textSize'))
             if recording.get('verified'):
                 demo['verified'] = recording['verified']
+            if recording.get('appLog'):
+                demo['log'] = recording['appLog']
+            if recording.get('logError'):
+                demo['logError'] = recording['logError']
         if (recording or {}).get('checks'):
             demo['checks'] = recording['checks']
         self.edit_session(lambda session: session.setdefault('demos', []).append(demo))
@@ -2366,6 +2376,8 @@ class Review:
             return demo
         demo = self.edit_session(remove)
         (self.demo_directory() / demo['file']).unlink(missing_ok=True)
+        if demo.get('log'):
+            (self.demo_directory() / demo['log']['file']).unlink(missing_ok=True)
         return demo
 
     def skip_demo(self, reason):
@@ -2504,7 +2516,8 @@ class Review:
                          'statusBar': status_bar, 'textSize': text_size, 'previousTextSize': device_state.get('previousTextSize'), 'verified': verified,
                          'iteration': (self.session.get('pendingIteration') or {}).get('id'),
                          'startedAt': datetime.now(timezone.utc).isoformat()}
-            write_json(directory / 'recording.json', recording)
+            with self.recording_lock():
+                write_json(directory / 'recording.json', recording)
         except BaseException:
             self.restore_device(device_state)
             self.demo_checks_path({'id': demo_id}).unlink(missing_ok=True)
@@ -2565,6 +2578,8 @@ class Review:
         recording = self.demo_recording()
         if not recording:
             raise ValueError('No demo is recording for this review')
+        # The app log ends here: restoring the device afterwards logs too.
+        stopped_at = datetime.now(timezone.utc)
         if recording['running']:
             os.kill(recording['pid'], signal.SIGINT)
             def exited():
@@ -2585,10 +2600,65 @@ class Review:
             checks = self.collect_demo_checks(recording)
             if not path.is_file():
                 raise ValueError('The recording stopped without a movie: ' + (log.read_text(errors='replace').strip()[-2000:] if log.is_file() else 'no recorder output'))
-            return self.add_demo(recording['title'], path, {**recording, 'checks': checks})
+            app_log = self.collect_demo_log(recording, stopped_at) if self.config['demos']['log'] else {}
+            try:
+                return self.add_demo(recording['title'], path, {**recording, 'checks': checks, **app_log})
+            except BaseException:
+                if app_log.get('appLog'):
+                    (directory / app_log['appLog']['file']).unlink(missing_ok=True)
+                raise
         finally:
-            for leftover in (directory / 'recording.json', path, log, self.demo_checks_path(recording)):
+            for leftover in (path, log, self.demo_checks_path(recording)):
                 leftover.unlink(missing_ok=True)
+            # Reading the log can take a minute, long enough for the next --record-demo to start; its metadata stays.
+            with self.recording_lock():
+                if (read_json(directory / 'recording.json', None) or {}).get('id') == recording['id']:
+                    (directory / 'recording.json').unlink(missing_ok=True)
+
+    @contextmanager
+    def recording_lock(self):
+        """Serializes writing and removing recording.json. The demo directory itself is locked, so no lock file is left behind."""
+        directory = self.demo_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+
+    def collect_demo_log(self, recording, stopped_at):
+        """The simulator's [demos] log since the recording started, saved next to its movie: {'appLog': ...}, or {'logError': ...}
+        when it can't be read. The movie is kept either way."""
+        target = self.demo_directory() / f'{recording["id"]}.log'
+        partial = target.with_name(target.name + '.partial')
+        try:
+            # log show reads local time with second precision, so the window opens at most a second early and closes at most a second late.
+            start = datetime.fromisoformat(recording['startedAt']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
+            end = datetime.fromtimestamp(math.ceil(stopped_at.timestamp())).strftime('%Y-%m-%d %H:%M:%S')
+            command = ['xcrun', 'simctl', 'spawn', recording['udid'], 'log', 'show', '--style', 'compact', '--info',
+                       '--start', start, '--end', end, '--predicate', self.config['demos']['log']]
+            with partial.open('wb') as output:
+                result = subprocess.run(command, cwd=self.repo, stdout=output, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=DEMO_LOG_TIMEOUT)
+            if result.returncode:
+                # Simulator processes can't resolve the host user; log show says so on every run.
+                error = '\n'.join(line for line in result.stderr.decode(errors='replace').splitlines() if not line.startswith('getpwuid_r'))
+                raise ValueError(error.strip()[-2000:] or f'log show exited with status {result.returncode}')
+            size = partial.stat().st_size
+            if size > MAX_DEMO_LOG:
+                with partial.open('rb') as file:
+                    file.seek(size - MAX_DEMO_LOG)
+                    kept = file.read().split(b'\n', 1)[-1]
+                partial.write_bytes(f'[Truncated: the log had {size / 1e6:.1f} MB, this file keeps its last {len(kept) / 1e6:.1f} MB]\n'.encode() + kept)
+            partial.replace(target)
+            data = target.read_bytes()
+            return {'appLog': {'file': target.name, 'bytes': len(data), 'lines': data.count(b'\n') + (not data.endswith(b'\n') and bool(data))}}
+        except subprocess.TimeoutExpired:
+            return {'logError': f'Reading the simulator log took longer than {DEMO_LOG_TIMEOUT} s'}
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            return {'logError': f'Could not read the simulator log: {error}'}
+        finally:
+            partial.unlink(missing_ok=True)
 
     def restore_device(self, recording):
         """Best effort: put the worktree simulator back in the appearance, status bar and text size it had before recording."""
@@ -2618,11 +2688,27 @@ class Review:
         ui_paths = [f['path'] for f in self.files if f['kind'] not in ('test', 'generated', 'manifest')
                     and any(re.search(pattern, f['path']) for pattern in patterns)]
         recording = self.demo_recording() if self.worktree_available() else None
-        return {'items': [{**d, 'available': (self.demo_directory() / d['file']).is_file(), 'src': self.demo_source(d['id'])} for d in demos],
+        return {'items': [{**d, 'available': (self.demo_directory() / d['file']).is_file(), 'src': self.demo_source(d['id']), **self.demo_log_state(d)} for d in demos],
                 'total': len(self.saved_demos()), 'uiPaths': ui_paths,
                 'skipped': read_json(self.store / f'{self.session_id}.json', self.session).get('demoSkipped'),
                 'recording': {key: recording.get(key) for key in ('title', 'startedAt', 'device', 'appearance', 'statusBar', 'textSize', 'verified')} if recording and recording['running'] else None,
                 'canOpen': sys.platform == 'darwin'}
+
+    def demo_log_state(self, demo):
+        """A demo's app log with its absolute path for agents and a signed URL for the page; nothing for a demo without one."""
+        if not isinstance(demo.get('log'), dict):
+            return {}
+        return {'log': {**demo['log'], 'path': str(self.demo_directory() / demo['log']['file'])},
+                'logSrc': self.demo_source(demo['id']).replace('/demo?', '/demo-log?', 1) if self.media_secret else None}
+
+    def demo_log_file(self, demo_id, key):
+        if not self.media_secret or not isinstance(key, str) or not hmac.compare_digest(key, self.demo_key(demo_id)):
+            raise PermissionError('Reload the review page to open this log')
+        demo = next((d for d in self.saved_demos() if d['id'] == demo_id), None)
+        path = demo and isinstance(demo.get('log'), dict) and self.demo_directory() / demo['log']['file']
+        if not path or not path.is_file():
+            raise FileNotFoundError('Demo log is missing')
+        return path
 
     def demo_key(self, demo_id):
         return hmac.new(self.media_secret, f'{self.session_id}:{demo_id}'.encode(), hashlib.sha256).hexdigest()[:32]
@@ -4443,6 +4529,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(404, {'error': str(error)})
                     return
                 self.send_movie(movie)
+                return
+            if url.path == '/demo-log':
+                query = parse_qs(url.query)
+                try:
+                    log = self.selected_review(url).demo_log_file(query.get('id', [''])[0], query.get('key', [''])[0])
+                except PermissionError as error:
+                    self.send(403, {'error': str(error)})
+                    return
+                except FileNotFoundError as error:
+                    self.send(404, {'error': str(error)})
+                    return
+                self.send(200, log.read_bytes(), 'text/plain; charset=utf-8')
                 return
             iteration = parse_qs(url.query).get('iteration', [None])[0]
             if url.path == '/' or url.path[1:] in WEB_ASSETS[1:]:

@@ -98,6 +98,8 @@ text-size = ""
 # Runs in the worktree before each recording, with {udid} replaced by the simulator's UDID. A non-zero exit
 # refuses the recording; the last line printed describes what was verified, such as the installed build.
 verify = ["scripts/verify-app.sh", "{udid}"]
+# A unified logging predicate: --stop-demo saves the simulator's matching log for the recording next to it.
+log = 'subsystem == "com.example.myapp"'
 
 # Run… on the review page builds and launches the app. destinations prints a JSON array of
 # {id, name, kind, detail}; command runs in the worktree with {destination} replaced by the chosen id.
