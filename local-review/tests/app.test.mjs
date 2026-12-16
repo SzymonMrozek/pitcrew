@@ -677,7 +677,7 @@ test('demos tab plays recordings inline, keeps QuickTime as an option and flags 
   assert.notEqual(main.children.at(-1).children[0].children[0], player[0], 'Players of removed demos are released');
 });
 
-test('demo checks list in time order, count failures and seek their player', () => {
+test('demo checks list in time order, count failures and seek their player; the meta line names capture conditions', () => {
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
   const demos = source.slice(source.indexOf('// Changed UI paths with neither'), source.indexOf('function renderJob('));
   const node = (tag, className = '', text) => ({tag, tagName: tag.toUpperCase(), className, textContent: text, disabled: false, children: [], dataset: {}, append(...items) {this.children.push(...items);}, replaceChildren(...items) {this.children = items;}});
@@ -690,10 +690,12 @@ test('demo checks list in time order, count failures and seek their player', () 
   vm.runInContext(demos, context);
   const demo = (id, extra) => ({id, iteration: null, available: true, src: `/demo?id=${id}`, title: `Demo ${id}`, durationSeconds: 20, bytes: 2_000_000, device: 'App feature', appearance: 'dark', recordedAt: '2026-10-20T10:00:00Z', ...extra});
   const checks = [{at: 12.6, text: 'Error banner shows', result: 'fail', detail: 'The banner stayed hidden'}, {at: 6.4, text: 'Total shows $12', result: 'pass'}];
-  context.state.demos.items = [demo('a', {checks}), demo('b'), demo('c', {available: false, checks: [{at: 1, text: 'Opens', result: 'pass'}]})];
+  context.state.demos.items = [demo('a', {checks, statusBar: 'fixed', textSize: 'accessibility-large'}), demo('b', {statusBar: 'live', textSize: null}), demo('c', {available: false, checks: [{at: 1, text: 'Opens', result: 'pass'}]})];
   context.renderDemos();
   const cards = main.children.at(-1).children, [first, plain, missing] = cards.map(card => card.children[1]);
   const meta = first.children[1];
+  assert.match(meta.textContent, /^0:20 · 2\.0 MB · Outside recorded interactions · App feature · Dark · 9:41 status bar · Text accessibility-large · /);
+  assert.match(plain.children[1].textContent, /App feature · Dark · \d/, 'A live status bar and the device text size are the default and go unmentioned');
   assert.equal(meta.children[0], ' · ');
   assert.equal(meta.children[1].textContent, '2 checks');
   assert.deepEqual(meta.children[1].children.map(item => item.textContent ?? item), [' · ', '1 failed']);

@@ -91,6 +91,10 @@ command = ["mise", "run", "app:run:worktree"]
 paths = ['^(App|Modules)/']
 # Simulator recordings switch to this appearance, dark or light, and restore the device afterwards.
 appearance = "dark"
+# "fixed" shows 9:41 with full signal and battery while recording; "live" leaves the status bar alone.
+status-bar = "live"
+# A simctl content size such as "large" or "accessibility-large" for recordings; "" keeps the device's own.
+text-size = ""
 
 # Run… on the review page builds and launches the app. destinations prints a JSON array of
 # {id, name, kind, detail}; command runs in the worktree with {destination} replaced by the chosen id.

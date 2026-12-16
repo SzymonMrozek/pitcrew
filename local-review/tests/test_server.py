@@ -1744,6 +1744,101 @@ class ReviewTests(unittest.TestCase):
                 review.start_demo_recording('Scenario', 'dark')
         self.assertEqual(device['set'], [], 'Runtimes without an appearance setting still record')
 
+    def test_fixed_status_bar_leaves_an_override_already_on_the_device_alone(self):
+        simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
+        device = self.fake_device()
+        self.fake_recording(simulator)
+        device['statusBar'] = ['Battery State: 2, Battery Level: 50, Not Charging: 0']
+        recording = self.review.start_demo_recording('Someone else\'s override', 'light', 'fixed')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        self.assertIsNone(recording['statusBar'])
+        demo = self.review.stop_demo_recording()
+        self.assertEqual((demo['statusBar'], device['changes']), (None, []), 'An existing override is neither replaced nor cleared')
+        device['statusBar'] = []
+        recording = self.review.start_demo_recording('No override yet', 'light', 'fixed')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        self.assertEqual(self.review.stop_demo_recording()['statusBar'], 'fixed')
+        self.assertEqual(device['changes'], [('override', *m.FIXED_STATUS_BAR), ('clear',)])
+        for listed, overridden in [('Current Status Bar Overrides:\n=============================\n', False),
+                                   ('Current Status Bar Overrides:\n=============================\nTime: 10:10\n', True),
+                                   ('', False)]:
+            with patch.object(m.Review, 'simctl', return_value=listed):
+                self.assertEqual(self.review.status_bar_overridden(simulator['id']), overridden, listed)
+
+    def fake_device(self, appearance='light', text_size='large'):
+        """Stands in for simctl ui appearance and content_size, and status_bar; records every change. text_size None has no content size."""
+        device = {'appearance': appearance, 'textSize': text_size, 'statusBar': [], 'changes': []}
+        def simctl(review, *args):
+            if args[0] == 'status_bar' and args[2] == 'list':
+                return 'Current Status Bar Overrides:\n=============================\n' + ''.join(line + '\n' for line in device['statusBar'])
+            if args[0] == 'status_bar':
+                device['changes'].append(args[2:])
+                device['statusBar'] = ['Time: 09:41'] if args[2] == 'override' else []
+                return ''
+            if args[0] != 'ui' or args[2] not in ('appearance', 'content_size'):
+                raise AssertionError(f'Unexpected simctl call {args}')
+            key = 'appearance' if args[2] == 'appearance' else 'textSize'
+            if device[key] is None:
+                raise ValueError('simctl failed: Unrecognized subcommand')
+            if len(args) == 4:
+                device['changes'].append(args[2:])
+                device[key] = args[3]
+            return device[key] + '\n'
+        stub = patch.object(m.Review, 'simctl', autospec=True, side_effect=simctl)
+        stub.start()
+        self.addCleanup(stub.stop)
+        return device
+
+    def test_recording_conditions_fix_the_status_bar_and_text_size_then_restore_them(self):
+        simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
+        self.assertEqual((self.review.config['demos']['status-bar'], self.review.config['demos']['text-size']), ('live', ''))
+        self.write('.config/local-review.toml', "[demos]\nstatus-bar = 'fixed'\ntext-size = 'accessibility-large'\n")
+        self.assertEqual(m.load_config(self.root)['demos']['text-size'], 'accessibility-large')
+        for invalid, message in [("[demos]\nstatus-bar = 'frozen'\n", 'fixed or live'), ("[demos]\ntext-size = 'huge'\n", 'text-size'),
+                                 ("[demos]\ntext-size = 3\n", 'text-size')]:
+            self.write('.config/local-review.toml', invalid)
+            with self.assertRaisesRegex(ValueError, message):
+                m.load_config(self.root)
+        self.write('.config/local-review.toml', '')
+        device = self.fake_device()
+        self.fake_recording(simulator)
+        recording = self.review.start_demo_recording('Default conditions', 'light')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        demo = self.review.stop_demo_recording()
+        self.assertEqual((demo['statusBar'], demo['textSize'], device['changes']), ('live', None, []), 'By default nothing on the device changes')
+        with patch.object(m.time, 'sleep') as sleep:
+            recording = self.review.start_demo_recording('Large text', 'light', 'fixed', 'accessibility-large')
+            self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+            self.assertIn(unittest.mock.call(.5), sleep.call_args_list, 'The app settles before the first frame')
+        self.assertEqual(device['changes'], [('override', *m.FIXED_STATUS_BAR), ('content_size', 'accessibility-large')])
+        self.assertEqual(m.FIXED_STATUS_BAR[:2], ('--time', '9:41'))
+        self.assertEqual({key: self.review.state()['demos']['recording'][key] for key in ('statusBar', 'textSize')},
+                         {'statusBar': 'fixed', 'textSize': 'accessibility-large'})
+        demo = m.Review(self.root, 'main').stop_demo_recording()
+        self.assertEqual((demo['statusBar'], demo['textSize'], demo['appearance']), ('fixed', 'accessibility-large', 'light'))
+        self.assertEqual(device['changes'][2:], [('clear',), ('content_size', 'large')], 'Stopping clears the override and restores the text size')
+        self.assertEqual(device['textSize'], 'large')
+        self.assertNotIn('statusBar', self.review.add_demo('From a file', self.write_movie('file.mov')), 'Attached movies have no known conditions')
+        device['changes'].clear()
+        with patch.object(m.subprocess, 'Popen', side_effect=OSError('recorder not started')):
+            with self.assertRaisesRegex(OSError, 'recorder not started'):
+                self.review.start_demo_recording('Scenario', 'dark', 'fixed', 'extra-small')
+        self.assertEqual(device['changes'], [('appearance', 'dark'), ('override', *m.FIXED_STATUS_BAR), ('content_size', 'extra-small'),
+                                             ('appearance', 'light'), ('clear',), ('content_size', 'large')], 'A failed start restores every condition')
+        device.update(textSize=None, changes=[])
+        recording = self.review.start_demo_recording('Old runtime', 'light', None, 'small')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        self.assertIsNone(recording['textSize'], 'Runtimes without a content size still record')
+        self.review.stop_demo_recording()
+        self.assertEqual(device['changes'], [])
+        for invalid in [('live', 'huge'), ('frozen', None)]:
+            with self.assertRaises(ValueError):
+                self.review.start_demo_recording('Scenario', 'dark', *invalid)
+        for flags in (['--status-bar', 'fixed'], ['--text-size', 'large'], ['--record-demo', 'x', '--text-size', 'huge']):
+            with patch.object(sys, 'argv', ['server.py', '--repo', str(self.root), *flags]), patch('sys.stderr', new=io.StringIO()):
+                with self.assertRaises(SystemExit, msg=flags):
+                    m.main()
+
     def serve(self, review=None):
         """A registry server on a free port for this test's review."""
         review = review or self.review

@@ -806,7 +806,27 @@ review --stop-demo
 has started. Pass `--appearance light` for a light scenario, or set
 `[demos] appearance = "light"` to change the default. Stopping the recording
 puts the simulator back in the appearance it had. `--stop-demo` interrupts it so it finishes
-the movie, checks the file has a complete movie header, and attaches it. Other
+the movie, checks the file has a complete movie header, and attaches it.
+
+Two more capture conditions keep recordings comparable:
+
+- `--status-bar fixed` overrides the status bar with 9:41, full Wi-Fi and
+  cellular signal and a full battery (`simctl status_bar override`), and
+  clears the override when the recording stops. A device that already has a
+  status bar override keeps it, untouched before and after, and the demo
+  records `statusBar` as null. `live`, the default, leaves it alone.
+- `--text-size SIZE` records at one of the content sizes `simctl ui
+  content_size` accepts: `extra-small`, `small`, `medium`, `large`,
+  `extra-large`, `extra-extra-large`, `extra-extra-extra-large` or an
+  `accessibility-` size from `medium` to `extra-extra-extra-large`. Stopping
+  puts the previous size back.
+
+`[demos] status-bar` and `[demos] text-size` set the defaults; an empty
+`text-size` leaves the device's own size. Like the appearance, a condition the
+runtime doesn't support is recorded as it is, and a failed start puts back
+every condition it changed. The **Demos** tab shows them beside the
+appearance, such as `Dark · 9:41 status bar · Text accessibility-large`, and the
+demo stores them as `statusBar` and `textSize` (null when untouched). Other
 commands:
 
 - `review --add-demo "<scenario>" --file /absolute/path/movie.mov` attaches a
@@ -876,7 +896,7 @@ The tool reads `.config/local-review.toml` from the repository root.
 | `[[modules]]` | none | JavaScript regexes with `name`, `group` and `target` named groups |
 | `[simulator]` | `.worktree-simulator/simulator.env` | Metadata file and the keys holding the UDID and name |
 | `[merge]` | `wt merge {target} --no-commit --no-rebase` | `command`, extra agent `instructions`, `pickup-timeout`, `[[merge.checks]]` (`paths`, `command`) and `[merge.batch]` (`max`, `command`, `env`) |
-| `[demos]` | dark, no paths | `paths` whose changes should come with a demo recording, and the recording `appearance` |
+| `[demos]` | dark, live status bar, no paths | `paths` whose changes should come with a demo recording, and the recording `appearance`, `status-bar` and `text-size` |
 | `[run]` | none | `destinations` and `command` for **Run…** |
 | `[module-graph]` | none | `manifests` path regexes and the `command` that prints the module graph for **Summary** |
 | `[agent-review]` | `opposite`, `REVIEW.md`, 5 | `reviewer` (`opposite`, `claude` or `codex`), review `instructions` path and the `nits` cap for `--agent-review` |

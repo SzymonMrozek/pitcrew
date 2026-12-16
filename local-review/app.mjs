@@ -1122,7 +1122,8 @@ function renderDemos() {
     const card = el('section', 'demo'), info = el('div', 'demo-info');
     const appearance = demo.appearance && demo.appearance[0].toUpperCase() + demo.appearance.slice(1);
     const title = el('strong', '', demo.title); title.dataset.content = `agent-demo:${demo.id}`;
-    const meta = el('small', '', [formatDuration(demo.durationSeconds), formatBytes(demo.bytes), demoInteraction(demo), demo.device, appearance, new Date(demo.recordedAt).toLocaleString()].filter(Boolean).join(' · '));
+    const statusBar = demo.statusBar === 'fixed' && '9:41 status bar', textSize = demo.textSize && `Text ${demo.textSize}`;
+    const meta = el('small', '', [formatDuration(demo.durationSeconds), formatBytes(demo.bytes), demoInteraction(demo), demo.device, appearance, statusBar, textSize, new Date(demo.recordedAt).toLocaleString()].filter(Boolean).join(' · '));
     const checks = demo.checks || [], player = demoPlayer(demo);
     info.append(title, meta);
     if (checks.length) {meta.append(' · ', demoCheckCount(checks)); info.append(demoChecks(checks, player));}

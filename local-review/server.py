@@ -50,6 +50,14 @@ DEMO_TYPES = ('.mov', '.mp4', '.m4v')
 MAX_DEMO = 4_000_000_000
 APPEARANCES = ('dark', 'light')
 DEMO_CHECK_RESULTS = ('pass', 'fail')
+# A fixed status bar keeps the clock, signal and battery from changing between recordings.
+STATUS_BARS = ('fixed', 'live')
+FIXED_STATUS_BAR = ('--time', '9:41', '--dataNetwork', 'wifi', '--wifiMode', 'active', '--wifiBars', '3', '--cellularMode', 'active',
+                    '--cellularBars', '4', '--operatorName', '', '--batteryState', 'charged', '--batteryLevel', '100')
+# The content sizes `simctl ui <device> content_size` accepts, smallest first.
+TEXT_SIZES = ('extra-small', 'small', 'medium', 'large', 'extra-large', 'extra-extra-large', 'extra-extra-extra-large',
+              'accessibility-medium', 'accessibility-large', 'accessibility-extra-large', 'accessibility-extra-extra-large',
+              'accessibility-extra-extra-extra-large')
 # QuickTime and MPEG-4 share a container. Browsers report no QuickTime support, so H.264 movies are served as MPEG-4.
 DEMO_MEDIA_TYPE = 'video/mp4'
 MAX_RUN_DESTINATIONS = 100
@@ -168,7 +176,9 @@ CONFIG = {
     },
     # Changes on these paths alter what people see in the app, so the review expects a demo recording.
     # Simulator recordings switch the device to this appearance, dark or light, and restore it afterwards.
-    'demos': {'paths': [], 'appearance': 'dark'},
+    # status-bar "fixed" shows 9:41, full signal and battery while recording; text-size sets a content size
+    # such as "accessibility-large" for the recording, and "" leaves the device's own.
+    'demos': {'paths': [], 'appearance': 'dark', 'status-bar': 'live', 'text-size': ''},
     # Run builds and launches the app from the review page. destinations prints a JSON array of
     # {id, name, kind, detail}; command runs in the worktree with {destination} replaced by the chosen id.
     'run': {'destinations': [], 'command': []},
@@ -258,6 +268,10 @@ def load_config(root, strict=None):
         re.compile(pattern)
     if config['demos']['appearance'] not in APPEARANCES:
         raise ValueError(f'[demos] appearance in {path} must be dark or light')
+    if config['demos']['status-bar'] not in STATUS_BARS:
+        raise ValueError(f'[demos] status-bar in {path} must be fixed or live')
+    if config['demos']['text-size'] not in ('', *TEXT_SIZES):
+        raise ValueError(f'[demos] text-size in {path} must be empty or one of {", ".join(TEXT_SIZES)}')
     run = config['run']
     for key in ('destinations', 'command'):
         if not isinstance(run[key], list) or not all(isinstance(arg, str) for arg in run[key]):
@@ -2328,6 +2342,8 @@ class Review:
                 'iteration': (recording or {}).get('iteration', pending),
                 'source': 'simulator' if recording else 'file', 'device': (recording or {}).get('device'),
                 'appearance': (recording or {}).get('appearance')}
+        if recording:
+            demo.update(statusBar=recording.get('statusBar'), textSize=recording.get('textSize'))
         if (recording or {}).get('checks'):
             demo['checks'] = recording['checks']
         self.edit_session(lambda session: session.setdefault('demos', []).append(demo))
@@ -2371,11 +2387,32 @@ class Review:
         current = self.simctl('ui', udid, 'appearance').strip()
         return current if current in APPEARANCES else None
 
-    def start_demo_recording(self, title, appearance=None):
+    def status_bar_overridden(self, udid):
+        """Whether the device's status bar already has an override; `simctl status_bar list` prints one line per overridden value."""
+        lines = [line.strip() for line in self.simctl('status_bar', udid, 'list').splitlines()]
+        return any(line and not line.startswith('Current Status Bar Overrides') and set(line) != {'='} for line in lines)
+
+    def simulator_text_size(self, udid, size=None):
+        """The device's content size, after setting it when size is given; None if the runtime has none."""
+        if size:
+            self.simctl('ui', udid, 'content_size', size)
+        try:
+            current = self.simctl('ui', udid, 'content_size').strip()
+        except ValueError:
+            return None
+        return current if current in TEXT_SIZES else None
+
+    def start_demo_recording(self, title, appearance=None, status_bar=None, text_size=None):
         title = self.validate_demo_title(title)
         appearance = appearance or self.config['demos']['appearance']
         if appearance not in APPEARANCES:
             raise ValueError('Record demos in dark or light appearance')
+        status_bar = status_bar or self.config['demos']['status-bar']
+        if status_bar not in STATUS_BARS:
+            raise ValueError('Record demos with a fixed or live status bar')
+        text_size = text_size or self.config['demos']['text-size'] or None
+        if text_size is not None and text_size not in TEXT_SIZES:
+            raise ValueError('Record demos in one of the text sizes ' + ', '.join(TEXT_SIZES))
         if sys.platform != 'darwin':
             raise ValueError('Simulator recording requires macOS. Attach a movie with --add-demo instead.')
         current = self.demo_recording()
@@ -2387,12 +2424,32 @@ class Review:
         previous = self.simulator_appearance(simulator['id'])
         if previous is None:
             appearance = None  # The runtime has no appearance setting; record it as it is.
-        elif previous != appearance:
-            if self.simulator_appearance(simulator['id'], appearance) != appearance:
-                raise ValueError(f'{simulator["name"]} cannot switch to {appearance} appearance')
-            time.sleep(.5)  # Lets the app finish its appearance transition before the first frame.
+        # What restore_device puts back, filled in before each change so a failed start undoes a partial one.
+        device_state = {'udid': simulator['id'], 'appearance': appearance, 'previousAppearance': previous}
         demo_id = secrets.token_hex(8)
         try:
+            settle = False
+            if previous is not None and previous != appearance:
+                if self.simulator_appearance(simulator['id'], appearance) != appearance:
+                    raise ValueError(f'{simulator["name"]} cannot switch to {appearance} appearance')
+                settle = True
+            if status_bar == 'fixed' and self.status_bar_overridden(simulator['id']):
+                status_bar = None  # Someone else's override stays, and stopping leaves it in place.
+            elif status_bar == 'fixed':
+                device_state['statusBar'] = 'fixed'
+                self.simctl('status_bar', simulator['id'], 'override', *FIXED_STATUS_BAR)
+                settle = True
+            if text_size:
+                previous_size = self.simulator_text_size(simulator['id'])
+                if previous_size is None:
+                    text_size = None  # The runtime has no content size setting; record it as it is.
+                elif previous_size != text_size:
+                    device_state.update(textSize=text_size, previousTextSize=previous_size)
+                    if self.simulator_text_size(simulator['id'], text_size) != text_size:
+                        raise ValueError(f'{simulator["name"]} cannot switch to text size {text_size}')
+                    settle = True
+            if settle:
+                time.sleep(.5)  # Lets the app finish its appearance, status bar and text size transitions before the first frame.
             directory = self.demo_directory()
             directory.mkdir(parents=True, exist_ok=True)
             path, log_path = directory / f'recording-{demo_id}.mov', directory / f'recording-{demo_id}.log'
@@ -2410,11 +2467,12 @@ class Review:
             recording = {'id': demo_id, 'title': title, 'pid': process.pid, 'path': str(path), 'log': str(log_path),
                          'device': simulator['name'], 'udid': simulator['id'],
                          'appearance': appearance, 'previousAppearance': previous,
+                         'statusBar': status_bar, 'textSize': text_size, 'previousTextSize': device_state.get('previousTextSize'),
                          'iteration': (self.session.get('pendingIteration') or {}).get('id'),
                          'startedAt': datetime.now(timezone.utc).isoformat()}
             write_json(directory / 'recording.json', recording)
         except BaseException:
-            self.restore_appearance({'udid': simulator['id'], 'appearance': appearance, 'previousAppearance': previous})
+            self.restore_device(device_state)
             self.demo_checks_path({'id': demo_id}).unlink(missing_ok=True)
             raise
         return recording
@@ -2488,7 +2546,7 @@ class Review:
                     raise ValueError('The simulator recorder is still writing the movie. Run the stop command again.')
                 time.sleep(.1)
         directory, path, log = self.demo_directory(), Path(recording['path']), Path(recording['log'])
-        self.restore_appearance(recording)
+        self.restore_device(recording)
         try:
             checks = self.collect_demo_checks(recording)
             if not path.is_file():
@@ -2498,12 +2556,20 @@ class Review:
             for leftover in (directory / 'recording.json', path, log, self.demo_checks_path(recording)):
                 leftover.unlink(missing_ok=True)
 
-    def restore_appearance(self, recording):
-        """Best effort: put the worktree simulator back in the appearance it had before recording."""
+    def restore_device(self, recording):
+        """Best effort: put the worktree simulator back in the appearance, status bar and text size it had before recording."""
+        udid, changes = recording.get('udid'), []
         previous = recording.get('previousAppearance')
-        if previous in APPEARANCES and previous != recording.get('appearance') and recording.get('udid'):
+        if previous in APPEARANCES and previous != recording.get('appearance'):
+            changes.append(('ui', udid, 'appearance', previous))
+        if recording.get('statusBar') == 'fixed':
+            changes.append(('status_bar', udid, 'clear'))
+        previous = recording.get('previousTextSize')
+        if previous in TEXT_SIZES and previous != recording.get('textSize'):
+            changes.append(('ui', udid, 'content_size', previous))
+        for change in changes if udid else []:
             try:
-                self.simctl('ui', recording['udid'], 'appearance', previous)
+                self.simctl(*change)
             except (ValueError, OSError, subprocess.SubprocessError):
                 pass
 
@@ -2521,7 +2587,7 @@ class Review:
         return {'items': [{**d, 'available': (self.demo_directory() / d['file']).is_file(), 'src': self.demo_source(d['id'])} for d in demos],
                 'total': len(self.saved_demos()), 'uiPaths': ui_paths,
                 'skipped': read_json(self.store / f'{self.session_id}.json', self.session).get('demoSkipped'),
-                'recording': {key: recording.get(key) for key in ('title', 'startedAt', 'device', 'appearance')} if recording and recording['running'] else None,
+                'recording': {key: recording.get(key) for key in ('title', 'startedAt', 'device', 'appearance', 'statusBar', 'textSize')} if recording and recording['running'] else None,
                 'canOpen': sys.platform == 'darwin'}
 
     def demo_key(self, demo_id):
@@ -4636,6 +4702,9 @@ def main():
                         help='With --finish-iteration: the next approval lands the branch as its own series of commits instead of one squashed commit')
     parser.add_argument('--file', type=Path, help='Movie for --add-demo')
     parser.add_argument('--appearance', choices=APPEARANCES, help='Appearance for --record-demo (default: [demos] appearance, dark)')
+    parser.add_argument('--status-bar', choices=STATUS_BARS, help='Status bar for --record-demo: fixed shows 9:41 with full signal and battery (default: [demos] status-bar, live)')
+    parser.add_argument('--text-size', choices=TEXT_SIZES, metavar='SIZE',
+                        help='Content size for --record-demo, such as large or accessibility-large (default: [demos] text-size, the device\'s own)')
     parser.add_argument('--result', choices=DEMO_CHECK_RESULTS, help='Whether the --demo-check passed or failed')
     parser.add_argument('--detail', help='What --demo-check saw, such as the failure (at most 2000 characters)')
     args = parser.parse_args()
@@ -4645,6 +4714,8 @@ def main():
         parser.error('Use a local branch name for --base')
     if args.appearance and not args.record_demo:
         parser.error('--appearance applies to --record-demo')
+    if (args.status_bar or args.text_size) and not args.record_demo:
+        parser.error('--status-bar and --text-size apply to --record-demo')
     if args.demo_check is not None and not args.result:
         parser.error('--demo-check needs --result pass or fail')
     if (args.result or args.detail is not None) and args.demo_check is None:
@@ -4718,8 +4789,12 @@ def main():
             return
         if args.record_demo or args.stop_demo or args.add_demo or args.remove_demo or args.skip_demo or args.demos:
             if args.record_demo:
-                recording = review.start_demo_recording(args.record_demo, args.appearance)
-                print(f'Recording "{recording["title"]}" on {recording["device"]} in {recording["appearance"]} appearance. Run the scenario, then stop with: {launcher(config)} --base {args.base} --stop-demo')
+                recording = review.start_demo_recording(args.record_demo, args.appearance, args.status_bar, args.text_size)
+                conditions = ''.join([', with a fixed status bar' if recording['statusBar'] == 'fixed' else
+                                      ', keeping the status bar override already on the device' if recording['statusBar'] is None else '',
+                                      f', text size {recording["textSize"]}' if recording['textSize'] else ''])
+                print(f'Recording "{recording["title"]}" on {recording["device"]} in {recording["appearance"]} appearance{conditions}. '
+                      f'Run the scenario, then stop with: {launcher(config)} --base {args.base} --stop-demo')
             elif args.stop_demo or args.add_demo:
                 if args.add_demo and not args.file:
                     parser.error('--add-demo needs --file PATH')
