@@ -826,8 +826,23 @@ Two more capture conditions keep recordings comparable:
 runtime doesn't support is recorded as it is, and a failed start puts back
 every condition it changed. The **Demos** tab shows them beside the
 appearance, such as `Dark · 9:41 status bar · Text accessibility-large`, and the
-demo stores them as `statusBar` and `textSize` (null when untouched). Other
-commands:
+demo stores them as `statusBar` and `textSize` (null when untouched).
+
+Set `[demos] verify` to check the build before every recording, so a demo
+never shows a stale or broken app. It's a command list, run in the worktree
+root with `{udid}` replaced by the simulator's UDID, right after the
+simulator is found booted and before any condition changes:
+
+```toml
+[demos]
+verify = ["scripts/verify-app.sh", "{udid}"]
+```
+
+A non-zero exit, or no exit within 180 seconds, refuses the recording with
+the end of the command's output. On success, the last non-empty line it
+prints, up to 300 characters, is stored on the demo as `verified`, such as
+`MyApp 1.4 (212) installed from this worktree, launched in 0.9 s`, and the
+**Demos** tab shows it with a check mark. Other commands:
 
 - `review --add-demo "<scenario>" --file /absolute/path/movie.mov` attaches a
   `.mov`, `.mp4` or `.m4v` recorded another way.
@@ -896,7 +911,7 @@ The tool reads `.config/local-review.toml` from the repository root.
 | `[[modules]]` | none | JavaScript regexes with `name`, `group` and `target` named groups |
 | `[simulator]` | `.worktree-simulator/simulator.env` | Metadata file and the keys holding the UDID and name |
 | `[merge]` | `wt merge {target} --no-commit --no-rebase` | `command`, extra agent `instructions`, `pickup-timeout`, `[[merge.checks]]` (`paths`, `command`) and `[merge.batch]` (`max`, `command`, `env`) |
-| `[demos]` | dark, live status bar, no paths | `paths` whose changes should come with a demo recording, and the recording `appearance`, `status-bar` and `text-size` |
+| `[demos]` | dark, live status bar, no paths | `paths` whose changes should come with a demo recording, the recording `appearance`, `status-bar` and `text-size`, and the `verify` command run before each recording |
 | `[run]` | none | `destinations` and `command` for **Run…** |
 | `[module-graph]` | none | `manifests` path regexes and the `command` that prints the module graph for **Summary** |
 | `[agent-review]` | `opposite`, `REVIEW.md`, 5 | `reviewer` (`opposite`, `claude` or `codex`), review `instructions` path and the `nits` cap for `--agent-review` |

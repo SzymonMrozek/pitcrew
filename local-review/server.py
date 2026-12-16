@@ -54,6 +54,8 @@ DEMO_CHECK_RESULTS = ('pass', 'fail')
 STATUS_BARS = ('fixed', 'live')
 FIXED_STATUS_BAR = ('--time', '9:41', '--dataNetwork', 'wifi', '--wifiMode', 'active', '--wifiBars', '3', '--cellularMode', 'active',
                     '--cellularBars', '4', '--operatorName', '', '--batteryState', 'charged', '--batteryLevel', '100')
+# Seconds [demos] verify may take before the recording is refused.
+DEMO_VERIFY_TIMEOUT = 180
 # The content sizes `simctl ui <device> content_size` accepts, smallest first.
 TEXT_SIZES = ('extra-small', 'small', 'medium', 'large', 'extra-large', 'extra-extra-large', 'extra-extra-extra-large',
               'accessibility-medium', 'accessibility-large', 'accessibility-extra-large', 'accessibility-extra-extra-large',
@@ -178,7 +180,9 @@ CONFIG = {
     # Simulator recordings switch the device to this appearance, dark or light, and restore it afterwards.
     # status-bar "fixed" shows 9:41, full signal and battery while recording; text-size sets a content size
     # such as "accessibility-large" for the recording, and "" leaves the device's own.
-    'demos': {'paths': [], 'appearance': 'dark', 'status-bar': 'live', 'text-size': ''},
+    # verify runs in the worktree before each recording, with {udid} replaced by the simulator's; a non-zero exit
+    # refuses the recording, and the last line it prints describes what it verified.
+    'demos': {'paths': [], 'appearance': 'dark', 'status-bar': 'live', 'text-size': '', 'verify': []},
     # Run builds and launches the app from the review page. destinations prints a JSON array of
     # {id, name, kind, detail}; command runs in the worktree with {destination} replaced by the chosen id.
     'run': {'destinations': [], 'command': []},
@@ -272,6 +276,8 @@ def load_config(root, strict=None):
         raise ValueError(f'[demos] status-bar in {path} must be fixed or live')
     if config['demos']['text-size'] not in ('', *TEXT_SIZES):
         raise ValueError(f'[demos] text-size in {path} must be empty or one of {", ".join(TEXT_SIZES)}')
+    if not isinstance(config['demos']['verify'], list) or not all(isinstance(arg, str) for arg in config['demos']['verify']):
+        raise ValueError(f'[demos] verify in {path} must be a list of strings')
     run = config['run']
     for key in ('destinations', 'command'):
         if not isinstance(run[key], list) or not all(isinstance(arg, str) for arg in run[key]):
@@ -2344,6 +2350,8 @@ class Review:
                 'appearance': (recording or {}).get('appearance')}
         if recording:
             demo.update(statusBar=recording.get('statusBar'), textSize=recording.get('textSize'))
+            if recording.get('verified'):
+                demo['verified'] = recording['verified']
         if (recording or {}).get('checks'):
             demo['checks'] = recording['checks']
         self.edit_session(lambda session: session.setdefault('demos', []).append(demo))
@@ -2402,6 +2410,31 @@ class Review:
             return None
         return current if current in TEXT_SIZES else None
 
+    def verify_demo_app(self, simulator):
+        """Run [demos] verify for the simulator; what its last line says it verified, or why the recording can't start."""
+        command = [arg.replace('{udid}', simulator['id']) for arg in self.config['demos']['verify']]
+        refused = f'The app on {simulator["name"]} did not pass [demos] verify: '
+        try:
+            # Its own process group, so a timeout also stops the tools it started and nothing holds the output open.
+            process = subprocess.Popen(command, cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                       text=True, errors='replace', start_new_session=True)
+        except OSError as error:
+            raise ValueError(refused + str(error))
+        try:
+            stdout, stderr = process.communicate(timeout=DEMO_VERIFY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            stdout, stderr = process.communicate()
+            raise ValueError(refused + (f'timed out after {DEMO_VERIFY_TIMEOUT} s\n' + stdout + stderr).strip()[-2000:])
+        except BaseException:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise
+        if process.returncode:
+            raise ValueError(refused + ((stdout + stderr).strip()[-2000:] or f'exit status {process.returncode}'))
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        return lines[-1][:300] if lines else 'Passed [demos] verify'
+
     def start_demo_recording(self, title, appearance=None, status_bar=None, text_size=None):
         title = self.validate_demo_title(title)
         appearance = appearance or self.config['demos']['appearance']
@@ -2421,6 +2454,7 @@ class Review:
         simulator, device = self.simulator_device()
         if device.get('state') != 'Booted':
             raise ValueError(f'{simulator["name"]} is not booted. Launch the app on it before recording.')
+        verified = self.verify_demo_app(simulator) if self.config['demos']['verify'] else None
         previous = self.simulator_appearance(simulator['id'])
         if previous is None:
             appearance = None  # The runtime has no appearance setting; record it as it is.
@@ -2467,7 +2501,7 @@ class Review:
             recording = {'id': demo_id, 'title': title, 'pid': process.pid, 'path': str(path), 'log': str(log_path),
                          'device': simulator['name'], 'udid': simulator['id'],
                          'appearance': appearance, 'previousAppearance': previous,
-                         'statusBar': status_bar, 'textSize': text_size, 'previousTextSize': device_state.get('previousTextSize'),
+                         'statusBar': status_bar, 'textSize': text_size, 'previousTextSize': device_state.get('previousTextSize'), 'verified': verified,
                          'iteration': (self.session.get('pendingIteration') or {}).get('id'),
                          'startedAt': datetime.now(timezone.utc).isoformat()}
             write_json(directory / 'recording.json', recording)
@@ -2587,7 +2621,7 @@ class Review:
         return {'items': [{**d, 'available': (self.demo_directory() / d['file']).is_file(), 'src': self.demo_source(d['id'])} for d in demos],
                 'total': len(self.saved_demos()), 'uiPaths': ui_paths,
                 'skipped': read_json(self.store / f'{self.session_id}.json', self.session).get('demoSkipped'),
-                'recording': {key: recording.get(key) for key in ('title', 'startedAt', 'device', 'appearance', 'statusBar', 'textSize')} if recording and recording['running'] else None,
+                'recording': {key: recording.get(key) for key in ('title', 'startedAt', 'device', 'appearance', 'statusBar', 'textSize', 'verified')} if recording and recording['running'] else None,
                 'canOpen': sys.platform == 'darwin'}
 
     def demo_key(self, demo_id):
@@ -4793,6 +4827,8 @@ def main():
                 conditions = ''.join([', with a fixed status bar' if recording['statusBar'] == 'fixed' else
                                       ', keeping the status bar override already on the device' if recording['statusBar'] is None else '',
                                       f', text size {recording["textSize"]}' if recording['textSize'] else ''])
+                if recording['verified']:
+                    print(f'[demos] verify passed: {recording["verified"]}')
                 print(f'Recording "{recording["title"]}" on {recording["device"]} in {recording["appearance"]} appearance{conditions}. '
                       f'Run the scenario, then stop with: {launcher(config)} --base {args.base} --stop-demo')
             elif args.stop_demo or args.add_demo:

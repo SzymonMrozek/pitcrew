@@ -1126,6 +1126,7 @@ function renderDemos() {
     const meta = el('small', '', [formatDuration(demo.durationSeconds), formatBytes(demo.bytes), demoInteraction(demo), demo.device, appearance, statusBar, textSize, new Date(demo.recordedAt).toLocaleString()].filter(Boolean).join(' · '));
     const checks = demo.checks || [], player = demoPlayer(demo);
     info.append(title, meta);
+    if (demo.verified) {const verified = el('small', 'demo-verified', demo.verified); verified.title = 'What [demos] verify checked before recording'; info.append(verified);}
     if (checks.length) {meta.append(' · ', demoCheckCount(checks)); info.append(demoChecks(checks, player));}
     const quickTime = button('Open in QuickTime Player', () => openDemos([demo.id]), 'quicktime');
     quickTime.disabled = !demos.canOpen || !demo.available;

@@ -677,7 +677,7 @@ test('demos tab plays recordings inline, keeps QuickTime as an option and flags 
   assert.notEqual(main.children.at(-1).children[0].children[0], player[0], 'Players of removed demos are released');
 });
 
-test('demo checks list in time order, count failures and seek their player; the meta line names capture conditions', () => {
+test('demo checks list in time order, count failures and seek their player; the meta names capture conditions and verification', () => {
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
   const demos = source.slice(source.indexOf('// Changed UI paths with neither'), source.indexOf('function renderJob('));
   const node = (tag, className = '', text) => ({tag, tagName: tag.toUpperCase(), className, textContent: text, disabled: false, children: [], dataset: {}, append(...items) {this.children.push(...items);}, replaceChildren(...items) {this.children = items;}});
@@ -690,7 +690,7 @@ test('demo checks list in time order, count failures and seek their player; the 
   vm.runInContext(demos, context);
   const demo = (id, extra) => ({id, iteration: null, available: true, src: `/demo?id=${id}`, title: `Demo ${id}`, durationSeconds: 20, bytes: 2_000_000, device: 'App feature', appearance: 'dark', recordedAt: '2026-10-20T10:00:00Z', ...extra});
   const checks = [{at: 12.6, text: 'Error banner shows', result: 'fail', detail: 'The banner stayed hidden'}, {at: 6.4, text: 'Total shows $12', result: 'pass'}];
-  context.state.demos.items = [demo('a', {checks, statusBar: 'fixed', textSize: 'accessibility-large'}), demo('b', {statusBar: 'live', textSize: null}), demo('c', {available: false, checks: [{at: 1, text: 'Opens', result: 'pass'}]})];
+  context.state.demos.items = [demo('a', {checks, statusBar: 'fixed', textSize: 'accessibility-large', verified: 'App 1.2 (45) installed'}), demo('b', {statusBar: 'live', textSize: null}), demo('c', {available: false, checks: [{at: 1, text: 'Opens', result: 'pass'}]})];
   context.renderDemos();
   const cards = main.children.at(-1).children, [first, plain, missing] = cards.map(card => card.children[1]);
   const meta = first.children[1];
@@ -704,7 +704,9 @@ test('demo checks list in time order, count failures and seek their player; the 
   assert.equal(missing.children[1].children[1].children.length, 0);
   assert.equal(plain.children.length, 2, 'A demo without checks shows no list');
   assert.equal(plain.children[1].children.length, 0);
-  const rows = first.children[2].children;
+  assert.deepEqual([first.children[2].className, first.children[2].textContent], ['demo-verified', 'App 1.2 (45) installed']);
+  assert.equal(missing.children[2].className, 'demo-checks', 'Unverified demos show no verification line');
+  const rows = first.children[3].children;
   assert.deepEqual(rows.map(row => [row.className, row.children[0].textContent, row.children[1].children[0].textContent, row.children[1].children[1]?.textContent, row.children[2].textContent]),
     [['demo-check pass', '✓', 'Total shows $12', undefined, '0:06'], ['demo-check fail', '✕', 'Error banner shows', 'The banner stayed hidden', '0:13']]);
   rows[1].children[2].action();

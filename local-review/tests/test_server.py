@@ -1839,6 +1839,61 @@ class ReviewTests(unittest.TestCase):
                 with self.assertRaises(SystemExit, msg=flags):
                     m.main()
 
+    def test_demo_verify_runs_before_recording_and_refuses_an_app_that_fails_it(self):
+        simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
+        script = self.homes / 'verify.py'
+        script.write_text('import os, sys, time\n'
+                          'open(os.environ["VERIFY_SEEN"], "w").write(os.getcwd() + " " + sys.argv[1])\n'
+                          'mode = sys.argv[2]\n'
+                          'print("Build 1.2 (45)")\n'
+                          'if mode == "pass": print("App 1.2 (45) installed, launched in 0.8 s  \\n\\n")\n'
+                          'if mode == "long": print("x" * 400)\n'
+                          'if mode == "fail": print("log: " + "y" * 3000); sys.stderr.write("Not installed\\n"); sys.exit(3)\n'
+                          'if mode == "hang": sys.stdout.flush(); time.sleep(60)\n')
+        seen = self.homes / 'verify-seen'
+        configure = lambda mode: self.write('.config/local-review.toml', f"[demos]\nverify = [{json.dumps(sys.executable)}, {json.dumps(str(script))}, '{{udid}}', '{mode}']\n")
+        self.write('.config/local-review.toml', "[demos]\nverify = 'make verify'\n")
+        with self.assertRaisesRegex(ValueError, 'verify .* must be a list of strings'):
+            m.load_config(self.root)
+        device = self.fake_device()
+        self.fake_recording(simulator)
+        with patch.dict(os.environ, {'VERIFY_SEEN': str(seen)}):
+            configure('pass')
+            recording = m.Review(self.root, 'main').start_demo_recording('Verified', 'dark')
+            self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+            self.assertEqual(seen.read_text(), f'{self.root.resolve()} {simulator["id"]}', 'It runs in the worktree with the simulator UDID')
+            self.assertEqual(self.review.state()['demos']['recording']['verified'], 'App 1.2 (45) installed, launched in 0.8 s')
+            demo = self.review.stop_demo_recording()
+            self.assertEqual(demo['verified'], 'App 1.2 (45) installed, launched in 0.8 s', 'The last non-empty line describes the check')
+            configure('long')
+            recording = m.Review(self.root, 'main').start_demo_recording('Long line', 'light')
+            self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+            self.assertEqual(self.review.stop_demo_recording()['verified'], 'x' * 300)
+            device['changes'].clear()
+            configure('fail')
+            with self.assertRaises(ValueError) as refused:
+                m.Review(self.root, 'main').start_demo_recording('Broken build', 'dark')
+            message = str(refused.exception)
+            self.assertTrue(message.startswith('The app on App feature did not pass [demos] verify: '), message)
+            self.assertTrue(message.endswith('y' * 100 + '\nNot installed'), message[-200:])
+            self.assertLess(len(message), 2100)
+            configure('hang')
+            with patch.object(m, 'DEMO_VERIFY_TIMEOUT', 1):
+                started = time.monotonic()
+                with self.assertRaisesRegex(ValueError, r'did not pass \[demos\] verify: timed out after 1 s\nBuild 1\.2'):
+                    m.Review(self.root, 'main').start_demo_recording('Hanging check', 'dark')
+                self.assertLess(time.monotonic() - started, 20)
+            self.write('.config/local-review.toml', f"[demos]\nverify = ['/nonexistent/verify-app']\n")
+            with self.assertRaisesRegex(ValueError, 'did not pass \\[demos\\] verify: .*nonexistent'):
+                m.Review(self.root, 'main').start_demo_recording('Missing tool', 'dark')
+        self.assertEqual(device['changes'], [], 'A refused recording changes nothing on the device')
+        self.assertFalse((self.review.store / 'demos' / self.review.session_id / 'recording.json').exists())
+        self.assertNotIn('verified', self.review.add_demo('From a file', self.write_movie('file.mov')))
+        self.write('.config/local-review.toml', '')
+        recording = m.Review(self.root, 'main').start_demo_recording('Unverified', 'dark')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        self.assertNotIn('verified', self.review.stop_demo_recording(), 'Without [demos] verify nothing runs or is stored')
+
     def serve(self, review=None):
         """A registry server on a free port for this test's review."""
         review = review or self.review
