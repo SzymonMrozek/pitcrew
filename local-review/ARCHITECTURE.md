@@ -239,6 +239,8 @@ Each of these cost real debugging time.
   IDs, keyed by the token; the token itself never enters a URL. The movie
   endpoint must answer byte ranges: Safari won't play a video without them,
   and no browser can seek.
+  A demo's app log opens in a new tab, which can't send the header either,
+  so its URL carries the same per-demo key.
 - **A run outlives the server that started it.** A build runs in its own process
   group, so a restarted server can't learn its exit status. The page reports
   it as ended with an unknown result instead of guessing.

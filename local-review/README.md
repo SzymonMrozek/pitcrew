@@ -806,8 +806,56 @@ review --stop-demo
 has started. Pass `--appearance light` for a light scenario, or set
 `[demos] appearance = "light"` to change the default. Stopping the recording
 puts the simulator back in the appearance it had. `--stop-demo` interrupts it so it finishes
-the movie, checks the file has a complete movie header, and attaches it. Other
-commands:
+the movie, checks the file has a complete movie header, and attaches it.
+
+Two more capture conditions keep recordings comparable:
+
+- `--status-bar fixed` overrides the status bar with 9:41, full Wi-Fi and
+  cellular signal and a full battery (`simctl status_bar override`), and
+  clears the override when the recording stops. A device that already has a
+  status bar override keeps it, untouched before and after, and the demo
+  records `statusBar` as null. `live`, the default, leaves it alone.
+- `--text-size SIZE` records at one of the content sizes `simctl ui
+  content_size` accepts: `extra-small`, `small`, `medium`, `large`,
+  `extra-large`, `extra-extra-large`, `extra-extra-extra-large` or an
+  `accessibility-` size from `medium` to `extra-extra-extra-large`. Stopping
+  puts the previous size back.
+
+`[demos] status-bar` and `[demos] text-size` set the defaults; an empty
+`text-size` leaves the device's own size. Like the appearance, a condition the
+runtime doesn't support is recorded as it is, and a failed start puts back
+every condition it changed. The **Demos** tab shows them beside the
+appearance, such as `Dark · 9:41 status bar · Text accessibility-large`, and the
+demo stores them as `statusBar` and `textSize` (null when untouched).
+
+Set `[demos] verify` to check the build before every recording, so a demo
+never shows a stale or broken app. It's a command list, run in the worktree
+root with `{udid}` replaced by the simulator's UDID, right after the
+simulator is found booted and before any condition changes:
+
+```toml
+[demos]
+verify = ["scripts/verify-app.sh", "{udid}"]
+```
+
+A non-zero exit, or no exit within 180 seconds, refuses the recording with
+the end of the command's output. On success, the last non-empty line it
+prints, up to 300 characters, is stored on the demo as `verified`, such as
+`MyApp 1.4 (212) installed from this worktree, launched in 0.9 s`, and the
+**Demos** tab shows it with a check mark.
+
+Set `[demos] log` to a unified logging predicate, such as
+`subsystem == "com.example.myapp"`, to keep the app's log with each recording.
+`--stop-demo` reads the simulator's matching log from the second the recording
+started to the second it was stopped, before the device is restored
+(`simctl spawn <udid> log show --style compact --info --start ... --end ... --predicate ...`,
+for at most 60 seconds), and saves it next to the movie as `<demo id>.log`. A log
+over 5 MB keeps its end, and its first line says so. A log that can't be read
+never costs the movie: the demo is attached with a `logError` instead. The
+demo records `log` as `{"file", "bytes", "lines"}`; `--demos` adds its
+absolute `path`, and the **Demos** tab links **App log (N lines)**, which opens
+it as plain text in a new tab. `--remove-demo` deletes it with the movie.
+Other commands:
 
 - `review --add-demo "<scenario>" --file /absolute/path/movie.mov` attaches a
   `.mov`, `.mp4` or `.m4v` recorded another way.
@@ -815,6 +863,25 @@ commands:
   them as JSON.
 - `review --skip-demo "<reason>"` records why changes on UI paths need no demo,
   such as a refactor with no visible effect. The page shows the reason.
+
+While a recording runs, the agent or its UI driver notes what it verified at
+that second:
+
+```bash
+review --demo-check "Cart shows 3 items" --result pass
+review --demo-check "Error banner appears" --result fail --detail "Banner stayed hidden after 5 s"
+```
+
+`--result` is `pass` or `fail`; the text takes 1–300 characters on one line
+and `--detail` at most 2000. A check is stored with the seconds since the
+recording started, and prints `{"attached": true, "demo": "<title>", "at": 6.4}`.
+With nothing recording it prints `{"attached": false}` and still succeeds, so
+drivers can call it unconditionally. `--stop-demo` attaches the checks to the
+demo as `checks`, in time order, and `--demos` lists them. The **Demos** tab
+lists each demo's checks under it with a pass or fail mark and a timestamp that
+plays the recording from that second, and counts them, with failures, beside
+its length. `--finish-iteration` reminds the agent of demos with failed checks;
+like the other demo reminders, it never blocks a merge.
 
 A demo belongs to the interaction that was in progress when it was recorded.
 **Full diff** lists every demo, and an interaction or **This thread** lists the
@@ -857,7 +924,7 @@ The tool reads `.config/local-review.toml` from the repository root.
 | `[[modules]]` | none | JavaScript regexes with `name`, `group` and `target` named groups |
 | `[simulator]` | `.worktree-simulator/simulator.env` | Metadata file and the keys holding the UDID and name |
 | `[merge]` | `wt merge {target} --no-commit --no-rebase` | `command`, extra agent `instructions`, `pickup-timeout`, `[[merge.checks]]` (`paths`, `command`) and `[merge.batch]` (`max`, `command`, `env`) |
-| `[demos]` | dark, no paths | `paths` whose changes should come with a demo recording, and the recording `appearance` |
+| `[demos]` | dark, live status bar, no paths | `paths` whose changes should come with a demo recording, the recording `appearance`, `status-bar` and `text-size`, the `verify` command run before each recording and the app `log` predicate |
 | `[run]` | none | `destinations` and `command` for **Run…** |
 | `[module-graph]` | none | `manifests` path regexes and the `command` that prints the module graph for **Summary** |
 | `[agent-review]` | `opposite`, `REVIEW.md`, 5 | `reviewer` (`opposite`, `claude` or `codex`), review `instructions` path and the `nits` cap for `--agent-review` |
@@ -878,7 +945,7 @@ name `127.0.0.1` or, once [configured](#overview-and-phone-access), the
 remote host over HTTPS. It authenticates with a token kept in the URL fragment,
 sent as a header. A video
 element can't send that header, so each demo's URL carries its own key, derived
-from the token, that only plays that movie. Code and
+from the token, that only plays that movie and opens its app log. Code and
 comments are rendered as text. Anyone with a review URL can use that review,
 so keep it local.
 

@@ -20,6 +20,7 @@ import unittest
 import urllib.request
 import urllib.error
 from contextlib import redirect_stderr
+from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
 TOOL = Path(__file__).resolve().parent.parent
@@ -1646,6 +1647,75 @@ class ReviewTests(unittest.TestCase):
         self.assertFalse((directory / 'recording.json').exists())
         self.assertEqual([d['title'] for d in self.review.saved_demos()], ['Open the screen'])
 
+    def fake_recording(self, simulator, state='Booted'):
+        """Patches simctl recordVideo with FAKE_RECORDER on a device in state; other simctl calls go to the test's own stub."""
+        real_popen = subprocess.Popen
+        def recorder(args, **options):
+            if args[0] != 'xcrun':
+                return real_popen(args, **options)
+            return real_popen([sys.executable, '-c', FAKE_RECORDER, *args[1:]], **options)
+        for stub in (patch.object(m.sys, 'platform', 'darwin'), patch.object(m.subprocess, 'Popen', side_effect=recorder),
+                     patch.object(m.Review, 'simulator_device', return_value=(simulator, {'state': state}))):
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def test_demo_checks_attach_to_the_running_recording_in_time_order(self):
+        simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
+        directory = self.review.store / 'demos' / self.review.session_id
+        self.assertEqual(self.review.add_demo_check('Nothing is recording', 'pass'), {'attached': False}, 'Drivers check unconditionally')
+        for text, result, detail in [('', 'pass', None), ('Two\nlines', 'pass', None), ('x' * 301, 'pass', None),
+                                     ('Valid', 'skipped', None), ('Valid', 'fail', 'x' * 2001)]:
+            with self.assertRaises(ValueError, msg=text[:20]):
+                self.review.add_demo_check(text, result, detail)
+        self.fake_appearance('dark')
+        self.fake_recording(simulator)
+        recording = self.review.start_demo_recording('Reorder')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        started = datetime.fromisoformat(recording['startedAt'])
+        m.write_json(directory / 'recording.json', {**recording, 'startedAt': (started - timedelta(seconds=6.4)).isoformat()})
+        attached = self.review.add_demo_check('  Total shows $12  ', 'pass', '  ')
+        self.assertEqual((attached['attached'], attached['demo']), (True, 'Reorder'))
+        self.assertTrue(6.4 <= attached['at'] < 9, attached)
+        m.write_json(directory / 'recording.json', {**recording, 'startedAt': (started - timedelta(seconds=2)).isoformat()})
+        threads = [threading.Thread(target=self.review.add_demo_check, args=(f'Row {index} appears', 'fail' if index % 3 == 0 else 'pass'),
+                                    kwargs={'detail': f'Row {index} missing' if index % 3 == 0 else None}) for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        demo = m.Review(self.root, 'main').stop_demo_recording()
+        checks = demo['checks']
+        self.assertEqual(len(checks), 9, 'Concurrent checks never drop one')
+        self.assertEqual(checks[-1], {'at': attached['at'], 'text': 'Total shows $12', 'result': 'pass'}, 'Checks sort by time; a blank detail is dropped')
+        self.assertEqual(sorted(c['text'] for c in checks[:-1]), [f'Row {index} appears' for index in range(8)])
+        self.assertEqual({c['text']: c.get('detail') for c in checks if c['result'] == 'fail'},
+                         {'Row 0 appears': 'Row 0 missing', 'Row 3 appears': 'Row 3 missing', 'Row 6 appears': 'Row 6 missing'})
+        self.assertEqual(self.review.state()['demos']['items'][0]['checks'], checks)
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), [demo['file']], 'The checks file is cleaned up with the recorder files')
+        self.assertEqual(self.review.add_demo_check('Too late', 'pass'), {'attached': False})
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), [demo['file']], 'A late check leaves nothing behind')
+        self.assertRegex(self.review.demo_reminder(), r'^1 demo has failed checks: "Reorder" \(3 failed\)\. ')
+        plain = self.review.add_demo('Empty state', self.write_movie('empty.mov'))
+        self.assertNotIn('checks', plain, 'Demos without checks keep their earlier shape')
+        # An interrupted recording discards its checks with its other files.
+        m.write_json(directory / 'recording.json', {'id': 'f' * 16, 'title': 'Lost', 'pid': os.getpid(), 'path': str(directory / 'recording-lost.mov'),
+                                                    'log': str(directory / 'recording-lost.log'), 'iteration': None})
+        (directory / f'recording-{"f" * 16}.checks.jsonl').write_text('{"at": 1, "text": "x", "result": "pass"}\n')
+        with self.assertRaisesRegex(ValueError, 'without a movie'):
+            self.review.stop_demo_recording()
+        self.assertFalse((directory / f'recording-{"f" * 16}.checks.jsonl').exists())
+
+    def test_demo_check_cli_requires_a_result_and_reports_when_nothing_records(self):
+        argv = ['server.py', '--repo', str(self.root), '--demo-check', 'Total shows', '--result', 'pass', '--detail', 'Seen']
+        with patch.object(sys, 'argv', argv), patch('sys.stdout', new=io.StringIO()) as output:
+            m.main()
+        self.assertEqual(json.loads(output.getvalue()), {'attached': False})
+        for invalid in (['--demo-check', 'Total shows'], ['--result', 'pass'], ['--stop-demo', '--detail', 'x'],
+                        ['--demo-check', 'x', '--result', 'maybe'], ['--demo-check', '', '--result', 'pass']):
+            with patch.object(sys, 'argv', ['server.py', '--repo', str(self.root), *invalid]), patch('sys.stderr', new=io.StringIO()):
+                with self.assertRaises(SystemExit, msg=invalid):
+                    m.main()
+
     def test_recording_appearance_follows_the_flag_then_config_and_rejects_others(self):
         simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
         self.assertEqual(self.review.config['demos']['appearance'], 'dark')
@@ -1673,6 +1743,156 @@ class ReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, 'recorder not started'):
                 review.start_demo_recording('Scenario', 'dark')
         self.assertEqual(device['set'], [], 'Runtimes without an appearance setting still record')
+
+    def test_fixed_status_bar_leaves_an_override_already_on_the_device_alone(self):
+        simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
+        device = self.fake_device()
+        self.fake_recording(simulator)
+        device['statusBar'] = ['Battery State: 2, Battery Level: 50, Not Charging: 0']
+        recording = self.review.start_demo_recording('Someone else\'s override', 'light', 'fixed')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        self.assertIsNone(recording['statusBar'])
+        demo = self.review.stop_demo_recording()
+        self.assertEqual((demo['statusBar'], device['changes']), (None, []), 'An existing override is neither replaced nor cleared')
+        device['statusBar'] = []
+        recording = self.review.start_demo_recording('No override yet', 'light', 'fixed')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        self.assertEqual(self.review.stop_demo_recording()['statusBar'], 'fixed')
+        self.assertEqual(device['changes'], [('override', *m.FIXED_STATUS_BAR), ('clear',)])
+        for listed, overridden in [('Current Status Bar Overrides:\n=============================\n', False),
+                                   ('Current Status Bar Overrides:\n=============================\nTime: 10:10\n', True),
+                                   ('', False)]:
+            with patch.object(m.Review, 'simctl', return_value=listed):
+                self.assertEqual(self.review.status_bar_overridden(simulator['id']), overridden, listed)
+
+    def fake_device(self, appearance='light', text_size='large'):
+        """Stands in for simctl ui appearance and content_size, and status_bar; records every change. text_size None has no content size."""
+        device = {'appearance': appearance, 'textSize': text_size, 'statusBar': [], 'changes': []}
+        def simctl(review, *args):
+            if args[0] == 'status_bar' and args[2] == 'list':
+                return 'Current Status Bar Overrides:\n=============================\n' + ''.join(line + '\n' for line in device['statusBar'])
+            if args[0] == 'status_bar':
+                device['changes'].append(args[2:])
+                device['statusBar'] = ['Time: 09:41'] if args[2] == 'override' else []
+                return ''
+            if args[0] != 'ui' or args[2] not in ('appearance', 'content_size'):
+                raise AssertionError(f'Unexpected simctl call {args}')
+            key = 'appearance' if args[2] == 'appearance' else 'textSize'
+            if device[key] is None:
+                raise ValueError('simctl failed: Unrecognized subcommand')
+            if len(args) == 4:
+                device['changes'].append(args[2:])
+                device[key] = args[3]
+            return device[key] + '\n'
+        stub = patch.object(m.Review, 'simctl', autospec=True, side_effect=simctl)
+        stub.start()
+        self.addCleanup(stub.stop)
+        return device
+
+    def test_recording_conditions_fix_the_status_bar_and_text_size_then_restore_them(self):
+        simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
+        self.assertEqual((self.review.config['demos']['status-bar'], self.review.config['demos']['text-size']), ('live', ''))
+        self.write('.config/local-review.toml', "[demos]\nstatus-bar = 'fixed'\ntext-size = 'accessibility-large'\n")
+        self.assertEqual(m.load_config(self.root)['demos']['text-size'], 'accessibility-large')
+        for invalid, message in [("[demos]\nstatus-bar = 'frozen'\n", 'fixed or live'), ("[demos]\ntext-size = 'huge'\n", 'text-size'),
+                                 ("[demos]\ntext-size = 3\n", 'text-size')]:
+            self.write('.config/local-review.toml', invalid)
+            with self.assertRaisesRegex(ValueError, message):
+                m.load_config(self.root)
+        self.write('.config/local-review.toml', '')
+        device = self.fake_device()
+        self.fake_recording(simulator)
+        recording = self.review.start_demo_recording('Default conditions', 'light')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        demo = self.review.stop_demo_recording()
+        self.assertEqual((demo['statusBar'], demo['textSize'], device['changes']), ('live', None, []), 'By default nothing on the device changes')
+        with patch.object(m.time, 'sleep') as sleep:
+            recording = self.review.start_demo_recording('Large text', 'light', 'fixed', 'accessibility-large')
+            self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+            self.assertIn(unittest.mock.call(.5), sleep.call_args_list, 'The app settles before the first frame')
+        self.assertEqual(device['changes'], [('override', *m.FIXED_STATUS_BAR), ('content_size', 'accessibility-large')])
+        self.assertEqual(m.FIXED_STATUS_BAR[:2], ('--time', '9:41'))
+        self.assertEqual({key: self.review.state()['demos']['recording'][key] for key in ('statusBar', 'textSize')},
+                         {'statusBar': 'fixed', 'textSize': 'accessibility-large'})
+        demo = m.Review(self.root, 'main').stop_demo_recording()
+        self.assertEqual((demo['statusBar'], demo['textSize'], demo['appearance']), ('fixed', 'accessibility-large', 'light'))
+        self.assertEqual(device['changes'][2:], [('clear',), ('content_size', 'large')], 'Stopping clears the override and restores the text size')
+        self.assertEqual(device['textSize'], 'large')
+        self.assertNotIn('statusBar', self.review.add_demo('From a file', self.write_movie('file.mov')), 'Attached movies have no known conditions')
+        device['changes'].clear()
+        with patch.object(m.subprocess, 'Popen', side_effect=OSError('recorder not started')):
+            with self.assertRaisesRegex(OSError, 'recorder not started'):
+                self.review.start_demo_recording('Scenario', 'dark', 'fixed', 'extra-small')
+        self.assertEqual(device['changes'], [('appearance', 'dark'), ('override', *m.FIXED_STATUS_BAR), ('content_size', 'extra-small'),
+                                             ('appearance', 'light'), ('clear',), ('content_size', 'large')], 'A failed start restores every condition')
+        device.update(textSize=None, changes=[])
+        recording = self.review.start_demo_recording('Old runtime', 'light', None, 'small')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        self.assertIsNone(recording['textSize'], 'Runtimes without a content size still record')
+        self.review.stop_demo_recording()
+        self.assertEqual(device['changes'], [])
+        for invalid in [('live', 'huge'), ('frozen', None)]:
+            with self.assertRaises(ValueError):
+                self.review.start_demo_recording('Scenario', 'dark', *invalid)
+        for flags in (['--status-bar', 'fixed'], ['--text-size', 'large'], ['--record-demo', 'x', '--text-size', 'huge']):
+            with patch.object(sys, 'argv', ['server.py', '--repo', str(self.root), *flags]), patch('sys.stderr', new=io.StringIO()):
+                with self.assertRaises(SystemExit, msg=flags):
+                    m.main()
+
+    def test_demo_verify_runs_before_recording_and_refuses_an_app_that_fails_it(self):
+        simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
+        script = self.homes / 'verify.py'
+        script.write_text('import os, sys, time\n'
+                          'open(os.environ["VERIFY_SEEN"], "w").write(os.getcwd() + " " + sys.argv[1])\n'
+                          'mode = sys.argv[2]\n'
+                          'print("Build 1.2 (45)")\n'
+                          'if mode == "pass": print("App 1.2 (45) installed, launched in 0.8 s  \\n\\n")\n'
+                          'if mode == "long": print("x" * 400)\n'
+                          'if mode == "fail": print("log: " + "y" * 3000); sys.stderr.write("Not installed\\n"); sys.exit(3)\n'
+                          'if mode == "hang": sys.stdout.flush(); time.sleep(60)\n')
+        seen = self.homes / 'verify-seen'
+        configure = lambda mode: self.write('.config/local-review.toml', f"[demos]\nverify = [{json.dumps(sys.executable)}, {json.dumps(str(script))}, '{{udid}}', '{mode}']\n")
+        self.write('.config/local-review.toml', "[demos]\nverify = 'make verify'\n")
+        with self.assertRaisesRegex(ValueError, 'verify .* must be a list of strings'):
+            m.load_config(self.root)
+        device = self.fake_device()
+        self.fake_recording(simulator)
+        with patch.dict(os.environ, {'VERIFY_SEEN': str(seen)}):
+            configure('pass')
+            recording = m.Review(self.root, 'main').start_demo_recording('Verified', 'dark')
+            self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+            self.assertEqual(seen.read_text(), f'{self.root.resolve()} {simulator["id"]}', 'It runs in the worktree with the simulator UDID')
+            self.assertEqual(self.review.state()['demos']['recording']['verified'], 'App 1.2 (45) installed, launched in 0.8 s')
+            demo = self.review.stop_demo_recording()
+            self.assertEqual(demo['verified'], 'App 1.2 (45) installed, launched in 0.8 s', 'The last non-empty line describes the check')
+            configure('long')
+            recording = m.Review(self.root, 'main').start_demo_recording('Long line', 'light')
+            self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+            self.assertEqual(self.review.stop_demo_recording()['verified'], 'x' * 300)
+            device['changes'].clear()
+            configure('fail')
+            with self.assertRaises(ValueError) as refused:
+                m.Review(self.root, 'main').start_demo_recording('Broken build', 'dark')
+            message = str(refused.exception)
+            self.assertTrue(message.startswith('The app on App feature did not pass [demos] verify: '), message)
+            self.assertTrue(message.endswith('y' * 100 + '\nNot installed'), message[-200:])
+            self.assertLess(len(message), 2100)
+            configure('hang')
+            with patch.object(m, 'DEMO_VERIFY_TIMEOUT', 1):
+                started = time.monotonic()
+                with self.assertRaisesRegex(ValueError, r'did not pass \[demos\] verify: timed out after 1 s\nBuild 1\.2'):
+                    m.Review(self.root, 'main').start_demo_recording('Hanging check', 'dark')
+                self.assertLess(time.monotonic() - started, 20)
+            self.write('.config/local-review.toml', f"[demos]\nverify = ['/nonexistent/verify-app']\n")
+            with self.assertRaisesRegex(ValueError, 'did not pass \\[demos\\] verify: .*nonexistent'):
+                m.Review(self.root, 'main').start_demo_recording('Missing tool', 'dark')
+        self.assertEqual(device['changes'], [], 'A refused recording changes nothing on the device')
+        self.assertFalse((self.review.store / 'demos' / self.review.session_id / 'recording.json').exists())
+        self.assertNotIn('verified', self.review.add_demo('From a file', self.write_movie('file.mov')))
+        self.write('.config/local-review.toml', '')
+        recording = m.Review(self.root, 'main').start_demo_recording('Unverified', 'dark')
+        self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+        self.assertNotIn('verified', self.review.stop_demo_recording(), 'Without [demos] verify nothing runs or is stored')
 
     def serve(self, review=None):
         """A registry server on a free port for this test's review."""
@@ -1724,6 +1944,94 @@ class ReviewTests(unittest.TestCase):
         self.assertIsNone(unsigned.state()['demos']['items'][0]['src'], 'Without a server there is nothing to play')
         (self.review.store / 'demos' / self.review.session_id / demo['file']).unlink()
         self.assertEqual(self.request(server, demo['src'])[0], 404)
+
+    def test_demo_app_log_is_collected_on_stop_served_signed_and_never_costs_the_movie(self):
+        simulator = {'id': self.simulator_metadata(), 'name': 'App feature', 'url': ''}
+        directory = self.review.store / 'demos' / self.review.session_id
+        predicate = 'subsystem == "com.example.app"'
+        self.write('.config/local-review.toml', "[demos]\nlog = 1\n")
+        with self.assertRaisesRegex(ValueError, 'log predicate'):
+            m.load_config(self.root)
+        self.write('.config/local-review.toml', '')
+        self.fake_device()
+        self.fake_recording(simulator)
+        real_run, shown = subprocess.run, []
+        log = {'output': b'Timestamp               Ty Process[PID:TID]\n2026-12-16 10:00:01.000 I  App[1:2] Loaded cart\n2026-12-16 10:00:02.000 E  App[1:2] Banner hidden',
+               'code': 0, 'error': None, 'during': None}
+        def run(args, **options):
+            if args[:3] != ['xcrun', 'simctl', 'spawn']:
+                return real_run(args, **options)
+            shown.append(args)
+            if log['during']:
+                log['during']()
+            if log['error']:
+                raise log['error']
+            options['stdout'].write(log['output'])
+            return subprocess.CompletedProcess(args, log['code'], None, b'log: Invalid predicate' if log['code'] else b'')
+        stub = patch.object(m.subprocess, 'run', side_effect=run)
+        stub.start()
+        self.addCleanup(stub.stop)
+        stops = []
+        def record(title):
+            review = m.Review(self.root, 'main')
+            recording = review.start_demo_recording(title, 'light')
+            self.addCleanup(lambda: m.process_alive(recording['pid']) and os.kill(recording['pid'], 9))
+            stops.append(time.time())
+            return recording, review.stop_demo_recording()
+        recording, demo = record('Without a predicate')
+        self.assertEqual((shown, 'log' in demo, 'logError' in demo), ([], False, False), 'Without [demos] log nothing is read')
+        self.write('.config/local-review.toml', f"[demos]\nlog = '{predicate}'\n")
+        recording, demo = record('Cart')
+        start = m.datetime.fromisoformat(recording['startedAt']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
+        end = shown[-1][shown[-1].index('--end') + 1]
+        self.assertEqual(shown[-1], ['xcrun', 'simctl', 'spawn', simulator['id'], 'log', 'show', '--style', 'compact', '--info',
+                                     '--start', start, '--end', end, '--predicate', predicate])
+        ends = {m.datetime.fromtimestamp(second).strftime('%Y-%m-%d %H:%M:%S') for second in range(int(stops[-1]), int(stops[-1]) + 3)}
+        self.assertIn(end, ends, 'The log ends when the stop began, rounded up to the next second, before the device is restored')
+        self.assertEqual(demo['log'], {'file': demo['id'] + '.log', 'bytes': len(log['output']), 'lines': 3})
+        self.assertEqual((directory / demo['log']['file']).read_bytes(), log['output'])
+        listed = next(d for d in self.review.demo_state()['items'] if d['id'] == demo['id'])
+        self.assertEqual(listed['log']['path'], str(directory / demo['log']['file']), 'Agents get the absolute path')
+        self.assertIsNone(listed['logSrc'], 'Without a server there is nothing to open')
+        server, api = self.serve(), {'X-Review-Token': 'test-token'}
+        items = json.loads(self.request(server, f'/api/state?review={self.review.session_id}', api)[2])['demos']['items']
+        source = next(d for d in items if d['id'] == demo['id'])['logSrc']
+        self.assertRegex(source, rf'^/demo-log\?review={self.review.session_id}&id={demo["id"]}&key=[0-9a-f]{{32}}$')
+        status, headers, body = self.request(server, source)
+        self.assertEqual((status, headers['Content-Type'], body), (200, 'text/plain; charset=utf-8', log['output']))
+        for path in [source[:-32] + '0' * 32, source.replace('&key=', '&ignored='), source.replace(demo['id'], 'f' * 16)]:
+            self.assertEqual(self.request(server, path)[0], 403, path)
+        movie_source = next(d for d in items if d['id'] == demo['id'])['src']
+        plain = next(d for d in items if 'log' not in d)
+        self.assertEqual(self.request(server, movie_source.replace('/demo?', '/demo-log?').replace(demo['id'], plain['id'])
+                                      .replace(movie_source.rsplit('=', 1)[1], plain['src'].rsplit('=', 1)[1]))[0], 404, 'A demo without a log has none to serve')
+        with patch.object(m, 'MAX_DEMO_LOG', 60):
+            _, truncated = record('Long log')
+        text = (directory / truncated['log']['file']).read_text()
+        self.assertRegex(text.splitlines()[0], r'^\[Truncated: the log had 0\.0 MB, this file keeps its last 0\.0 MB\]$')
+        self.assertEqual(text.splitlines()[1:], ['2026-12-16 10:00:02.000 E  App[1:2] Banner hidden'], 'The end of the log is kept from a line start')
+        def next_recording_starts():
+            m.write_json(directory / 'recording.json', {'id': 'e' * 16, 'title': 'Next scenario', 'pid': os.getpid(),
+                                                        'path': str(directory / 'recording-next.mov'), 'log': str(directory / 'recording-next.log')})
+        log['during'] = next_recording_starts
+        _, overlapped = record('Overlapping start')
+        log['during'] = None
+        self.assertEqual(m.read_json(directory / 'recording.json', None)['id'], 'e' * 16,
+                         'A recording started while the log was read keeps its metadata')
+        (directory / 'recording.json').unlink()
+        self.review.remove_demo(overlapped['id'])
+        log['code'] = 1
+        _, failed = record('Bad predicate')
+        self.assertEqual((failed['logError'], 'log' in failed), ('Could not read the simulator log: log: Invalid predicate', False))
+        self.assertTrue((directory / failed['file']).is_file(), 'The movie is kept without its log')
+        log.update(code=0, error=subprocess.TimeoutExpired('log', 60))
+        _, slow = record('Slow log')
+        self.assertEqual(slow['logError'], 'Reading the simulator log took longer than 60 s')
+        self.assertEqual(sorted(p.name for p in directory.iterdir() if not p.name.endswith('.mov')), sorted([demo['log']['file'], truncated['log']['file']]),
+                         'Partial logs are never left behind')
+        self.review.remove_demo(demo['id'])
+        self.assertFalse((directory / demo['log']['file']).exists(), 'Removing a demo deletes its log')
+        self.assertEqual(self.request(server, source)[0], 404, 'A removed demo has no log to serve')
 
     def configure_run(self, destinations, exit_code=0, sleep=0):
         """Points [run] at small Python scripts: one prints destinations, the other records its argument."""

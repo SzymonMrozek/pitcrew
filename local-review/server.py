@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.29.2'
+RELEASE = '0.30.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -49,6 +49,20 @@ MAX_TEXT = 2_000_000
 DEMO_TYPES = ('.mov', '.mp4', '.m4v')
 MAX_DEMO = 4_000_000_000
 APPEARANCES = ('dark', 'light')
+DEMO_CHECK_RESULTS = ('pass', 'fail')
+# A fixed status bar keeps the clock, signal and battery from changing between recordings.
+STATUS_BARS = ('fixed', 'live')
+FIXED_STATUS_BAR = ('--time', '9:41', '--dataNetwork', 'wifi', '--wifiMode', 'active', '--wifiBars', '3', '--cellularMode', 'active',
+                    '--cellularBars', '4', '--operatorName', '', '--batteryState', 'charged', '--batteryLevel', '100')
+# Seconds [demos] verify may take before the recording is refused.
+DEMO_VERIFY_TIMEOUT = 180
+# A demo's app log keeps its last bytes beyond this; collecting it may take this many seconds.
+MAX_DEMO_LOG = 5_000_000
+DEMO_LOG_TIMEOUT = 60
+# The content sizes `simctl ui <device> content_size` accepts, smallest first.
+TEXT_SIZES = ('extra-small', 'small', 'medium', 'large', 'extra-large', 'extra-extra-large', 'extra-extra-extra-large',
+              'accessibility-medium', 'accessibility-large', 'accessibility-extra-large', 'accessibility-extra-extra-large',
+              'accessibility-extra-extra-extra-large')
 # QuickTime and MPEG-4 share a container. Browsers report no QuickTime support, so H.264 movies are served as MPEG-4.
 DEMO_MEDIA_TYPE = 'video/mp4'
 MAX_RUN_DESTINATIONS = 100
@@ -167,7 +181,12 @@ CONFIG = {
     },
     # Changes on these paths alter what people see in the app, so the review expects a demo recording.
     # Simulator recordings switch the device to this appearance, dark or light, and restore it afterwards.
-    'demos': {'paths': [], 'appearance': 'dark'},
+    # status-bar "fixed" shows 9:41, full signal and battery while recording; text-size sets a content size
+    # such as "accessibility-large" for the recording, and "" leaves the device's own.
+    # verify runs in the worktree before each recording, with {udid} replaced by the simulator's; a non-zero exit
+    # refuses the recording, and the last line it prints describes what it verified.
+    # log is a unified logging predicate: --stop-demo saves the simulator's matching log for the recording next to it.
+    'demos': {'paths': [], 'appearance': 'dark', 'status-bar': 'live', 'text-size': '', 'verify': [], 'log': ''},
     # Run builds and launches the app from the review page. destinations prints a JSON array of
     # {id, name, kind, detail}; command runs in the worktree with {destination} replaced by the chosen id.
     'run': {'destinations': [], 'command': []},
@@ -257,6 +276,14 @@ def load_config(root, strict=None):
         re.compile(pattern)
     if config['demos']['appearance'] not in APPEARANCES:
         raise ValueError(f'[demos] appearance in {path} must be dark or light')
+    if config['demos']['status-bar'] not in STATUS_BARS:
+        raise ValueError(f'[demos] status-bar in {path} must be fixed or live')
+    if config['demos']['text-size'] not in ('', *TEXT_SIZES):
+        raise ValueError(f'[demos] text-size in {path} must be empty or one of {", ".join(TEXT_SIZES)}')
+    if not isinstance(config['demos']['verify'], list) or not all(isinstance(arg, str) for arg in config['demos']['verify']):
+        raise ValueError(f'[demos] verify in {path} must be a list of strings')
+    if not isinstance(config['demos']['log'], str):
+        raise ValueError(f'[demos] log in {path} must be a log predicate string')
     run = config['run']
     for key in ('destinations', 'command'):
         if not isinstance(run[key], list) or not all(isinstance(arg, str) for arg in run[key]):
@@ -2327,6 +2354,16 @@ class Review:
                 'iteration': (recording or {}).get('iteration', pending),
                 'source': 'simulator' if recording else 'file', 'device': (recording or {}).get('device'),
                 'appearance': (recording or {}).get('appearance')}
+        if recording:
+            demo.update(statusBar=recording.get('statusBar'), textSize=recording.get('textSize'))
+            if recording.get('verified'):
+                demo['verified'] = recording['verified']
+            if recording.get('appLog'):
+                demo['log'] = recording['appLog']
+            if recording.get('logError'):
+                demo['logError'] = recording['logError']
+        if (recording or {}).get('checks'):
+            demo['checks'] = recording['checks']
         self.edit_session(lambda session: session.setdefault('demos', []).append(demo))
         return demo
 
@@ -2339,6 +2376,8 @@ class Review:
             return demo
         demo = self.edit_session(remove)
         (self.demo_directory() / demo['file']).unlink(missing_ok=True)
+        if demo.get('log'):
+            (self.demo_directory() / demo['log']['file']).unlink(missing_ok=True)
         return demo
 
     def skip_demo(self, reason):
@@ -2368,11 +2407,57 @@ class Review:
         current = self.simctl('ui', udid, 'appearance').strip()
         return current if current in APPEARANCES else None
 
-    def start_demo_recording(self, title, appearance=None):
+    def status_bar_overridden(self, udid):
+        """Whether the device's status bar already has an override; `simctl status_bar list` prints one line per overridden value."""
+        lines = [line.strip() for line in self.simctl('status_bar', udid, 'list').splitlines()]
+        return any(line and not line.startswith('Current Status Bar Overrides') and set(line) != {'='} for line in lines)
+
+    def simulator_text_size(self, udid, size=None):
+        """The device's content size, after setting it when size is given; None if the runtime has none."""
+        if size:
+            self.simctl('ui', udid, 'content_size', size)
+        try:
+            current = self.simctl('ui', udid, 'content_size').strip()
+        except ValueError:
+            return None
+        return current if current in TEXT_SIZES else None
+
+    def verify_demo_app(self, simulator):
+        """Run [demos] verify for the simulator; what its last line says it verified, or why the recording can't start."""
+        command = [arg.replace('{udid}', simulator['id']) for arg in self.config['demos']['verify']]
+        refused = f'The app on {simulator["name"]} did not pass [demos] verify: '
+        try:
+            # Its own process group, so a timeout also stops the tools it started and nothing holds the output open.
+            process = subprocess.Popen(command, cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                       text=True, errors='replace', start_new_session=True)
+        except OSError as error:
+            raise ValueError(refused + str(error))
+        try:
+            stdout, stderr = process.communicate(timeout=DEMO_VERIFY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            stdout, stderr = process.communicate()
+            raise ValueError(refused + (f'timed out after {DEMO_VERIFY_TIMEOUT} s\n' + stdout + stderr).strip()[-2000:])
+        except BaseException:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise
+        if process.returncode:
+            raise ValueError(refused + ((stdout + stderr).strip()[-2000:] or f'exit status {process.returncode}'))
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        return lines[-1][:300] if lines else 'Passed [demos] verify'
+
+    def start_demo_recording(self, title, appearance=None, status_bar=None, text_size=None):
         title = self.validate_demo_title(title)
         appearance = appearance or self.config['demos']['appearance']
         if appearance not in APPEARANCES:
             raise ValueError('Record demos in dark or light appearance')
+        status_bar = status_bar or self.config['demos']['status-bar']
+        if status_bar not in STATUS_BARS:
+            raise ValueError('Record demos with a fixed or live status bar')
+        text_size = text_size or self.config['demos']['text-size'] or None
+        if text_size is not None and text_size not in TEXT_SIZES:
+            raise ValueError('Record demos in one of the text sizes ' + ', '.join(TEXT_SIZES))
         if sys.platform != 'darwin':
             raise ValueError('Simulator recording requires macOS. Attach a movie with --add-demo instead.')
         current = self.demo_recording()
@@ -2381,17 +2466,38 @@ class Review:
         simulator, device = self.simulator_device()
         if device.get('state') != 'Booted':
             raise ValueError(f'{simulator["name"]} is not booted. Launch the app on it before recording.')
+        verified = self.verify_demo_app(simulator) if self.config['demos']['verify'] else None
         previous = self.simulator_appearance(simulator['id'])
         if previous is None:
             appearance = None  # The runtime has no appearance setting; record it as it is.
-        elif previous != appearance:
-            if self.simulator_appearance(simulator['id'], appearance) != appearance:
-                raise ValueError(f'{simulator["name"]} cannot switch to {appearance} appearance')
-            time.sleep(.5)  # Lets the app finish its appearance transition before the first frame.
+        # What restore_device puts back, filled in before each change so a failed start undoes a partial one.
+        device_state = {'udid': simulator['id'], 'appearance': appearance, 'previousAppearance': previous}
+        demo_id = secrets.token_hex(8)
         try:
+            settle = False
+            if previous is not None and previous != appearance:
+                if self.simulator_appearance(simulator['id'], appearance) != appearance:
+                    raise ValueError(f'{simulator["name"]} cannot switch to {appearance} appearance')
+                settle = True
+            if status_bar == 'fixed' and self.status_bar_overridden(simulator['id']):
+                status_bar = None  # Someone else's override stays, and stopping leaves it in place.
+            elif status_bar == 'fixed':
+                device_state['statusBar'] = 'fixed'
+                self.simctl('status_bar', simulator['id'], 'override', *FIXED_STATUS_BAR)
+                settle = True
+            if text_size:
+                previous_size = self.simulator_text_size(simulator['id'])
+                if previous_size is None:
+                    text_size = None  # The runtime has no content size setting; record it as it is.
+                elif previous_size != text_size:
+                    device_state.update(textSize=text_size, previousTextSize=previous_size)
+                    if self.simulator_text_size(simulator['id'], text_size) != text_size:
+                        raise ValueError(f'{simulator["name"]} cannot switch to text size {text_size}')
+                    settle = True
+            if settle:
+                time.sleep(.5)  # Lets the app finish its appearance, status bar and text size transitions before the first frame.
             directory = self.demo_directory()
             directory.mkdir(parents=True, exist_ok=True)
-            demo_id = secrets.token_hex(8)
             path, log_path = directory / f'recording-{demo_id}.mov', directory / f'recording-{demo_id}.log'
             with log_path.open('w') as log:
                 # A separate session keeps recording after this command returns; --stop-demo sends SIGINT to finalize the movie.
@@ -2407,18 +2513,73 @@ class Review:
             recording = {'id': demo_id, 'title': title, 'pid': process.pid, 'path': str(path), 'log': str(log_path),
                          'device': simulator['name'], 'udid': simulator['id'],
                          'appearance': appearance, 'previousAppearance': previous,
+                         'statusBar': status_bar, 'textSize': text_size, 'previousTextSize': device_state.get('previousTextSize'), 'verified': verified,
                          'iteration': (self.session.get('pendingIteration') or {}).get('id'),
                          'startedAt': datetime.now(timezone.utc).isoformat()}
-            write_json(directory / 'recording.json', recording)
+            with self.recording_lock():
+                write_json(directory / 'recording.json', recording)
         except BaseException:
-            self.restore_appearance({'udid': simulator['id'], 'appearance': appearance, 'previousAppearance': previous})
+            self.restore_device(device_state)
+            self.demo_checks_path({'id': demo_id}).unlink(missing_ok=True)
             raise
         return recording
+
+    def demo_checks_path(self, recording):
+        return self.demo_directory() / f'recording-{recording["id"]}.checks.jsonl'
+
+    def add_demo_check(self, text, result, detail=None):
+        """Note what the agent verified at this second of the running recording. Drivers check unconditionally, so no recording is no error."""
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 300 or '\n' in text or '\r' in text:
+            raise ValueError('Describe the check in 1–300 characters on one line')
+        if result not in DEMO_CHECK_RESULTS:
+            raise ValueError('A check result is pass or fail')
+        if detail is not None and (not isinstance(detail, str) or len(detail.strip()) > 2000):
+            raise ValueError('Keep a check detail to at most 2000 characters')
+        recording = self.demo_recording()
+        if not recording or not recording['running']:
+            return {'attached': False}
+        started = datetime.fromisoformat(recording['startedAt'])
+        check = {'at': round(max(0.0, (datetime.now(timezone.utc) - started).total_seconds()), 1), 'text': text.strip(), 'result': result}
+        if detail and detail.strip():
+            check['detail'] = detail.strip()
+        path = self.demo_checks_path(recording)
+        with path.open('a') as file:
+            # One line per check under the file's lock: concurrent checks never drop one, and --stop-demo collects under the same lock.
+            fcntl.flock(file, fcntl.LOCK_EX)
+            current = self.demo_recording()
+            if not os.fstat(file.fileno()).st_nlink or not current or not current['running'] or current['id'] != recording['id']:
+                if os.fstat(file.fileno()).st_nlink and not os.fstat(file.fileno()).st_size:
+                    path.unlink(missing_ok=True)
+                return {'attached': False}
+            file.write(json.dumps(check) + '\n')
+        return {'attached': True, 'demo': recording['title'], 'at': check['at']}
+
+    def collect_demo_checks(self, recording):
+        """The running recording's checks in time order; the file is gone afterwards, so a late check reports it wasn't attached."""
+        path = self.demo_checks_path(recording)
+        try:
+            with path.open() as file:
+                fcntl.flock(file, fcntl.LOCK_EX)
+                lines = file.read().splitlines()
+                path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            return []
+        checks = []
+        for line in lines:
+            try:
+                check = json.loads(line)
+            except ValueError:
+                continue  # A line cut short by a crash.
+            if isinstance(check, dict) and isinstance(check.get('at'), (int, float)) and isinstance(check.get('text'), str) and check.get('result') in DEMO_CHECK_RESULTS:
+                checks.append(check)
+        return sorted(checks, key=lambda check: check['at'])
 
     def stop_demo_recording(self):
         recording = self.demo_recording()
         if not recording:
             raise ValueError('No demo is recording for this review')
+        # The app log ends here: restoring the device afterwards logs too.
+        stopped_at = datetime.now(timezone.utc)
         if recording['running']:
             os.kill(recording['pid'], signal.SIGINT)
             def exited():
@@ -2434,21 +2595,85 @@ class Review:
                     raise ValueError('The simulator recorder is still writing the movie. Run the stop command again.')
                 time.sleep(.1)
         directory, path, log = self.demo_directory(), Path(recording['path']), Path(recording['log'])
-        self.restore_appearance(recording)
+        self.restore_device(recording)
         try:
+            checks = self.collect_demo_checks(recording)
             if not path.is_file():
                 raise ValueError('The recording stopped without a movie: ' + (log.read_text(errors='replace').strip()[-2000:] if log.is_file() else 'no recorder output'))
-            return self.add_demo(recording['title'], path, recording)
-        finally:
-            for leftover in (directory / 'recording.json', path, log):
-                leftover.unlink(missing_ok=True)
-
-    def restore_appearance(self, recording):
-        """Best effort: put the worktree simulator back in the appearance it had before recording."""
-        previous = recording.get('previousAppearance')
-        if previous in APPEARANCES and previous != recording.get('appearance') and recording.get('udid'):
+            app_log = self.collect_demo_log(recording, stopped_at) if self.config['demos']['log'] else {}
             try:
-                self.simctl('ui', recording['udid'], 'appearance', previous)
+                return self.add_demo(recording['title'], path, {**recording, 'checks': checks, **app_log})
+            except BaseException:
+                if app_log.get('appLog'):
+                    (directory / app_log['appLog']['file']).unlink(missing_ok=True)
+                raise
+        finally:
+            for leftover in (path, log, self.demo_checks_path(recording)):
+                leftover.unlink(missing_ok=True)
+            # Reading the log can take a minute, long enough for the next --record-demo to start; its metadata stays.
+            with self.recording_lock():
+                if (read_json(directory / 'recording.json', None) or {}).get('id') == recording['id']:
+                    (directory / 'recording.json').unlink(missing_ok=True)
+
+    @contextmanager
+    def recording_lock(self):
+        """Serializes writing and removing recording.json. The demo directory itself is locked, so no lock file is left behind."""
+        directory = self.demo_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+
+    def collect_demo_log(self, recording, stopped_at):
+        """The simulator's [demos] log since the recording started, saved next to its movie: {'appLog': ...}, or {'logError': ...}
+        when it can't be read. The movie is kept either way."""
+        target = self.demo_directory() / f'{recording["id"]}.log'
+        partial = target.with_name(target.name + '.partial')
+        try:
+            # log show reads local time with second precision, so the window opens at most a second early and closes at most a second late.
+            start = datetime.fromisoformat(recording['startedAt']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
+            end = datetime.fromtimestamp(math.ceil(stopped_at.timestamp())).strftime('%Y-%m-%d %H:%M:%S')
+            command = ['xcrun', 'simctl', 'spawn', recording['udid'], 'log', 'show', '--style', 'compact', '--info',
+                       '--start', start, '--end', end, '--predicate', self.config['demos']['log']]
+            with partial.open('wb') as output:
+                result = subprocess.run(command, cwd=self.repo, stdout=output, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=DEMO_LOG_TIMEOUT)
+            if result.returncode:
+                # Simulator processes can't resolve the host user; log show says so on every run.
+                error = '\n'.join(line for line in result.stderr.decode(errors='replace').splitlines() if not line.startswith('getpwuid_r'))
+                raise ValueError(error.strip()[-2000:] or f'log show exited with status {result.returncode}')
+            size = partial.stat().st_size
+            if size > MAX_DEMO_LOG:
+                with partial.open('rb') as file:
+                    file.seek(size - MAX_DEMO_LOG)
+                    kept = file.read().split(b'\n', 1)[-1]
+                partial.write_bytes(f'[Truncated: the log had {size / 1e6:.1f} MB, this file keeps its last {len(kept) / 1e6:.1f} MB]\n'.encode() + kept)
+            partial.replace(target)
+            data = target.read_bytes()
+            return {'appLog': {'file': target.name, 'bytes': len(data), 'lines': data.count(b'\n') + (not data.endswith(b'\n') and bool(data))}}
+        except subprocess.TimeoutExpired:
+            return {'logError': f'Reading the simulator log took longer than {DEMO_LOG_TIMEOUT} s'}
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            return {'logError': f'Could not read the simulator log: {error}'}
+        finally:
+            partial.unlink(missing_ok=True)
+
+    def restore_device(self, recording):
+        """Best effort: put the worktree simulator back in the appearance, status bar and text size it had before recording."""
+        udid, changes = recording.get('udid'), []
+        previous = recording.get('previousAppearance')
+        if previous in APPEARANCES and previous != recording.get('appearance'):
+            changes.append(('ui', udid, 'appearance', previous))
+        if recording.get('statusBar') == 'fixed':
+            changes.append(('status_bar', udid, 'clear'))
+        previous = recording.get('previousTextSize')
+        if previous in TEXT_SIZES and previous != recording.get('textSize'):
+            changes.append(('ui', udid, 'content_size', previous))
+        for change in changes if udid else []:
+            try:
+                self.simctl(*change)
             except (ValueError, OSError, subprocess.SubprocessError):
                 pass
 
@@ -2463,11 +2688,27 @@ class Review:
         ui_paths = [f['path'] for f in self.files if f['kind'] not in ('test', 'generated', 'manifest')
                     and any(re.search(pattern, f['path']) for pattern in patterns)]
         recording = self.demo_recording() if self.worktree_available() else None
-        return {'items': [{**d, 'available': (self.demo_directory() / d['file']).is_file(), 'src': self.demo_source(d['id'])} for d in demos],
+        return {'items': [{**d, 'available': (self.demo_directory() / d['file']).is_file(), 'src': self.demo_source(d['id']), **self.demo_log_state(d)} for d in demos],
                 'total': len(self.saved_demos()), 'uiPaths': ui_paths,
                 'skipped': read_json(self.store / f'{self.session_id}.json', self.session).get('demoSkipped'),
-                'recording': {key: recording.get(key) for key in ('title', 'startedAt', 'device', 'appearance')} if recording and recording['running'] else None,
+                'recording': {key: recording.get(key) for key in ('title', 'startedAt', 'device', 'appearance', 'statusBar', 'textSize', 'verified')} if recording and recording['running'] else None,
                 'canOpen': sys.platform == 'darwin'}
+
+    def demo_log_state(self, demo):
+        """A demo's app log with its absolute path for agents and a signed URL for the page; nothing for a demo without one."""
+        if not isinstance(demo.get('log'), dict):
+            return {}
+        return {'log': {**demo['log'], 'path': str(self.demo_directory() / demo['log']['file'])},
+                'logSrc': self.demo_source(demo['id']).replace('/demo?', '/demo-log?', 1) if self.media_secret else None}
+
+    def demo_log_file(self, demo_id, key):
+        if not self.media_secret or not isinstance(key, str) or not hmac.compare_digest(key, self.demo_key(demo_id)):
+            raise PermissionError('Reload the review page to open this log')
+        demo = next((d for d in self.saved_demos() if d['id'] == demo_id), None)
+        path = demo and isinstance(demo.get('log'), dict) and self.demo_directory() / demo['log']['file']
+        if not path or not path.is_file():
+            raise FileNotFoundError('Demo log is missing')
+        return path
 
     def demo_key(self, demo_id):
         return hmac.new(self.media_secret, f'{self.session_id}:{demo_id}'.encode(), hashlib.sha256).hexdigest()[:32]
@@ -2489,14 +2730,18 @@ class Review:
 
     def demo_reminder(self):
         """What an agent finishing an interaction still owes the reviewer about demos, if anything."""
-        demos = self.demo_state()
+        demos, reminders = self.demo_state(), []
         if demos['recording']:
-            return f'Demo "{demos["recording"]["title"]}" is still recording. Stop it so the reviewer can play it.'
-        if demos['uiPaths'] and not demos['total'] and not demos['skipped']:
+            reminders.append(f'Demo "{demos["recording"]["title"]}" is still recording. Stop it so the reviewer can play it.')
+        elif demos['uiPaths'] and not demos['total'] and not demos['skipped']:
             count = len(demos['uiPaths'])
-            return (('1 changed file affects' if count == 1 else f'{count} changed files affect') + ' the app UI, but this review has no demo recording. '
-                    'Record each reasonable scenario, or explain why no demo is needed.')
-        return None
+            reminders.append(('1 changed file affects' if count == 1 else f'{count} changed files affect') + ' the app UI, but this review has no demo recording. '
+                             'Record each reasonable scenario, or explain why no demo is needed.')
+        failed = [(demo['title'], sum(check.get('result') == 'fail' for check in demo.get('checks') or [])) for demo in demos['items']]
+        if failed := [f'"{title}" ({count} failed)' for title, count in failed if count]:
+            reminders.append(('1 demo has' if len(failed) == 1 else f'{len(failed)} demos have') + ' failed checks: ' + ', '.join(failed) + '. '
+                             'Fix the app and record the scenario again, or tell the reviewer why the failure is expected.')
+        return ' '.join(reminders) or None
 
     def open_demos(self, ids):
         if sys.platform != 'darwin':
@@ -4285,6 +4530,18 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.send_movie(movie)
                 return
+            if url.path == '/demo-log':
+                query = parse_qs(url.query)
+                try:
+                    log = self.selected_review(url).demo_log_file(query.get('id', [''])[0], query.get('key', [''])[0])
+                except PermissionError as error:
+                    self.send(403, {'error': str(error)})
+                    return
+                except FileNotFoundError as error:
+                    self.send(404, {'error': str(error)})
+                    return
+                self.send(200, log.read_bytes(), 'text/plain; charset=utf-8')
+                return
             iteration = parse_qs(url.query).get('iteration', [None])[0]
             if url.path == '/' or url.path[1:] in WEB_ASSETS[1:]:
                 name = 'index.html' if url.path == '/' else url.path[1:]
@@ -4552,6 +4809,8 @@ def main():
     iterations.add_argument('--reopen-feedback', metavar='ID', action='append', help='Return review tool feedback to the open inbox (repeatable)')
     iterations.add_argument('--record-demo', metavar='SCENARIO', help="Start recording a demo of SCENARIO on the worktree's simulator")
     iterations.add_argument('--stop-demo', action='store_true', help='Stop the running demo recording and attach it to the review')
+    iterations.add_argument('--demo-check', metavar='TEXT', help='Note a check with --result at this second of the running demo recording; '
+                            'prints {"attached": false} when nothing is recording')
     iterations.add_argument('--add-demo', metavar='SCENARIO', help='Attach an existing movie (--file) as a demo of SCENARIO')
     iterations.add_argument('--remove-demo', metavar='ID', help='Delete a demo recording from the review')
     iterations.add_argument('--skip-demo', metavar='REASON', help='Explain why changes to UI paths need no demo recording')
@@ -4575,6 +4834,11 @@ def main():
                         help='With --finish-iteration: the next approval lands the branch as its own series of commits instead of one squashed commit')
     parser.add_argument('--file', type=Path, help='Movie for --add-demo')
     parser.add_argument('--appearance', choices=APPEARANCES, help='Appearance for --record-demo (default: [demos] appearance, dark)')
+    parser.add_argument('--status-bar', choices=STATUS_BARS, help='Status bar for --record-demo: fixed shows 9:41 with full signal and battery (default: [demos] status-bar, live)')
+    parser.add_argument('--text-size', choices=TEXT_SIZES, metavar='SIZE',
+                        help='Content size for --record-demo, such as large or accessibility-large (default: [demos] text-size, the device\'s own)')
+    parser.add_argument('--result', choices=DEMO_CHECK_RESULTS, help='Whether the --demo-check passed or failed')
+    parser.add_argument('--detail', help='What --demo-check saw, such as the failure (at most 2000 characters)')
     args = parser.parse_args()
     if args.merge_worker and not args.execute_merge_request:
         parser.error('--merge-worker requires --execute-merge-request')
@@ -4582,6 +4846,12 @@ def main():
         parser.error('Use a local branch name for --base')
     if args.appearance and not args.record_demo:
         parser.error('--appearance applies to --record-demo')
+    if (args.status_bar or args.text_size) and not args.record_demo:
+        parser.error('--status-bar and --text-size apply to --record-demo')
+    if args.demo_check is not None and not args.result:
+        parser.error('--demo-check needs --result pass or fail')
+    if (args.result or args.detail is not None) and args.demo_check is None:
+        parser.error('--result and --detail apply to --demo-check')
     if args.keep_commits and not args.finish_iteration:
         parser.error('--keep-commits applies to --finish-iteration')
     root =subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=args.repo, capture_output=True, text=True, check=True).stdout.strip()
@@ -4610,6 +4880,13 @@ def main():
         target = os.environ.get(env_prefix(config['name']) + '_REVIEW_TARGET') or args.base
         agent = detect_agent(config['name']) or Review(root, target, identity_only=True).origin_agent()
         print(json.dumps(build_identity(store, agent)))
+        return
+    if args.demo_check is not None:
+        try:
+            result = Review(root, args.base, identity_only=True).add_demo_check(args.demo_check, args.result, args.detail)
+        except ValueError as error:
+            parser.error(str(error))
+        print(json.dumps(result))
         return
     if not args.serve:
         review = Review(root, args.base, auto_rank=False)
@@ -4644,8 +4921,14 @@ def main():
             return
         if args.record_demo or args.stop_demo or args.add_demo or args.remove_demo or args.skip_demo or args.demos:
             if args.record_demo:
-                recording = review.start_demo_recording(args.record_demo, args.appearance)
-                print(f'Recording "{recording["title"]}" on {recording["device"]} in {recording["appearance"]} appearance. Run the scenario, then stop with: {launcher(config)} --base {args.base} --stop-demo')
+                recording = review.start_demo_recording(args.record_demo, args.appearance, args.status_bar, args.text_size)
+                conditions = ''.join([', with a fixed status bar' if recording['statusBar'] == 'fixed' else
+                                      ', keeping the status bar override already on the device' if recording['statusBar'] is None else '',
+                                      f', text size {recording["textSize"]}' if recording['textSize'] else ''])
+                if recording['verified']:
+                    print(f'[demos] verify passed: {recording["verified"]}')
+                print(f'Recording "{recording["title"]}" on {recording["device"]} in {recording["appearance"]} appearance{conditions}. '
+                      f'Run the scenario, then stop with: {launcher(config)} --base {args.base} --stop-demo')
             elif args.stop_demo or args.add_demo:
                 if args.add_demo and not args.file:
                     parser.error('--add-demo needs --file PATH')

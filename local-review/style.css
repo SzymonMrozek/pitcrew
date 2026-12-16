@@ -950,6 +950,18 @@ header,.toolbar,.iteration-bar,#notice {flex-shrink:0}
 .demo .quicktime {align-self:flex-start}
 .demo-info strong {overflow-wrap:anywhere}
 .demo-info small {color:var(--muted)}
+.demo-failed {color:#ffa7b0}
+.demo-verified::before {content:'✓ '; color:#93ddb0; font-weight:600}
+.demo-log {align-self:flex-start; color:var(--accent)}
+.demo-info .demo-log-error {overflow-wrap:anywhere}
+.demo-checks {list-style:none; margin:6px 0 0; padding:0; display:flex; flex-direction:column; gap:6px}
+.demo-check {display:flex; align-items:flex-start; gap:8px; min-width:0}
+.demo-check-mark {flex-shrink:0; width:14px; text-align:center; font-weight:600}
+.demo-check.pass .demo-check-mark {color:#93ddb0}
+.demo-check.fail .demo-check-mark {color:#ffa7b0}
+.demo-check-body {display:flex; flex-direction:column; gap:2px; flex:1; min-width:0; overflow-wrap:anywhere}
+.demo-check-detail {color:var(--muted); white-space:pre-wrap}
+.demo-check-time {flex-shrink:0; padding:1px 6px; font-variant-numeric:tabular-nums}
 .demo-note {padding:10px 14px; margin:12px 0; border:1px solid var(--border); border-radius:8px; background:#202024}
 .demo-note.attention {border-color:#a78a3c; background:#2b2618}
 [data-tab].attention span {color:#e9c46a}
