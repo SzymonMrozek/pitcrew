@@ -3966,7 +3966,8 @@ if '--output-last-message' in sys.argv:
                                                                subprocess.CompletedProcess([], 0, '', '')]) as launch:
             self.assertEqual(self.review.open_origin_conversation(), {'destination': 'Claude Desktop'})
         self.assertEqual(launch.call_args.args[0], [str(cli), '--desktop', '--resume', 'claude-session-1'])
-        self.assertEqual(launch.call_args.kwargs['cwd'], self.review.repo)
+        self.assertEqual([call.kwargs['cwd'] for call in launch.call_args_list], [self.review.repo] * 2,
+                         'The shared server may run from a removed worktree, so the capability check also runs in the review checkout')
         self.assertNotIn('CLAUDE_CODE_SESSION_ID', launch.call_args.kwargs['env'])
         self.assertNotIn('CODEX_THREAD_ID', launch.call_args.kwargs['env'])
         with patch.object(m.sys, 'platform', 'darwin'), patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '--resume\n', '')) as launch:
@@ -4000,7 +4001,7 @@ if '--output-last-message' in sys.argv:
                 self.assertEqual(self.review.open_claude_conversation(request['id'])['destination'], expected)
                 if expected == 'Claude Desktop':
                     self.assertEqual(launch.call_args.args[0], [str(cli), '--desktop', '--resume', session_id])
-                    self.assertEqual(launch.call_args.kwargs['cwd'], self.root.resolve())
+                    self.assertEqual([call.kwargs['cwd'] for call in launch.call_args_list], [self.root.resolve()] * 2)
                     self.assertNotIn('CODEX_THREAD_ID', launch.call_args.kwargs['env'])
                 else:
                     command = self.review.store / (request['id'] + '-resume-claude.command')
