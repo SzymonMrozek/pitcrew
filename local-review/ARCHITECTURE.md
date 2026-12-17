@@ -141,7 +141,9 @@ Each of these cost real debugging time.
 - **Merging removes the code that's running.** The worktree that runs the server
   can be the one being merged. The server keeps its web assets in memory, and it
   copies `server.py` and `agent.py` to a versioned runtime directory in the Git
-  common dir before it launches workers.
+  common dir before it launches workers. Its own working directory can be gone
+  too, and the Claude CLI refuses to start there even for `--help`, so its
+  capability check and Desktop launch run in the review checkout.
 - **The merge command deletes the worktree the worker runs in.** Worktrunk
   removes it in the background, so the directory can still exist after Git has
   stopped recognizing it. Everything after the merge command, such as reading

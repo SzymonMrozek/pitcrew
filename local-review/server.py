@@ -34,7 +34,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.30.0'
+RELEASE = '0.30.1'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -1304,8 +1304,9 @@ def claude_cli_env():
     return {name: value for name, value in os.environ.items() if name not in CLAUDE_CLI_MARKERS}
 
 
-def claude_opens_desktop(cli, env):
-    result = subprocess.run([cli, '--help'], capture_output=True, text=True, timeout=15, env=env)
+def claude_opens_desktop(cli, env, cwd):
+    # The shared server outlives the worktree that launched it, and the CLI refuses to start from a removed directory.
+    result = subprocess.run([cli, '--help'], cwd=cwd, capture_output=True, text=True, timeout=15, env=env)
     if result.returncode:
         raise ValueError(result.stderr.strip() or 'Cannot inspect Claude CLI capabilities')
     return bool(re.search(r'^\s*--desktop(?:\s|$)', result.stdout, re.M))
@@ -3767,7 +3768,7 @@ class Review:
             raise ValueError('The session repository is unavailable. Use the Copy resume command button.')
         env = claude_cli_env()
         markers = CLAUDE_CLI_MARKERS
-        if Path(request['repo']).is_dir() and claude_opens_desktop(cli, env):
+        if Path(request['repo']).is_dir() and claude_opens_desktop(cli, env, repo):
             result = subprocess.run([cli, '--desktop', '--resume', progress['workerSessionId']],
                                     cwd=repo, capture_output=True, text=True, timeout=15, env=env)
             destination = 'Claude Desktop'
@@ -3812,7 +3813,7 @@ class Review:
         if not cli or not Path(cli).is_file():
             raise ValueError(f'Claude CLI is unavailable. Run {resume} in {self.repo}')
         env = claude_cli_env()
-        if not claude_opens_desktop(cli, env):
+        if not claude_opens_desktop(cli, env, self.repo):
             raise ValueError(f'This Claude CLI cannot open Claude Desktop. Run {resume} in {self.repo}')
         result = subprocess.run([cli, '--desktop', '--resume', agent['sessionId']], cwd=self.repo, capture_output=True, text=True, timeout=15, env=env)
         if result.returncode:
