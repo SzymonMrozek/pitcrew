@@ -11,7 +11,8 @@ something already feels slow.
 ## The shape of the solution
 
 A SwiftUI `MenuBarExtra` in window style, with no Dock icon (`LSUIElement`),
-polling two local sources every two seconds:
+polling two local sources every two seconds while the menu is open, and every
+five (broker) and fifteen (review and inbox servers) seconds while it is closed:
 
 - **resource-broker**: the app sends `status` over the broker's Unix socket
   and reads the `json` field of the reply. One connection stays open between
@@ -66,7 +67,10 @@ the polling model.
   `NSMenu` of hosted views: it redraws on model changes without menu tracking
   run-loop work. The rows below the card imitate menu items.
 - Polling instead of change notifications: neither source pushes, and two
-  seconds matches the broker's one-second sampling.
+  seconds matches the broker's one-second sampling. The closed pace is what
+  the icon and notifications need; a review server spends about a fifth of a
+  second of CPU on each queue or reviews request, so polling both every two
+  seconds cost it about an eighth of a core.
 - The netstring codec is reimplemented in Swift rather than linked from the
   broker's C sources, so the app builds on its own.
 
@@ -89,6 +93,19 @@ the polling model.
   polls. `--render` draws the card whole instead, at least that tall, because
   `ImageRenderer` can't draw a `ScrollView`.
 
+- **The closed menu keeps drawing.** `MenuBarExtra` keeps the menu's window
+  and its hosting view after the menu closes, and SwiftUI went on laying out
+  and drawing the whole menu, meters animating, on every poll: an app that
+  had been opened once used as much CPU closed as open, eight times what it
+  used before. The menu watches its window and, while the window is not on
+  screen, shows an empty view of the menu's size that reads nothing from the
+  model. It switches back when the window becomes key, which happens before
+  the window's first frame, so reopening never shows the empty view.
+  The watcher is an `NSView`, which `ImageRenderer` can't draw, so `--render`
+  leaves it out.
+- **Cancelling a poll looks like a dead server.** `URLSession` throws when its
+  task is cancelled, which reads as a server that didn't answer. Opening the
+  menu therefore cuts short the wait between polls, never a read.
 - **An open connection keeps the broker alive.** The broker exits after ten
   idle minutes only when it has no clients. Reconnecting for every poll would
   let it exit and have launchd start it again on the next poll, every ten

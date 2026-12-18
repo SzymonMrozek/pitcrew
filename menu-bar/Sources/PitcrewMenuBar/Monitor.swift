@@ -64,6 +64,9 @@ final class Monitor {
     @ObservationIgnored private let notifier: ReviewNotifier?
     @ObservationIgnored private let discovers: Bool
     @ObservationIgnored private var polling: [Task<Void, Never>] = []
+    @ObservationIgnored private var waits: [UUID: Task<Void, Never>] = [:]
+    /// Whether the menu's window is on screen; while it isn't, only the icon and notifications need fresh readings.
+    @ObservationIgnored private(set) var menuIsOpen = false
     @ObservationIgnored private var brokerRefreshing = false
     @ObservationIgnored private var queuesRefreshing = false
     @ObservationIgnored private var inboxesRefreshing = false
@@ -72,6 +75,8 @@ final class Monitor {
     @ObservationIgnored private let inboxStoresKey = "inboxStores"
 
     static let interval: Duration = .seconds(2)
+    static let closedBrokerInterval: Duration = .seconds(5)
+    static let closedServersInterval: Duration = .seconds(15)
     static let discoveryInterval: TimeInterval = 30
 
     /// Watches `stores` and `inboxStores` alone when given; otherwise the stores saved last time and those discovery
@@ -95,31 +100,41 @@ final class Monitor {
     func start() {
         guard polling.isEmpty else { return }
         polling = [
-            Task { [weak self] in
-                while !Task.isCancelled {
-                    await self?.refreshBroker()
-                    try? await Task.sleep(for: Monitor.interval)
-                }
-            },
-            Task { [weak self] in
-                while !Task.isCancelled {
-                    await self?.refreshQueues()
-                    try? await Task.sleep(for: Monitor.interval)
-                }
-            },
-            Task { [weak self] in
-                while !Task.isCancelled {
-                    await self?.refreshInboxes()
-                    try? await Task.sleep(for: Monitor.interval)
-                }
-            },
-            Task { [weak self] in
-                while !Task.isCancelled {
-                    await self?.refreshNotificationSettings()
-                    try? await Task.sleep(for: Monitor.interval)
-                }
-            },
+            poll(every: \.brokerInterval) { await $0.refreshBroker() },
+            poll(every: \.serversInterval) { await $0.refreshQueues() },
+            poll(every: \.serversInterval) { await $0.refreshInboxes() },
         ]
+        Task { await refreshNotificationSettings() }
+    }
+
+    /// Reads at once, then again after each wait, which `menuDidChange` cuts short when the menu opens.
+    private func poll(every interval: KeyPath<Monitor, Duration>, _ read: @escaping @MainActor (Monitor) async -> Void)
+        -> Task<Void, Never> {
+        let id = UUID()
+        return Task { [weak self] in
+            while !Task.isCancelled, let self {
+                await read(self)
+                let wait = Task { [duration = self[keyPath: interval]] in _ = try? await Task.sleep(for: duration) }
+                waits[id] = wait
+                await wait.value
+            }
+        }
+    }
+
+    var brokerInterval: Duration { menuIsOpen ? Monitor.interval : Monitor.closedBrokerInterval }
+
+    /// Review and inbox servers: a review server spends a fifth of a second of CPU on each queue or reviews request.
+    var serversInterval: Duration { menuIsOpen ? Monitor.interval : Monitor.closedServersInterval }
+
+    /// Opening the menu reads every source and the notification settings at once and polls at the open pace again;
+    /// closing it lets the polls slow down after their current wait. Only waits are cut short: cancelling a read that
+    /// is under way would show its running server as unavailable.
+    func menuDidChange(open: Bool) {
+        guard open != menuIsOpen else { return }
+        menuIsOpen = open
+        guard open else { return }
+        waits.values.forEach { $0.cancel() }
+        Task { await refreshNotificationSettings() }
     }
 
     /// Reads every source at once; each applies its own result when it arrives. Queues go first: their pass
