@@ -7,10 +7,37 @@ struct MenuContent: View {
     @Bindable var monitor: Monitor
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @Environment(\.rendersStatically) private var rendersStatically
+    @State private var windowIsOpen: Bool?
+    @State private var openHeight: CGFloat?
 
     static let cardHeight: CGFloat = 440
+    static let width: CGFloat = 340
 
+    /// The menu's window stays alive after it closes, and SwiftUI kept laying out and drawing the menu in it on every
+    /// poll. While the window is closed the menu gives way to an empty view of the same size that reads nothing.
     var body: some View {
+        Group {
+            if windowIsOpen != false || rendersStatically || openHeight == nil {
+                menu.background(GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { openHeight = proxy.size.height }
+                        .onChange(of: proxy.size.height) { openHeight = $1 }
+                })
+            } else {
+                Color.clear.frame(width: Self.width, height: openHeight)
+            }
+        }
+        .background {
+            if !rendersStatically {
+                MenuWindowObserver { open in
+                    windowIsOpen = open
+                    if let open { monitor.menuDidChange(open: open) }
+                }
+            }
+        }
+    }
+
+    private var menu: some View {
         VStack(alignment: .leading, spacing: 0) {
             TabSwitcher(monitor: monitor)
                 .padding(.horizontal, 10)
@@ -45,7 +72,7 @@ struct MenuContent: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
         }
-        .frame(width: 340)
+        .frame(width: Self.width)
     }
 
     /// The selected repository's queue page; the row stays on every tab, disabled without one, so the menu keeps its size.
@@ -102,6 +129,61 @@ struct MenuContent: View {
             NSSound.beep()
         }
         launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+}
+
+/// Reports whether the window holding it is on screen: nil outside a window, true from when the window becomes key,
+/// which happens before its first frame, until it resigns key and leaves the screen.
+private struct MenuWindowObserver: NSViewRepresentable {
+    var onChange: (Bool?) -> Void
+
+    func makeNSView(context: Context) -> ObservingView {
+        let view = ObservingView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ view: ObservingView, context: Context) {
+        view.onChange = onChange
+    }
+
+    final class ObservingView: NSView {
+        var onChange: ((Bool?) -> Void)?
+        private var observers: [NSObjectProtocol] = []
+        private var reported: Bool??
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
+            if let window {
+                let names: [Notification.Name] = [
+                    NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                    NSWindow.didChangeOcclusionStateNotification, NSWindow.willCloseNotification,
+                ]
+                observers = names.map { name in
+                    NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.report(deferred: false) }
+                    }
+                }
+            }
+            report(deferred: true)
+        }
+
+        /// A key change arrives before the window's next frame, so it applies at once; moving into a window happens
+        /// while SwiftUI updates its views, so that report reads the window once the update has ended.
+        private func report(deferred: Bool) {
+            if deferred {
+                DispatchQueue.main.async { [weak self] in self?.report(deferred: false) }
+                return
+            }
+            let open: Bool? = window.map { window in
+                window.isVisible && (window.isKeyWindow || window.occlusionState.contains(.visible))
+            }
+            guard reported != .some(open) else { return }
+            reported = .some(open)
+            onChange?(open)
+        }
     }
 }
 
