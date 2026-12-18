@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""inbox: pulls crashes and meeting action items into one local page, researches each with a read-only agent, and starts
+the clear ones as planned work in their own worktree. Python standard library only."""
+import argparse
+import copy
+import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import re
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import traceback
+import urllib.parse
+import urllib.request
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kickoff import Kickoff, broker_status, gate, git, open_work  # noqa: E402
+from sources import SentrySource, SuperwhisperSource, manual_item  # noqa: E402
+from store import (CLOSED, COMMENT_SECTIONS, RESEARCH_SECTIONS, Store, item_id as store_id, log, now, parse_time, read_json,  # noqa: E402
+                   release_comments, take_comments, write_json)  # noqa: E402
+from triage import (EXTRACT_SCHEMA, TRIAGE_SCHEMA, extract_prompt, run_structured, score, source_text, stop_research,  # noqa: E402
+                    triage_prompt, triaged_state, validate_triage)
+
+TOOL = Path(__file__).resolve().parent
+ASSETS = {'/': ('index.html', 'text/html'), '/app.mjs': ('app.mjs', 'text/javascript'),
+          '/view.mjs': ('view.mjs', 'text/javascript'), '/style.css': ('style.css', 'text/css'),
+          '/markdown.mjs': ('markdown.mjs', 'text/javascript'),
+          # Shared with local-review, which vendors both with their licenses.
+          '/vendor/marked.mjs': ('../local-review/vendor/marked.mjs', 'text/javascript'),
+          '/vendor/mermaid.min.js': ('../local-review/vendor/mermaid.min.js', 'text/javascript')}
+DEFAULTS = {
+    'name': 'inbox', 'port': 8740, 'target': 'main', 'web': '',
+    'triage': {'agent': 'claude', 'cli': '', 'model': '', 'timeout': 900},
+    'kickoff': {'auto': False, 'threshold': 0.8, 'branch': 'inbox/{slug}-{short}',
+                'agent': 'claude', 'cli': '', 'max-running': 2, 'max-per-day': 4, 'max-worktrees': 8, 'min-idle-cores': 2.0,
+                'broker': '~/Library/Application Support/pitcrew/resource-broker/resource-broker'},
+    'sources': {
+        'sentry': {'url': 'https://sentry.io', 'org': '', 'project': '', 'query': 'is:unresolved', 'period': '14d',
+                   'limit': 25, 'min-events': 1, 'interval': 600},
+        'superwhisper': {'recordings': '~/Documents/superwhisper/recordings', 'since-days': 7, 'interval': 120},
+    },
+}
+SOURCE_TYPES = {'sentry': SentrySource, 'superwhisper': SuperwhisperSource}
+KICKOFF_INTERVAL = 15
+WORK_CACHE_SECONDS = 60
+MEETING_ATTEMPTS = 3
+MEETING_RETRY_SECONDS = 600
+
+
+def merge_config(defaults, values, where='inbox'):
+    """Unknown keys fail loudly: a typo in a threshold must not silently fall back to the default."""
+    merged = copy.deepcopy(defaults)
+    for key, value in values.items():
+        if key not in defaults:
+            raise ValueError(f'Unknown setting {where}.{key}')
+        merged[key] = merge_config(defaults[key], value, f'{where}.{key}') if isinstance(defaults[key], dict) else value
+    return merged
+
+
+def load_config(repo, path=None):
+    path = Path(path) if path else Path(repo) / '.config' / 'inbox.toml'
+    values = tomllib.loads(path.read_text()) if path.exists() else {}
+    sources = values.pop('sources', {})
+    config = merge_config({key: value for key, value in DEFAULTS.items() if key != 'sources'}, values)
+    config['sources'] = {}
+    for name, settings in sources.items():
+        if name not in DEFAULTS['sources']:
+            raise ValueError(f'Unknown source {name}; inbox knows {", ".join(DEFAULTS["sources"])}')
+        config['sources'][name] = merge_config(DEFAULTS['sources'][name], settings, f'sources.{name}')
+    if 'sentry' in config['sources'] and not (config['sources']['sentry']['org'] and config['sources']['sentry']['project']):
+        raise ValueError('sources.sentry needs org and project')
+    return config
+
+
+def web_url(repo, configured=''):
+    """The repository's web address for file and commit links: the configured one, or one read from origin."""
+    if configured:
+        return configured.rstrip('/')
+    try:
+        origin = git(repo, 'remote', 'get-url', 'origin').strip()
+    except (ValueError, subprocess.SubprocessError):
+        return ''
+    match = (re.match(r'^(?:ssh://)?git@([^:/]+)[:/](.+?)(?:\.git)?/?$', origin)
+             or re.match(r'^https?://(?:[^@/]+@)?([^/]+)/(.+?)(?:\.git)?/?$', origin))
+    return f'https://{match[1]}/{match[2]}' if match else ''
+
+
+def researchable(item, only=None):
+    """Research again only while no agent works on the item and no review waits on it; checked under the store lock."""
+    if (only and item.get('state') != only) or item.get('state') in ('triaging', 'planning', 'plan-ready', 'implementing', 'in-review'):
+        raise ValueError(f"Can't research an item that is {item.get('state')} again")
+
+
+def host_summary(host):
+    """What the page shows of the host, rounded so idle-core noise doesn't redraw the page on every pass."""
+    if not host:
+        return None
+    return {'idleCores': round(float(host.get('idleCores') or 0)), 'capacity': host.get('capacity'),
+            'pressure': host.get('pressure'), 'thermal': host.get('thermal'), 'swapping': host.get('swapping')}
+
+
+def store_path(repo, name):
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip())
+    return common / name
+
+
+class Inbox:
+    def __init__(self, repo, config, store=None):
+        self.repo = Path(repo).resolve()
+        self.config = config
+        self.store = store or Store(store_path(self.repo, config['name']))
+        self.sources = {name: SOURCE_TYPES[name](settings) for name, settings in config['sources'].items()}
+        self.kickoff = Kickoff(self.store, self.repo, config['kickoff'], config['target'])
+        self.gates, self.host, self.work, self.work_at = {}, None, [], 0
+        self.wake = threading.Event()
+        self.poll_requests = set()
+        self.web = web_url(self.repo, config['web'])
+
+    # Settings the person changes on the page; the configuration only supplies the first value.
+    def settings(self):
+        return {'auto': self.config['kickoff']['auto'], **self.store.record('settings')}
+
+    def recover(self):
+        """Triage and extraction only read, so ones a stopped server left half done simply run again."""
+        for item in self.store.items():
+            if item['state'] == 'triaging':
+                self.store.edit(item['id'], lambda i: (i.update(state='new'), log(i, 'triage restarted')))
+
+        def reset(record):
+            for meeting in record.get('meetings', {}).values():
+                if meeting.get('status') == 'extracting':
+                    meeting['status'] = 'pending'
+        self.store.edit_record('meetings', reset)
+
+    # Sources
+
+    def poll_sources(self):
+        status = self.store.record('sources')
+        for name, source in self.sources.items():
+            last = (status.get(name) or {}).get('polledAt', 0)
+            if name not in self.poll_requests and time.time() - last < self.config['sources'][name]['interval']:
+                continue
+            self.poll_requests.discard(name)
+            try:
+                found = source.poll(self.store)
+                entry = {'polledAt': time.time(), 'ok': True, 'found': found, 'error': None}
+            except Exception as error:  # noqa: BLE001 - one broken source must not stop the others
+                entry = {'polledAt': time.time(), 'ok': False, 'found': 0, 'error': f'{type(error).__name__}: {error}'[:500]}
+            self.store.edit_record('sources', lambda record: record.__setitem__(name, entry))
+
+    # Triage
+
+    def context(self, item):
+        target = self.config['target']
+        try:
+            commits = git(self.repo, 'log', '--format=%h %ad %s', '--date=short', '-60', target)
+        except (ValueError, subprocess.SubprocessError):
+            commits = ''
+        work = self.open_work(fresh=True) or []
+        others = [o for o in self.store.items() if o['id'] != item['id'] and o['state'] not in CLOSED]
+        return {
+            'commits': commits.strip(),
+            'worktrees': '\n'.join(f"- {w.get('branch') or w['path']}: {', '.join(w['paths'][:25]) or 'no changes yet'}" for w in work),
+            'items': '\n'.join(f"- {o['id']} [{o['state']}] {o['title']}" for o in others[-60:]),
+        }
+
+    def triage(self, item_id):
+        run = uuid.uuid4().hex
+        comments = []
+
+        def begin(item):
+            item.update(state='triaging', triageRun=run)
+            comments.extend(take_comments(item, RESEARCH_SECTIONS, 'research', run))
+            log(item, 'triage started', f'with {len(comments)} comment(s)' if comments else '')
+        item = self.store.edit(item_id, begin)
+        workdir = self.store.root / 'runs' / item_id
+        try:
+            details = self.sources['sentry'].details(item) if item['source'] == 'sentry' and 'sentry' in self.sources else ''
+            prompt = triage_prompt(item, details, self.context(item), self.repo.name, comments)
+            result = validate_triage(run_structured(self.config['triage'], prompt, TRIAGE_SCHEMA, self.repo, workdir))
+
+            def finish(item):
+                item['triage'] = {**result, 'status': 'finished', 'finishedAt': now(), 'agent': self.config['triage']['agent']}
+                item['score'] = score(item)
+                item['state'] = triaged_state(result)
+                log(item, 'triaged', f"{item['state']}, score {item['score']['value']:.0%}")
+        except Exception as error:  # noqa: BLE001 - any failure leaves a retryable item instead of a crashed worker
+            message = f'{type(error).__name__}: {error}'[:2000]
+
+            def finish(item):
+                release_comments(item, run)
+                item['triage'] = {'status': 'failed', 'error': message, 'finishedAt': now()}
+                item['state'] = 'failed'
+                log(item, 'triage failed', message)
+
+        def apply(item):
+            # A dismissal, snooze or new answer while research ran wins over the result.
+            if item.get('state') != 'triaging' or item.get('triageRun') != run:
+                release_comments(item, run)
+                log(item, 'triage result discarded', f"the item became {item.get('state')} meanwhile")
+            else:
+                finish(item)
+        self.store.edit(item_id, apply)
+
+    def split_off(self, parent_id, index, run):
+        """One subtask of a split item becomes an item of its own that shares the research, so it plans, builds and is
+        reviewed in its own session and worktree. The parent keeps a link, so the same subtask can't start twice."""
+        created = []
+
+        def split(parent):
+            triage = parent.get('triage') or {}
+            subtasks = triage.get('subtasks') or []
+            if parent.get('state') != 'split' or triage.get('status') != 'finished':
+                raise ValueError(f"Only a split item's subtasks start on their own; this one is {parent.get('state')}")
+            if run != parent.get('triageRun'):
+                raise ValueError('Research changed these subtasks since the page loaded; look again and start one')
+            if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(subtasks):
+                raise ValueError('Unknown subtask')
+            subtask = subtasks[index]
+            if subtask.get('item') and self.store.get(subtask['item']):
+                raise ValueError(f"{subtask['title']} has already started")
+            fingerprint = f"subtask:{parent['id']}:{parent.get('triageRun', '')}:{index}"
+            own = {key: value for key, value in subtask.items() if key != 'item'}
+            child = {'state': 'ready', 'source': 'subtask', 'title': subtask['title'], 'parent': parent['id'],
+                     'signal': {'detail': subtask['goal'], 'parentTitle': parent['title'], 'parentText': source_text(parent),
+                                'others': [other['title'] for other in subtasks if other is not subtask]},
+                     'triage': {**triage, 'summary': subtask['goal'], 'paths': subtask['paths'] or triage.get('paths', []),
+                                'size': subtask['size'], 'subtasks': [own], 'approach': '', 'steps': [], 'diagram': ''},
+                     'answers': parent.get('answers', []), 'score': parent.get('score'), 'id': store_id(fingerprint), 'fingerprint': fingerprint, 'createdAt': now()}
+            log(child, 'split off', f"from {parent['id']}")
+            self.store.save(child)
+            subtask['item'] = child['id']
+            log(parent, 'subtask started', subtask['title'])
+            created.append(child['id'])
+        self.store.edit(parent_id, split)
+        return created[0]
+
+    def extract(self, recording):
+        source = self.sources['superwhisper']
+        self.store.edit_record('meetings', lambda r: r['meetings'][recording].update(status='extracting'))
+        try:
+            workdir = self.store.root / 'runs' / f'meeting-{recording}'
+            result = run_structured(self.config['triage'], extract_prompt(source.meeting_text(recording)), EXTRACT_SCHEMA,
+                                    workdir, workdir, tools=False)
+            meeting = self.store.record('meetings')['meetings'][recording]
+            ids = [source.ingest(self.store, recording, meeting, action)['id']
+                   for action in result.get('actions', []) if isinstance(action, dict) and str(action.get('title', '')).strip()]
+            update = {'status': 'extracted', 'items': ids, 'error': None}
+        except Exception as error:  # noqa: BLE001
+            attempts = self.store.record('meetings')['meetings'][recording].get('attempts', 0) + 1
+            update = {'status': 'failed', 'error': f'{type(error).__name__}: {error}'[:1000], 'attempts': attempts}
+        self.store.edit_record('meetings', lambda r: r['meetings'][recording].update(update, extractedAt=now()))
+
+    def retry_meetings(self):
+        """Poll now gives every failed meeting a fresh set of attempts; actions already extracted stay, one item each."""
+        def requeue(record):
+            for meeting in record.get('meetings', {}).values():
+                if meeting.get('status') == 'failed':
+                    meeting.update(status='pending', attempts=0)
+        self.store.edit_record('meetings', requeue)
+
+    def next_job(self):
+        meetings = self.store.record('meetings').get('meetings', {})
+        pending = sorted(key for key, meeting in meetings.items() if meeting.get('status') == 'pending')
+        pending += sorted(key for key, meeting in meetings.items() if self.retry_due(meeting))
+        if pending and 'superwhisper' in self.sources:
+            return 'extract', pending[0]
+        fresh = [item for item in self.store.items() if item['state'] == 'new']
+        return ('triage', fresh[0]['id']) if fresh else (None, None)
+
+    @staticmethod
+    def retry_due(meeting):
+        failed = parse_time(meeting.get('extractedAt', ''))
+        return (meeting.get('status') == 'failed' and meeting.get('attempts', 0) < MEETING_ATTEMPTS and failed is not None
+                and time.time() - failed.timestamp() >= MEETING_RETRY_SECONDS)
+
+    def triage_worker(self):
+        while True:
+            kind, key = self.next_job()
+            if kind == 'extract':
+                self.extract(key)
+            elif kind == 'triage':
+                self.triage(key)
+            else:
+                self.wake.wait(3)
+                self.wake.clear()
+
+    # Kickoff
+
+    def open_work(self, fresh=False):
+        if fresh or time.time() - self.work_at > WORK_CACHE_SECONDS:
+            try:
+                self.work = open_work(self.repo, self.config['target'])
+            except (ValueError, subprocess.SubprocessError):
+                self.work = None
+            self.work_at = time.time()
+        return self.work
+
+    def kickoff_tick(self):
+        items = self.store.items()
+        self.kickoff.reconcile(items)
+        self.wake_snoozed(items)
+        items = self.store.items()
+        host = broker_status(self.config['kickoff']['broker'])
+        work, settings = self.open_work(), self.settings()
+        gates = {item['id']: gate(item, items, settings, self.config['kickoff'], host, work)
+                 for item in items if item['state'] in ('ready', 'needs-you', 'covered')}
+        if gates != self.gates or host_summary(host) != host_summary(self.host):
+            self.store.revision += 1
+        self.gates, self.host = gates, host
+        ready = sorted((item for item in items if item['state'] == 'ready'), key=lambda item: -(item.get('score') or {}).get('value', 0))
+        for item in ready:
+            if all(check['ok'] for check in gates[item['id']]):
+                # The cached worktree list may predate a start a moment ago: check once more against a fresh one.
+                fresh = gate(item, self.store.items(), settings, self.config['kickoff'], host, self.open_work(fresh=True))
+                if not all(check['ok'] for check in fresh):
+                    self.gates[item['id']] = fresh
+                    self.store.revision += 1
+                    break
+                # One automatic start per pass: the next pass sees its worktree and the host's new load.
+                self.kickoff.claim(item['id'], auto=True)
+                threading.Thread(target=self.kickoff.prepare, args=(item['id'],), daemon=True).start()
+                break
+
+    def wake_snoozed(self, items):
+        for item in items:
+            decision = item.get('decision') or {}
+            if item['state'] == 'snoozed' and decision.get('until', 0) <= time.time():
+                self.store.edit(item['id'], lambda i: (i.update(state=i['decision'].get('previous', 'ready')), i.pop('decision'),
+                                                       log(i, 'snooze ended')))
+
+    def scheduler(self):
+        last_kickoff = 0
+        while True:
+            try:
+                self.poll_sources()
+                if time.time() - last_kickoff >= KICKOFF_INTERVAL or self.poll_requests:
+                    last_kickoff = time.time()
+                    self.kickoff_tick()
+            except Exception:  # noqa: BLE001 - the scheduler must survive any single bad pass
+                traceback.print_exc()
+            self.wake.set()
+            time.sleep(2)
+
+    # Actions from the page
+
+    def act(self, item_id, action, body):
+        if action == 'start':
+            self.kickoff.claim(item_id, auto=False)
+            threading.Thread(target=self.kickoff.prepare, args=(item_id,), daemon=True).start()
+        elif action == 'start-subtask':
+            child = self.split_off(item_id, body.get('index'), body.get('run'))
+            self.kickoff.claim(child, auto=False)
+            threading.Thread(target=self.kickoff.prepare, args=(child,), daemon=True).start()
+        elif action == 'approve':
+            self.kickoff.approve(item_id, str(body.get('note', ''))[:4000])
+        elif action == 'reply':
+            self.kickoff.reply(item_id, str(body.get('text', '')).strip()[:4000])
+        elif action == 'comment':
+            text, section = str(body.get('text', '')).strip()[:4000], str(body.get('section', 'general'))
+            if not text:
+                raise ValueError('Write a comment first')
+            if section not in COMMENT_SECTIONS:
+                raise ValueError(f'Unknown section {section}')
+            occurrence = body.get('occurrence', 0)
+            comment = {'id': uuid.uuid4().hex[:10], 'at': now(), 'section': section, 'quote': str(body.get('quote', '')).strip()[:1000],
+                       'occurrence': occurrence if isinstance(occurrence, int) and 0 <= occurrence < 10_000 else 0, 'text': text}
+            self.store.edit(item_id, lambda i: i.setdefault('comments', []).append(comment))
+        elif action == 'uncomment':
+            def remove(item):
+                comments = item.get('comments', [])
+                kept = [c for c in comments if c['id'] != body.get('comment') or c.get('sentAt')]
+                if len(kept) == len(comments):
+                    raise ValueError('Only a comment no agent has read yet can be deleted')
+                item['comments'] = kept
+            self.store.edit(item_id, remove)
+        elif action == 'stop':
+            self.kickoff.stop(item_id)
+        elif action == 'answer':
+            answers = [{'question': str(a.get('question', ''))[:1000], 'answer': str(a.get('answer', '')).strip()[:4000], 'at': now()}
+                       for a in body.get('answers', []) if isinstance(a, dict) and str(a.get('answer', '')).strip()]
+            if not answers:
+                raise ValueError('Answer at least one question')
+            self.store.edit(item_id, lambda i: (researchable(i, 'needs-you'), i.setdefault('answers', []).extend(answers),
+                                                i.update(state='new'), log(i, 'answered', f'{len(answers)} answer(s)')))
+        elif action == 'retriage':
+            self.store.edit(item_id, lambda i: (researchable(i), i.update(state='new'), log(i, 'triage requested')))
+        elif action == 'dismiss':
+            reason = str(body.get('reason', '')).strip()[:1000]
+            self.store.edit(item_id, lambda i: (i.update(state='dismissed', decision={
+                'kind': 'dismissed', 'reason': reason, 'at': now(), 'events': (i.get('signal') or {}).get('events'), 'previous': i['state']}),
+                log(i, 'dismissed', reason)))
+        elif action == 'snooze':
+            days = max(1, min(90, int(body.get('days', 1))))
+            self.store.edit(item_id, lambda i: (i.update(state='snoozed', decision={
+                'kind': 'snoozed', 'until': time.time() + days * 86400, 'at': now(), 'previous': i['state']}),
+                log(i, 'snoozed', f'{days} day(s)')))
+        elif action == 'restore':
+            def restore(item):
+                if item['state'] not in ('dismissed', 'snoozed', 'done', 'elsewhere', 'covered'):
+                    raise ValueError(f"Can't restore an item that is {item['state']}")
+                item['state'] = (item.get('decision') or {}).get('previous') or ('ready' if item.get('triage', {}).get('status') == 'finished' else 'new')
+                if item['state'] in ('triaging', 'planning', 'implementing', 'plan-ready', 'in-review', 'snoozed', 'dismissed'):
+                    item['state'] = 'new'
+                item.pop('decision', None)
+                log(item, 'restored')
+            self.store.edit(item_id, restore)
+        else:
+            raise ValueError(f'Unknown action {action}')
+        self.wake.set()
+
+    def view(self):
+        items = self.store.items()
+        for item in items:
+            item['gate'] = self.gates.get(item['id'])
+        return {
+            'revision': self.store.revision, 'items': items, 'sources': self.store.record('sources'),
+            'configuredSources': list(self.sources), 'meetings': self.store.record('meetings').get('meetings', {}),
+            'settings': self.settings(), 'threshold': self.config['kickoff']['threshold'],
+            'host': host_summary(self.host),
+            'repository': self.repo.name, 'web': self.web, 'target': self.config['target'],
+        }
+
+
+# What a glance at the inbox needs, in the page's own groups and order; `ready` lists only the best-scored few.
+SUMMARY_GROUPS = (('needs-you', ('plan-ready', 'needs-you', 'split', 'failed', 'covered')), ('review', ('in-review',)),
+                  ('working', ('triaging', 'new', 'planning', 'implementing')), ('ready', ('ready',)))
+SUMMARY_READY_LIMIT = 5
+
+
+def first_line(text):
+    return next((line.strip() for line in str(text or '').splitlines() if line.strip()), '')
+
+
+def score_value(item):
+    value = (item.get('score') or {}).get('value')
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else -1
+
+
+def summary_detail(item, ids=frozenset()):
+    triage, kickoff = item.get('triage') or {}, item.get('kickoff') or {}
+    state = item['state']
+    if state == 'needs-you':
+        count = len(triage.get('questions') or [])
+        return f'{count} question' + ('' if count == 1 else 's') if count else 'Has questions'
+    if state == 'split':
+        # As the page counts them: a subtask is started once its linked item exists.
+        left = sum(1 for subtask in triage.get('subtasks') or [] if subtask.get('item') not in ids)
+        return f'{left} subtask' + ('' if left == 1 else 's') + ' to start' if left else 'Every subtask started'
+    if state == 'failed':
+        return first_line(kickoff.get('error') or triage.get('error')) or 'Failed'
+    if state in ('planning', 'implementing', 'plan-ready', 'in-review'):
+        return kickoff.get('branch') or ''
+    return ''
+
+
+def summarize(items, settings, repository, sources=None):
+    """The menu bar's glance at the inbox: counts per group and the items worth a click, most urgent first."""
+    order = {state: index for _, states in SUMMARY_GROUPS for index, state in enumerate(states)}
+    ids = frozenset(item['id'] for item in items)
+    groups = []
+    for key, states in SUMMARY_GROUPS:
+        members = [item for item in items if item.get('state') in states]
+        # The page's order: by state, then best score (none last), then most recently updated.
+        members.sort(key=lambda item: str(item.get('updatedAt') or ''), reverse=True)
+        members.sort(key=lambda item: (order[item['state']], -score_value(item)))
+        shown = members[:SUMMARY_READY_LIMIT] if key == 'ready' else members
+        groups.append({'key': key, 'count': len(members), 'items': [{
+            'id': item['id'], 'title': item.get('title') or '', 'state': item['state'], 'source': item.get('source'),
+            'score': (item.get('score') or {}).get('value'), 'detail': summary_detail(item, ids),
+            'since': (item.get('kickoff') or {}).get('startedAt') if item['state'] in ('planning', 'implementing') else item.get('updatedAt'),
+        } for item in shown]})
+    failing = [{'name': name, 'error': first_line(entry.get('error'))} for name, entry in sorted((sources or {}).items())
+               if isinstance(entry, dict) and entry.get('ok') is False]
+    return {'repository': repository, 'auto': bool(settings.get('auto')), 'groups': groups, 'sourceErrors': failing}
+
+
+class Handler(BaseHTTPRequestHandler):
+    inbox = None
+    token = None
+    port = None
+
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body, kind='application/json'):
+        data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', f'{kind}; charset=utf-8')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; "
+                                                    "base-uri 'none'; frame-ancestors 'none'")
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def allowed(self):
+        """Only plain paths on this server's own host name; the token guards the API, the host check guards DNS rebinding."""
+        if not self.path.startswith('/'):
+            return False
+        return self.headers.get('Host') in (f'127.0.0.1:{self.port}', f'localhost:{self.port}')
+
+    def authorized(self):
+        return secrets.compare_digest(self.headers.get('X-Inbox-Token', ''), self.token)
+
+    def do_GET(self):
+        if not self.allowed():
+            return self.send(403, {'error': 'forbidden'})
+        path = urllib.parse.urlsplit(self.path).path
+        if path in ASSETS:
+            name, kind = ASSETS[path]
+            try:
+                return self.send(200, (TOOL / name).read_bytes(), kind)
+            except OSError:
+                return self.send(404, {'error': f'{name} is missing from this checkout'})
+        if path == '/api/health':
+            return self.send(200, {'ok': True})
+        if not self.authorized():
+            return self.send(401, {'error': 'missing or wrong token'})
+        if path == '/api/state':
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if query.get('revision', [''])[0] == str(self.inbox.store.revision):
+                return self.send(200, {'revision': self.inbox.store.revision, 'unchanged': True})
+            return self.send(200, self.inbox.view())
+        if path == '/api/summary':
+            inbox = self.inbox
+            return self.send(200, summarize(inbox.store.items(), inbox.settings(), inbox.repo.name, inbox.store.record('sources')))
+        self.send(404, {'error': 'not found'})
+
+    def do_POST(self):
+        if not self.allowed():
+            return self.send(403, {'error': 'forbidden'})
+        if not self.authorized():
+            return self.send(401, {'error': 'missing or wrong token'})
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+            if length > 1_000_000:
+                raise ValueError('Request too large')
+            body = json.loads(self.rfile.read(length) or b'{}')
+            parts = urllib.parse.urlsplit(self.path).path.strip('/').split('/')
+            if parts == ['api', 'items']:
+                title = str(body.get('title', '')).strip()
+                if not title:
+                    raise ValueError('Give the task a title')
+                item = manual_item(self.inbox.store, title, str(body.get('text', '')))
+                self.inbox.wake.set()
+                return self.send(200, {'id': item['id']})
+            if len(parts) == 4 and parts[:2] == ['api', 'items']:
+                self.inbox.store.path(parts[2])
+                self.inbox.act(parts[2], parts[3], body)
+                return self.send(200, {'ok': True})
+            if parts == ['api', 'poll']:
+                names = [body['source']] if body.get('source') else list(self.inbox.sources)
+                self.inbox.poll_requests.update(name for name in names if name in self.inbox.sources)
+                if 'superwhisper' in names and 'superwhisper' in self.inbox.sources:
+                    self.inbox.retry_meetings()
+                return self.send(200, {'ok': True})
+            if parts == ['api', 'settings']:
+                self.inbox.store.edit_record('settings', lambda record: record.update(auto=bool(body.get('auto'))))
+                return self.send(200, {'ok': True})
+            self.send(404, {'error': 'not found'})
+        except KeyError:
+            self.send(404, {'error': 'no such item'})
+        except (ValueError, TypeError) as error:
+            self.send(400, {'error': str(error)})
+
+
+def server_record(store):
+    return read_json(store.root / 'server.json', {})
+
+
+def healthy(port):
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=2) as response:
+            return response.status == 200
+    except OSError:
+        return False
+
+
+def serve(repo, config):
+    inbox = Inbox(repo, config)
+    lock = open(inbox.store.root / 'server.lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"An inbox server is already running: {server_record(inbox.store).get('url', '')}")
+        return 0
+    record = server_record(inbox.store)
+    # The port and token persist, so a link keeps working after a restart.
+    token = record.get('token') or secrets.token_urlsafe(24)
+    port = record.get('port') or config['port']
+    Handler.inbox, Handler.token, Handler.port = inbox, token, port
+    httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    url = f'http://127.0.0.1:{port}/#{token}'
+    write_json(inbox.store.root / 'server.json', {'tool': 'inbox', 'repository': str(repo), 'url': url, 'port': port, 'token': token,
+                                                  'pid': os.getpid(), 'startedAt': now()})
+    inbox.recover()
+
+    def shutdown(number, frame):
+        # Kickoff agents keep running on purpose: they own a worktree and the next server picks them up by PID.
+        stop_research()
+        raise SystemExit(128 + number)
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    for target in (inbox.scheduler, inbox.triage_worker):
+        threading.Thread(target=target, daemon=True).start()
+    print(url, flush=True)
+    httpd.serve_forever()
+
+
+def request(record, path, body):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{record['port']}{path}", data=data, method='POST',
+                                 headers={'X-Inbox-Token': record['token'], 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=10) as response:
+        return json.loads(response.read())
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo', default='.', help='the repository the inbox works for (default: current directory)')
+    parser.add_argument('--config', help='settings file (default: <repo>/.config/inbox.toml)')
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('serve', help='run the server and its pollers in the foreground')
+    commands.add_parser('url', help="print the running server's page address")
+    add = commands.add_parser('add', help='add a task by hand')
+    add.add_argument('title')
+    add.add_argument('--text', default='')
+    poll = commands.add_parser('poll', help='poll sources now')
+    poll.add_argument('source', nargs='?')
+    args = parser.parse_args(argv)
+    repo = Path(args.repo).resolve()
+    config = load_config(repo, args.config)
+    if args.command == 'serve':
+        return serve(repo, config)
+    record = read_json(store_path(repo, config['name']) / 'server.json', {})
+    if not record or not healthy(record.get('port')):
+        print('The inbox server is not running; start it with: server.py serve', file=sys.stderr)
+        return 1
+    if args.command == 'url':
+        print(record['url'])
+    elif args.command == 'add':
+        print(request(record, '/api/items', {'title': args.title, 'text': args.text})['id'])
+    elif args.command == 'poll':
+        request(record, '/api/poll', {'source': args.source} if args.source else {})
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -28,6 +28,12 @@ two-meter icon in the menu bar, and a card per source behind a switcher.
   yet), **Needs attention** (an approval or a review sent to the agent
   failed), **Agent working**, **In merge queue** and **Waiting for you**. A
   ready row opens its new interaction; any other opens the whole review.
+- **Inbox card**, one per repository with an [inbox](../inbox), in a tab
+  named **Inbox**: sources that fail to poll, then what **Needs you** (a plan
+  to approve, questions, subtasks to start, failures), what is **In review**,
+  what an **Agent** is **working** on, and the best-scored items **Ready to
+  start**, with whether auto-start is on. A row opens the item on the inbox
+  page; **Open inbox** (⌘I) below the card opens the page from any tab.
 - **Merge queue card**, one per repository with a running review server, in a
   tab named **Merge queue** (with the repository's name when there are
   several): the approval merging now and the ones waiting, approvals that need
@@ -60,7 +66,8 @@ The broker card needs resource-broker release 3 or newer, which answers
 reviews card and notifications need a review server from local-review 0.24.0
 or newer, which answers `/api/reviews`; an older one keeps running until the
 next review command from a checkout with the newer release replaces it, and
-the card says so meanwhile.
+the card says so meanwhile. The inbox card needs an inbox server that answers
+`/api/summary`; restart an older one.
 `RESOURCE_BROKER_SOCKET` points the app at another broker, as it does the
 client:
 
@@ -71,9 +78,10 @@ open --env RESOURCE_BROKER_SOCKET=/path/to/broker.sock ~/Applications/Pitcrew.ap
 ## Finding merge queues
 
 Nothing to configure. Every 30 seconds the app looks for running shared review
-servers (`server.py --serve`) and remembers each repository's store, so a
-repository whose server stopped stays listed, saying so, until its store is
-removed.
+servers (`server.py --serve`) and inbox servers (`inbox/server.py serve`) and
+remembers each repository's stores, so a repository whose server stopped stays
+listed, saying so, until its store is removed. An inbox is also found next to
+a review store, in the same Git common directory.
 
 ## Screenshots without opening the menu
 

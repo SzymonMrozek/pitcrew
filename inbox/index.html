@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inbox</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <div class="app">
+    <aside id="sidebar" class="sidebar"></aside>
+    <main id="list" class="list"><p class="muted pad">Loading…</p></main>
+    <section id="detail" class="detail" aria-live="polite"></section>
+  </div>
+  <button id="select-comment" class="select-comment" hidden>Comment</button>
+  <div id="comment-pop" class="comment-pop" role="dialog" hidden></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

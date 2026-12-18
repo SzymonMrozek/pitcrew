@@ -19,6 +19,44 @@ public enum ProcessScanner {
         return stores.sorted { $0.path < $1.path }
     }
 
+    /// Inbox stores of running inbox servers (`python3 …/inbox/server.py [--repo <root>] serve`), found under the
+    /// Git common directory of the repository they serve: `--repo`, resolved against the process's working directory.
+    public static func inboxStores() -> [InboxStore] {
+        var stores = Set<InboxStore>()
+        for pid in allProcessIDs() {
+            guard let arguments = arguments(of: pid), let directory = workingDirectory(pid: pid),
+                  let root = inboxRepository(arguments, workingDirectory: directory) else { continue }
+            stores.formUnion(InboxStore.stores(forRepository: root))
+        }
+        return stores.sorted { $0.path < $1.path }
+    }
+
+    public static func inboxRepository(_ arguments: [String], workingDirectory: String) -> String? {
+        guard arguments.contains(where: { $0.hasSuffix("/inbox/server.py") || $0 == "inbox/server.py" }),
+              arguments.contains("serve") else { return nil }
+        var repository: String?
+        for (index, argument) in arguments.enumerated() {
+            if argument == "--repo", index + 1 < arguments.count {
+                repository = arguments[index + 1]
+            } else if argument.hasPrefix("--repo=") {
+                repository = String(argument.dropFirst("--repo=".count))
+            }
+        }
+        guard let repository else { return workingDirectory }
+        return URL(fileURLWithPath: repository, relativeTo: URL(fileURLWithPath: workingDirectory, isDirectory: true))
+            .standardizedFileURL.path
+    }
+
+    static func workingDirectory(pid: pid_t) -> String? {
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        let path = withUnsafeBytes(of: info.pvi_cdir.vip_path) { buffer in
+            String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return path.isEmpty ? nil : path
+    }
+
     public static func reviewRepository(_ arguments: [String]) -> String? {
         guard arguments.contains(where: { $0.hasSuffix("/server.py") || $0 == "server.py" }),
               arguments.contains("--serve"),

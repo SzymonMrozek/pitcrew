@@ -1,0 +1,171 @@
+# inbox: architecture notes
+
+Why the inbox works the way it does. Read this before building your own.
+
+## The problem
+
+Work arrives from places that aren't a backlog: a crash report, a sentence in a
+meeting. Each needs the same few steps before anyone writes code: is this real,
+is it already handled, what would it take, what's unclear. Those steps are
+reading, which agents do well, and deciding, which stays with the person. An
+agent that starts every signal it sees wastes the machine and the reviewer's
+attention; one that starts nothing leaves the reading undone.
+
+## The shape of the solution
+
+One local server per repository, with three stages and a page:
+
+| Stage | What runs | What it may change |
+| --- | --- | --- |
+| Sources | Pollers on intervals | Only the inbox store |
+| Triage | One fresh agent session per item, full access | Only the inbox store, by its prompt |
+| Kickoff | One agent session per item, in the main checkout | The worktree it sets up; plans change nothing else |
+
+| State | Where it lives | Why there |
+| --- | --- | --- |
+| Items, source and meeting records, settings | `<git-common-dir>/<name>/` | Shared by every worktree, survives worktree removal, never committed |
+| Agent logs and research schemas | `<git-common-dir>/<name>/logs`, `runs/` | Kickoff runs outlive a restarted server |
+| Port and token | `server.json` | Links keep working across restarts |
+| Source tokens | Where the source's own CLI keeps them | Never copied into the store or a URL |
+
+## Invariants
+
+Keep these, whatever your stack.
+
+1. **Sources only read.** The inbox never resolves, assigns or comments on a
+   Sentry issue and never changes a recording. Losing the inbox store loses
+   nothing anywhere else.
+2. **One item per signal.** A source fingerprint (a Sentry issue ID, a
+   recording ID plus the action's title) maps to one item ID. Polling again
+   updates that item. A closed item reopens only on real news: Sentry calls
+   it regressed after the decision, or its events doubled and grew by at
+   least ten.
+3. **Agents have the person's own access, and research never shares a
+   conversation.** Every run has the access of a session the person starts in
+   the repository with permission checks bypassed: their settings, hooks, MCP
+   servers, skills and every tool, so it can check a package registry or a
+   service the way they would. Research and planning are told not to change
+   files; nothing else stops them. Each research run is a new session.
+   Meeting extraction is the one run without tools, settings or MCP servers,
+   outside the repository: it reads what other people said, which must not
+   steer a session with the person's access.
+   Inherited agent markers are cleared, so a run started from an agent's
+   terminal can't pose as that agent.
+4. **The score is recomputable.** A crash's score is a fixed blend of the
+   agent's likelihood and a signal built only from Sentry's numbers, and the
+   page shows every part. The agent's number is a judgment; the signal is
+   arithmetic anyone can redo. Calibration compares scores with the person's
+   own decisions instead of trusting either.
+5. **A question blocks an automatic start.** An item with open questions
+   waits for answers, and answering sends it back to research. Triage is told
+   that every question blocks, so it asks only what changes the work.
+6. **An automatic start is earned by every check, not most.** Each check
+   names what it read, and the page shows the list, so "why didn't this
+   start?" always has an answer. One automatic start per pass: the next pass
+   sees the new worktree and the host's new load before starting another.
+7. **A start is claimed before it's prepared.** The item moves to planning
+   under the store lock, so a double click and a gate pass can't both start
+   it. The agent launches under the same lock, after checking the attempt is
+   still current, so a Stop either finds its PID or prevents the launch. A
+   branch belongs to one item.
+8. **The person approves the plan.** Every start, manual or automatic, first
+   runs a planning session told to write a plan and change nothing. Implementing is a resume of
+   that same session after the person approves, so the plan and the code come
+   from one conversation, and the person can always continue it themselves.
+9. **Nothing merges and nothing opens a browser.** The implementing agent
+   follows the repository's own instructions, which decide how the change is
+   reviewed. The inbox notices a landed change when its worktree is gone and
+   its branch is merged or deleted; Worktrunk keeps an unmerged branch, so an
+   abandoned one goes back to the person instead of to Done.
+
+10. **The page never mixes voices.** The original task, the score, agent
+    output and the person's input are separate sections, each with its own
+    color and label. Agent Markdown is rendered with raw HTML escaped and only
+    web links; diagrams draw at Mermaid's strict security level, after the
+    server drops any with links, handlers or their own styling.
+11. **A comment reaches one agent run.** A comment is marked sent when a run
+    takes it, so the next run doesn't repeat it, and given back if that run
+    fails. Only an unsent comment can be deleted, since a sent one already
+    shaped what an agent wrote.
+12. **Research leaves work, not verdicts.** Work already done narrows what's
+    left; only an item with no subtask left counts as covered. A split item
+    never starts on its own: each subtask the person starts becomes an item
+    with its own session, worktree and review, sharing the research's facts
+    but not its approach, which may describe the other subtasks, and the split item links it so
+    the same subtask can't start twice.
+13. **A started session is the one the person would start.** It opens in the
+    main checkout, wherever the server runs, and every run of it resumes
+    there, where its conversation lives. The agent sets up its own worktree on
+    the item's branch the way the repository's instructions say, and fixes
+    what blocks it the way any session would; the inbox only names the
+    branch, refuses one that already has a worktree it didn't start, and finds
+    the worktree on it when a run ends. A plan or an implementation that ends
+    with no worktree on that branch fails instead of waiting for approval or
+    review, since both are about that worktree. A result applies only while
+    its run is still the item's current one, so a Stop wins over it.
+
+## Incidental choices
+
+Replace these freely:
+
+- **Python standard library and plain browser JavaScript**, like
+  local-review: no build step. Marked and Mermaid are served from
+  local-review's `vendor/`, which keeps their licenses, instead of a second
+  3.6 MB copy.
+- **Sentry and Superwhisper.** A source is a class with `poll(store)` that
+  calls `store.upsert(fingerprint, create, update)`. Another crash reporter, a
+  ticket tracker or a mailbox fits the same shape.
+- **The score's weights.** 0.6/0.4 and the log scales assume a small app,
+  where 1,000 events or 100 users is a lot. Tune them; keep them visible.
+- **Claude for kickoff.** Codex can research; kickoff needs a CLI that can
+  start a session with a known ID and resume it headlessly.
+
+## Pitfalls
+
+- **Superwhisper writes a recording in steps.** A meeting's `meta.json` exists
+  before its transcript is final. A recording counts only once the file has
+  been unchanged for a minute.
+- **Superwhisper segments are words, not turns.** Hundreds of segments per
+  minute, some without a speaker. Consecutive segments from one speaker are
+  joined, a missing speaker continues the previous one, and the `mic` channel
+  is the person running the inbox.
+- **The first meeting poll can flood the inbox.** Only meetings newer than a
+  cutoff fixed at the first poll are read; dictation, which Superwhisper keeps
+  in the same folder, is skipped.
+- **A python.org Python has no CA certificates.** Sentry requests trust the
+  system bundle as well.
+- **A run outlives the server that started it.** Kickoff agents run in their
+  own sessions with file-backed logs. A restarted server checks their PIDs and
+  reads the final `result` event from the log; research and extraction left
+  half done simply run again, since they only read.
+- **Stopping the server mustn't strand research.** An agent CLI killed with
+  its parent's thread keeps running and spending tokens on an answer nobody
+  reads. Research runs in its own process group, and the server ends those
+  groups on SIGTERM or SIGINT. Kickoff agents are left running on purpose.
+- **A result belongs to one run.** Revisions and retries resume the same
+  session, and an appended log let a run that died without a result show the
+  previous run's plan. Each run writes its own log.
+- **The person's decision beats a late result.** A triage that finishes after
+  the item was dismissed, snoozed or answered is discarded, not applied.
+- **A cached worktree list misses a start a moment ago.** Before an automatic
+  start, the gate runs again on a fresh list and counts starts whose agent
+  hasn't made its worktree yet. A list that can't be read blocks automatic starts.
+- **Meeting extraction can fail on a busy agent.** A failed meeting is retried
+  twice, ten minutes apart; the page shows it, and Poll now retries it again.
+- **A worktree command run by the inbox fails where a session wouldn't.** It
+  ran with no terminal and no one to fix a hook that failed, such as a
+  submodule clone that needs credentials, so every start died there while the
+  person's own sessions worked around it. Sessions now set up their own
+  worktree.
+- **The store holds the page token and transcripts.** Its folder is owner-only
+  whatever the umask.
+- **List flags swallow a trailing prompt.** Flags such as `--allowedTools`
+  take every argument after them, so a prompt placed last became a tool name
+  and the CLI exited with "Input must be provided". Prompts go in on stdin,
+  and kickoff keeps each one in a file beside its log.
+- **Pages poll while someone types.** The page redraws only when the server's
+  revision changes, never while a text field has focus, and keeps drafts and
+  open cards across redraws.
+- **The page holds the API token.** It travels in the URL fragment and a
+  header, never a query string. The server accepts only its own host name,
+  which stops DNS rebinding, and renders every source text as text.

@@ -20,6 +20,11 @@ struct MenuContent: View {
             cardViewport
             Divider().padding(.horizontal, 14)
             VStack(spacing: 0) {
+                MenuRow(title: "Open inbox", systemImage: "tray", shortcut: "⌘I") {
+                    if let inboxPage = monitor.inboxPage { NSWorkspace.shared.open(inboxPage) }
+                }
+                .keyboardShortcut("i")
+                .disabled(monitor.inboxPage == nil)
                 MenuRow(title: "Open merge queue", systemImage: "arrow.up.forward.app") {
                     if let queuePage { NSWorkspace.shared.open(queuePage) }
                 }
@@ -78,6 +83,8 @@ struct MenuContent: View {
                 ReviewsCard.Repository(store: store, title: monitor.stores.count > 1 ? monitor.title(of: store) : nil,
                                        state: monitor.reviews[store])
             })
+        case let .inbox(store):
+            InboxCard(title: monitor.tabTitle(of: store), state: monitor.inboxes[store])
         case let .queue(store):
             QueueCard(title: monitor.stores.count > 1 ? "Merge queue · \(monitor.title(of: store))" : "Merge queue",
                       state: monitor.queues[store])
@@ -126,6 +133,7 @@ private struct TabSwitcher: View {
         switch tab {
         case .broker: "Broker"
         case .reviews: "Reviews"
+        case let .inbox(store): monitor.tabTitle(of: store)
         case let .queue(store): monitor.tabTitle(of: store)
         }
     }
@@ -134,6 +142,7 @@ private struct TabSwitcher: View {
         switch tab {
         case .broker: "cpu"
         case .reviews: "text.bubble"
+        case .inbox: "tray"
         case .queue: "arrow.triangle.merge"
         }
     }
@@ -145,6 +154,11 @@ private struct TabSwitcher: View {
         case .reviews:
             let counts = monitor.reviewCounts
             return .dots([(.red, counts.attention, 3), (.accentColor, counts.ready, 4), (.orange, counts.working, 3)])
+        case let .inbox(store):
+            let summary = monitor.inboxes[store]?.reading.summary
+            let failed = (summary?.failed ?? 0) + (summary?.sourceErrors.count ?? 0)
+            return .dots([(.red, failed, 3), (.accentColor, (summary?.count("needs-you") ?? 0) - (summary?.failed ?? 0), 4),
+                          (.orange, summary?.count("working") ?? 0, 3)])
         case let .queue(store):
             let queue = monitor.queues[store]?.queue
             return .dots([(.red, queue?.attention.count ?? 0, 4), (.accentColor, queue?.pending.count ?? 0, 6)])
