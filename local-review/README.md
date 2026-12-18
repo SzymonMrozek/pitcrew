@@ -564,7 +564,11 @@ page.
 
 The queue is one lock held from validation through cleanup. A waiting
 approval costs nothing until it is next: no agent run, rebase or tests start.
-A blocked worker moves to **Needs attention**, and the queue continues.
+A blocked worker moves to **Needs attention**, and the queue continues. If its
+approved changes reach the target without it, such as by a merge run from the
+agent's chat, the approval is recorded as merged with the commit that brought
+them and leaves **Needs attention** on its own. One whose changes landed in part
+or with other content stays until you restart it or approve again.
 A keep-commits approval's card lists the commits it lands, and once merged the
 commits that landed.
 

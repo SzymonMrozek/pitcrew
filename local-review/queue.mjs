@@ -48,7 +48,8 @@ export function renderQueue(root, state, token, queueActions = null) {
       const heading = node('div', undefined, 'queue-card-heading');
       heading.append(node('strong', entry.title || entry.branch), node('span', queueLabel(entry), 'queue-phase'));
       card.append(heading, node('p', `${entry.branch} → ${entry.target}`, 'muted'));
-      if (entry.keepCommits) {
+      // An approval that landed without the tool has no record of which commits carried it.
+      if (entry.keepCommits && (entry.mergedCommits || entry.status !== 'merged')) {
         const commits = entry.mergedCommits || entry.commits || [], series = node('details');
         series.append(node('summary', `${entry.mergedCommits ? 'Landed' : 'Lands'} as ${commitCount(commits.length)}, not squashed`));
         series.append(node('pre', commits.map(c => `${c.commit.slice(0, 12)} ${c.subject}`).join('\n') || 'The agent commits the series before merging.', 'queue-paths'));

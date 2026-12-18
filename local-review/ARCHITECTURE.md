@@ -155,6 +155,18 @@ Each of these cost real debugging time.
   commit, a merge of it, or a commit with its tree and message. The delivery,
   the queue and the next execution all record it, so the queue moves on and a
   scheduled push publishes that commit rather than a later one.
+- **An approval can land without its worker.** A merge run from the agent's chat
+  while the page approves the same branch removes the worktree, so the delivery
+  fails and the approval needs attention for a change the target already has. A
+  stopped approval therefore also counts as merged once a commit on the target's
+  first-parent history since the approval holds every approved change, meaning
+  that merging the approved snapshot into it changes nothing. Comparing trees or
+  messages isn't enough: the other merge may rebase onto newer work and write its
+  own message. Filtering the history by the approved paths misses a landing
+  that follows a rename. Only a stopped approval is checked. One whose snapshot
+  would still bring its change to the target's tip hasn't landed, even if an
+  earlier commit had it: a revert took it back. The answer per commit is cached,
+  because pages read the queue every few seconds.
 - **A shell timeout can kill a merge halfway through validation.** The execution
   CLI launches a separate session with file-backed output and no inherited stdin.
   It records the worker PID before returning; repeated launches reuse a live
