@@ -3563,7 +3563,7 @@ if '--output-last-message' in sys.argv:
                 process.wait = Mock(side_effect=KeyboardInterrupt)
             return process
         with patch.object(m.subprocess, 'Popen', side_effect=popen), self.assertRaises(KeyboardInterrupt):
-            m.validate_batch(self.review.store, self.root, self.batch_config(['sleep', '30', '{commit}']), first['id'])
+            m.validate_batch(self.review.store, self.root, self.batch_config(['sh', '-c', 'sleep 30', '{commit}']), first['id'])
         (batch,) = m.batch_for(self.review.store, first['id'])
         self.assertEqual((batch['status'], batch['interrupted']), ('failed', True))
         self.assertFalse(m.validating_batch(self.review.store, first['id']))
@@ -4446,6 +4446,98 @@ if '--output-last-message' in sys.argv:
         queued = next(r for r in m.queue_requests(review.store) if r['id'] == request['id'])
         self.assertEqual((queued['status'], queued['mergedCommit']), ('merged', landed))
         self.assertEqual(review.merge_request(request['id'])['status'], 'merged')
+
+    def stopped_approval(self, **fields):
+        """An approval of Interactor.swift that needs attention, whose worktree is gone, with unrelated work landed since."""
+        worktree, review = self.disposable_feature_worktree()
+        with patch.object(m, 'notify_merge_request'):
+            request = review.request_merge(review.approval_revision(), 'fix(test): approved', '')
+        request = {**review.merge_request(request['id']), 'status': 'blocked', 'workerPid': None, 'summary': 'Agent delivery failed', **fields}
+        m.write_json(Path(request['path']), request)
+        self.git('worktree', 'remove', '--force', str(worktree))
+        self.land('other.txt', 'unrelated\n')
+        return request
+
+    def land(self, path, text, message='fix(test): from a chat'):
+        commit = self.approved_commit(self.git('rev-parse', 'main'), path, text)
+        commit = self.git('commit-tree', commit + '^{tree}', '-p', 'main', '-m', message)
+        self.git('update-ref', 'refs/heads/main', commit)
+        return commit
+
+    def queue_status(self, request):
+        queue = m.merge_queue(self.review.store)
+        return next((key for key in ('pending', 'attention', 'recent') if any(entry['id'] == request['id'] for entry in queue[key])), None)
+
+    def test_an_approval_whose_changes_landed_without_it_stops_needing_attention(self):
+        request = self.stopped_approval()
+        self.assertEqual(self.queue_status(request), 'attention', 'Only unrelated work landed')
+        self.land('Interactor.swift', 'let value = 41\n')
+        self.assertEqual(self.queue_status(request), 'attention', 'The file landed with other content')
+        landed = self.land('Interactor.swift', 'let value = 42\n')
+        self.land('Interactor.swift', 'let value = 43\n', 'fix(test): a later change to the same line')
+        self.assertEqual(self.queue_status(request), 'recent')
+        saved = m.read_json(Path(request['path']), None)
+        self.assertEqual((saved['status'], saved['mergedCommit'], saved['title']), ('merged', landed, 'fix(test): approved'))
+        self.assertIn(landed[:12], saved['summary'])
+        self.assertEqual(datetime.fromisoformat(saved['finishedAt']).timestamp(), int(self.git('log', '-1', '--format=%ct', landed)))
+
+    def test_an_approval_that_landed_in_part_still_needs_attention(self):
+        request = self.stopped_approval()
+        base = self.git('rev-parse', request['snapshotBase'])
+        both = self.approved_commit(request['snapshotCommit'], 'second.txt', 'second\n')
+        both = self.git('commit-tree', both + '^{tree}', '-p', base, '-m', 'approved')
+        m.write_json(Path(request['path']), {**request, 'snapshotCommit': both, 'changedPaths': ['Interactor.swift', 'second.txt']})
+        self.land('Interactor.swift', 'let value = 42\n')
+        self.assertEqual(self.queue_status(request), 'attention')
+        landed = self.land('second.txt', 'second\n')
+        self.assertEqual(self.queue_status(request), 'recent')
+        self.assertEqual(m.read_json(Path(request['path']), None)['mergedCommit'], landed, 'The commit that completed it')
+
+    def test_a_change_approved_again_after_its_revert_has_not_landed(self):
+        request = self.stopped_approval()
+        original = self.git('show', request['snapshotBase'] + ':Interactor.swift') + '\n'
+        landed = self.land('Interactor.swift', 'let value = 42\n')
+        reverted = self.land('Interactor.swift', original, 'revert: fix(test)')
+        self.assertIsNone(m.landed_outside(self.review.common, {**request, 'targetHead': reverted}))
+        self.assertEqual(self.queue_status(request), 'attention', 'It landed after the approval, but the target no longer has it')
+        # Approved from a page that outlived the landing: the target it was approved against already has it.
+        self.git('update-ref', 'refs/heads/main', landed)
+        self.assertEqual(m.landed_outside(self.review.common, {**request, 'targetHead': landed})['mergedCommit'], landed)
+
+    def test_an_approval_completed_at_a_renamed_path_by_a_commit_without_a_message_has_landed(self):
+        request = self.stopped_approval()
+        base = request['snapshotBase']
+        blob = self.git('rev-parse', base + ':Interactor.swift')
+        def commit(parent, *entries, message=''):
+            index = self.root / '.git' / 'rename-index'
+            env = {**os.environ, 'GIT_INDEX_FILE': str(index)}
+            subprocess.run(['git', 'read-tree', parent], cwd=self.root, env=env, check=True)
+            for entry in entries:
+                subprocess.run(['git', 'update-index', *entry], cwd=self.root, env=env, check=True)
+            tree = subprocess.run(['git', 'write-tree'], cwd=self.root, env=env, capture_output=True, text=True, check=True).stdout.strip()
+            index.unlink()
+            # An empty -m makes commit-tree wait for the message on stdin.
+            return subprocess.run(['git', 'commit-tree', tree, '-p', parent], cwd=self.root, input=message,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        deletion = commit(base, ['--force-remove', 'Interactor.swift'], message='approved')
+        request = {**request, 'snapshotCommit': deletion, 'title': ''}
+        renamed = commit('main', ['--force-remove', 'Interactor.swift'], ['--add', '--cacheinfo', f'100644,{blob},Renamed.swift'], message='rename')
+        self.git('update-ref', 'refs/heads/main', renamed)
+        self.assertIsNone(m.landed_outside(self.review.common, request), 'The renamed file still has what the approval deletes')
+        deleted = commit(renamed, ['--force-remove', 'Renamed.swift'])
+        self.git('update-ref', 'refs/heads/main', deleted)
+        fields = m.landed_outside(self.review.common, request)
+        self.assertEqual((fields['mergedCommit'], fields['title']), (deleted, ''))
+
+    def test_an_approval_a_process_still_handles_is_not_recorded_as_landed(self):
+        request = self.stopped_approval()
+        landed = self.land('Interactor.swift', 'let value = 42\n')
+        exited = subprocess.Popen([sys.executable, '-c', 'pass'])
+        exited.wait()
+        for status, pid, expected in (('pending', os.getpid(), None), ('blocked', os.getpid(), None), ('pending', None, None),
+                                      ('cancelled', exited.pid, None), ('pending', exited.pid, landed)):
+            fields = m.landed_outside(self.review.common, {**request, 'status': status, 'workerPid': pid})
+            self.assertEqual(fields and fields['mergedCommit'], expected, (status, pid))
 
     def test_an_interrupted_merge_that_did_not_land_returns_to_pending(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')

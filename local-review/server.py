@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 import difflib
 from datetime import datetime, timezone
 import fcntl
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
@@ -34,7 +35,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.30.1'
+RELEASE = '0.30.2'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -623,10 +624,12 @@ def queue_requests(store):
             pids = [pid for pid in (request.get('workerPid'), request.get('mergePid')) if pid]
             if pids and not any(process_alive(pid) for pid in pids):
                 # Nothing else records a merge whose worker and delivery both exited after it landed, so scheduled pushes find it here.
-                if fields := landed_merge(store.parent, request):
+                if fields := landed_fields(store.parent, request):
                     request.update(record_landed_merge(path, wait=False, common=store.parent) or fields, path=str(path))
                 else:
                     request.update(status='blocked', summary='Merge worker stopped. Inspect and resume the same approval; no validation is running.')
+        elif request['status'] == 'blocked' and (fields := landed_fields(store.parent, request)):
+            request.update(record_landed_merge(path, wait=False, common=store.parent) or fields, path=str(path))
         requests.append(request)
     return sorted({r['id']: r for r in requests}.values(), key=lambda r: (r['requestedAt'], r['id']))
 
@@ -671,6 +674,55 @@ def landed_merge(common, request):
             'summary': f'The merge landed as {landed[:12]}, but its worker exited before recording it; recorded from the target\'s history.'}
 
 
+@lru_cache(maxsize=4096)
+def approval_in(common, commit, base, snapshot):
+    """What merging the approved snapshot into this commit would do: nothing ('held'), bring its change ('missing') or
+    conflict ('changed'). Commits never change, so neither does the answer."""
+    try:
+        merged = common_git(common, 'merge-tree', '--write-tree', '--merge-base', base, commit, snapshot)
+    except ValueError:
+        return 'changed'
+    return 'held' if merged.splitlines()[0] == common_git(common, 'rev-parse', commit + '^{tree}') else 'missing'
+
+
+def landed_outside(common, request):
+    """The fields that record a stopped approval as merged when its changes reached the target without it, such as by a merge
+    run from the agent's chat.
+
+    Looks for the first commit on the target's first-parent history since the approval that holds every approved change. A
+    landing from before the approval counts only while the target approved against still had it, so approving a change again
+    after a revert starts over. Nothing landed either while the target's tip would still take the change. Returns None while a
+    process of the approval lives."""
+    pids = [pid for pid in (request.get('workerPid'), request.get('mergePid')) if pid]
+    if request['status'] not in ('blocked', 'pending', 'working') or request['status'] != 'blocked' and not pids \
+            or any(process_alive(pid) for pid in pids) or process_group_alive(request.get('mergePid')):
+        return None
+    base, snapshot, approved_on = (request.get(key) for key in ('snapshotBase', 'snapshotCommit', 'targetHead'))
+    if not (base and snapshot and approved_on):
+        return None
+    try:
+        tip = common_git(common, 'rev-parse', '--verify', request['target'] + '^{commit}')
+        if common_git(common, 'rev-parse', base + '^{tree}') == common_git(common, 'rev-parse', snapshot + '^{tree}') \
+                or approval_in(common, tip, base, snapshot) == 'missing':
+            return None
+        start = base if approval_in(common, approved_on, base, snapshot) == 'held' else approved_on
+        # Not limited to the approved paths: after a rename, the commit that completes the change can touch another one.
+        history = common_git(common, 'rev-list', '--first-parent', '--reverse', f'{start}..{tip}').splitlines()
+        landed = next((commit for commit in history if approval_in(common, commit, base, snapshot) == 'held'), None)
+        if not landed:
+            return None
+        landed_at, _, subject = common_git(common, 'log', '-1', '--format=%ct %s', landed).partition(' ')
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+    return {'status': 'merged', 'mergePid': None, 'mergedCommit': landed, 'title': request.get('title') or subject,
+            'finishedAt': datetime.fromtimestamp(int(landed_at), timezone.utc).isoformat(),
+            'summary': f'The approved changes landed as {landed[:12]} without this approval; recorded from the target\'s history.'}
+
+
+def landed_fields(common, request):
+    return landed_merge(common, request) or landed_outside(common, request)
+
+
 def landed_commits(common, before, after):
     """Every commit a keep-commits merge added to the target, oldest first."""
     return [dict(zip(('commit', 'subject'), line.split('\x1f', 1)))
@@ -678,7 +730,7 @@ def landed_commits(common, before, after):
 
 
 def record_landed_merge(path, wait=True, common=None):
-    """Record a working approval as merged when its exited worker landed it; returns the updated request or None.
+    """Record an approval as merged when its exited worker or a merge outside it landed it; returns the updated request or None.
 
     Without wait it gives up when another process holds the approval's lock."""
     path = Path(path)
@@ -688,7 +740,7 @@ def record_landed_merge(path, wait=True, common=None):
         except BlockingIOError:
             return None
         request = read_json(path, None)
-        fields = request and landed_merge(common or path.parent.parent, request)
+        fields = request and landed_fields(common or path.parent.parent, request)
         if not fields:
             return None
         request.update(fields)
@@ -3673,7 +3725,7 @@ class Review:
 
     def queued_request(self, request):
         """The approval as the queue shows it: one whose processes all stopped needs attention, whatever its record says."""
-        if request['status'] not in ('pending', 'working'):
+        if request['status'] not in ('pending', 'working', 'blocked'):
             return request
         return next((r for r in queue_requests(self.store) if r['id'] == request['id']), request)
 
@@ -4083,8 +4135,8 @@ class Review:
                                     stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True).pid
 
     def recover_interrupted_merge(self, request):
-        """Record a working approval whose exited process landed it as merged; return any other interrupted one to pending."""
-        if request and (fields := landed_merge(self.common, request)):
+        """Record an approval that already landed as merged; return any other interrupted one to pending."""
+        if request and (fields := landed_fields(self.common, request)):
             request.update(fields)
             write_json(Path(request['path']), request)
         if request and (request['status'] == 'working' or (request['status'] == 'pending' and request.get('executionLog') and request.get('mergePid'))) and not process_alive(request.get('mergePid')):
