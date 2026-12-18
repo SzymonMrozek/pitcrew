@@ -1,0 +1,1016 @@
+"""Tests use temporary stores and Git repositories, fake agents and fake HTTP; nothing reaches a real source or agent."""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import unittest.mock
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
+
+TOOL = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(TOOL))
+import kickoff  # noqa: E402
+import server  # noqa: E402
+import sources  # noqa: E402
+import triage  # noqa: E402
+from store import Store, item_id, write_json  # noqa: E402
+
+
+def stamp(hours_ago=0):
+    return (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat()
+
+
+def issue(**overrides):
+    value = {'id': '42', 'shortId': 'APP-1', 'permalink': 'https://sentry.example/issues/42/', 'title': 'Crash in Foo',
+             'culprit': 'Foo.bar', 'level': 'fatal', 'substatus': 'new', 'count': '120', 'userCount': 30,
+             'firstSeen': stamp(48), 'lastSeen': stamp(1), 'firstRelease': {'shortVersion': '1.2.0'}}
+    value.update(overrides)
+    return value
+
+
+TRIAGE = {'summary': 'Fix the crash.', 'forThisRepo': True, 'worth': 0.9, 'reasons': ['Many users'],
+          'evidence': [{'text': 'Force unwrap', 'ref': 'Sources/Foo.swift:10'}], 'duplicates': [], 'questions': [],
+          'approach': 'Guard the optional.', 'steps': [{'text': 'Guard the optional', 'path': 'Sources/Foo.swift'}],
+          'diagram': 'flowchart LR\n  View --> Foo:::changed', 'paths': ['Sources/Foo'], 'size': 'S'}
+
+
+def git(repo, *args):
+    return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+def make_repo(root):
+    repo = Path(root) / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    git(repo, 'config', 'user.name', 'Test')
+    (repo / 'Sources').mkdir()
+    (repo / 'Sources' / 'Foo.swift').write_text('let foo = 1\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'init')
+    return repo
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / 'store')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_same_fingerprint_updates_one_item(self):
+        source = sources.SentrySource({'org': 'o', 'project': 'p'})
+        source.ingest(self.store, issue())
+        source.ingest(self.store, issue(count='150'))
+        items = self.store.items()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['signal']['events'], 150)
+
+    def test_unchanged_signal_writes_nothing(self):
+        source = sources.SentrySource({'org': 'o', 'project': 'p'})
+        same = issue()
+        source.ingest(self.store, same)
+        revision = self.store.revision
+        source.ingest(self.store, dict(same))
+        self.assertEqual(self.store.revision, revision)
+
+    def test_only_the_owner_can_enter_the_store(self):
+        self.assertEqual(self.store.root.stat().st_mode & 0o777, 0o700)
+
+    def test_rejects_ids_that_are_not_item_ids(self):
+        with self.assertRaises(KeyError):
+            self.store.path('../settings')
+
+
+class SentryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / 'store')
+        self.source = sources.SentrySource({'org': 'o', 'project': 'p'})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def close(self, events, hours_ago=2):
+        self.source.ingest(self.store, issue(count=str(events)))
+        identifier = item_id('sentry:42')
+        decided = stamp(hours_ago)
+        self.store.edit(identifier, lambda item: item.update(state='dismissed', decision={'kind': 'dismissed', 'at': decided, 'events': events}))
+        return identifier
+
+    def test_dismissed_issue_stays_closed_on_ordinary_growth(self):
+        identifier = self.close(100)
+        self.source.ingest(self.store, issue(count='130', substatus='ongoing'))
+        self.assertEqual(self.store.get(identifier)['state'], 'dismissed')
+
+    def test_dismissed_issue_reopens_when_events_double(self):
+        identifier = self.close(100)
+        self.source.ingest(self.store, issue(count='200', substatus='ongoing'))
+        item = self.store.get(identifier)
+        self.assertEqual(item['state'], 'new')
+        self.assertIn('100 to 200', item['history'][-1]['detail'])
+
+    def test_dismissed_issue_reopens_when_regressed_after_the_decision(self):
+        identifier = self.close(100, hours_ago=5)
+        self.source.ingest(self.store, issue(count='101', substatus='regressed', lastSeen=stamp(1)))
+        self.assertEqual(self.store.get(identifier)['state'], 'new')
+
+    def test_poll_skips_issues_below_the_minimum(self):
+        source = sources.SentrySource({'org': 'o', 'project': 'p', 'min-events': 5},
+                                      fetch=lambda url, token: [issue(id='1', count='3'), issue(id='2', count='9')], token=lambda: 't')
+        source.poll(self.store)
+        self.assertEqual([item['signal']['issue'] for item in self.store.items()], ['2'])
+
+    def test_poll_reads_the_configured_project(self):
+        urls = []
+        source = sources.SentrySource({'org': 'acme', 'project': 'ios', 'query': 'is:unresolved', 'period': '14d', 'limit': 5},
+                                      fetch=lambda url, token: urls.append((url, token)) or [], token=lambda: 'secret')
+        source.poll(self.store)
+        self.assertIn('/api/0/projects/acme/ios/issues/?query=is%3Aunresolved', urls[0][0])
+        self.assertEqual(urls[0][1], 'secret')
+
+    def test_event_text_puts_the_crashing_frame_first_and_prefers_app_frames(self):
+        event = {'tags': [{'key': 'release', 'value': '1.2.0'}], 'entries': [{'type': 'exception', 'data': {'values': [{
+            'type': 'NSInvalidArgumentException', 'value': 'bad', 'stacktrace': {'frames': [
+                {'function': 'main', 'filename': 'main.swift', 'lineNo': 1, 'inApp': True},
+                {'function': 'objc_msgSend', 'filename': 'libobjc', 'inApp': False},
+                {'function': 'Foo.bar()', 'filename': 'Foo.swift', 'lineNo': 10, 'inApp': True}]}}]}}]}
+        text = sources.format_event(event)
+        self.assertIn('release=1.2.0', text)
+        self.assertLess(text.index('Foo.bar()'), text.index('main ('))
+        self.assertNotIn('objc_msgSend', text)
+
+    def test_token_comes_from_sentry_cli_config(self):
+        with tempfile.NamedTemporaryFile('w', suffix='rc') as config:
+            config.write('[auth]\ntoken=from-file\n')
+            config.flush()
+            env = {key: value for key, value in os.environ.items() if key != 'SENTRY_AUTH_TOKEN'}
+            env['SENTRY_CLI_CONFIG'] = config.name
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(sources.sentry_token(), 'from-file')
+
+
+class SuperwhisperTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = Store(self.root / 'store')
+        self.recordings = self.root / 'recordings'
+        self.recordings.mkdir()
+        self.now = time.time()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def recording(self, name, kind='meeting', age=3600):
+        folder = self.recordings / name
+        folder.mkdir()
+        meta = {'kind': kind, 'datetime': '2026-12-15T10:00:00', 'duration': 600000,
+                'speakers': [{'number': 0, 'name': 'Ann', 'channel': 'sys'}, {'number': 1, 'name': 'Sam', 'channel': 'mic'}],
+                'segments': [{'speaker': 0, 'text': 'Can you'}, {'speaker': 0, 'text': 'fix login?'}, {'speaker': 1, 'text': 'Yes,'},
+                             {'text': 'tomorrow.'}], 'llmResult': 'Login fix agreed.'}
+        (folder / 'meta.json').write_text(json.dumps(meta))
+        os.utime(folder / 'meta.json', (self.now - age, self.now - age))
+
+    def source(self):
+        return sources.SuperwhisperSource({'recordings': str(self.recordings), 'since-days': 7}, clock=lambda: self.now)
+
+    def test_finds_finished_meetings_only(self):
+        self.recording('1', kind='meeting')
+        self.recording('2', kind='dictation')
+        self.recording('3', kind='meeting', age=10)
+        self.recording('4', kind='meeting', age=86400 * 30)
+        self.assertEqual(self.source().poll(self.store), 1)
+        self.assertEqual(list(self.store.record('meetings')['meetings']), ['1'])
+
+    def test_a_meeting_is_found_once(self):
+        self.recording('1')
+        self.source().poll(self.store)
+        self.assertEqual(self.source().poll(self.store), 0)
+
+    def test_transcript_joins_turns_and_marks_the_mic_speaker(self):
+        self.recording('1')
+        text = self.source().meeting_text('1')
+        self.assertIn('Ann: Can you fix login?', text)
+        self.assertIn('Sam (me): Yes, tomorrow.', text)
+        self.assertIn('Login fix agreed.', text)
+
+
+class TriageTests(unittest.TestCase):
+    def test_claude_result_comes_from_structured_output(self):
+        stdout = json.dumps({'type': 'result', 'structured_output': TRIAGE})
+        result = triage.parse_structured('claude', stdout, '/nonexistent')
+        self.assertEqual(result['worth'], 0.9)
+
+    def test_research_has_the_access_of_a_session_with_bypassed_permissions(self):
+        command = triage.research_command('claude', 'claude', triage.TRIAGE_SCHEMA, 's', 'o')
+        self.assertIn('--dangerously-skip-permissions', command)
+        self.assertIn('--no-session-persistence', command)
+        self.assertFalse(set(command) & set(('--tools', '--allowedTools', '--disallowedTools', '--restricted', '--strict-mcp-config', '--permission-mode', '--sandbox')))
+
+    def test_meeting_extraction_gets_no_tools(self):
+        command = triage.research_command('claude', 'claude', triage.EXTRACT_SCHEMA, 's', 'o', tools=False)
+        self.assertNotIn('--dangerously-skip-permissions', command)
+        self.assertEqual(command[command.index('--tools') + 1], '')
+        self.assertIn('--strict-mcp-config', command)
+        codex = triage.research_command('codex', 'codex', triage.EXTRACT_SCHEMA, 's', 'o', tools=False)
+        self.assertEqual(codex[codex.index('--sandbox') + 1], 'read-only')
+
+    def test_codex_research_bypasses_approvals_and_the_sandbox(self):
+        command = triage.research_command('codex', 'codex', triage.TRIAGE_SCHEMA, 's', 'o')
+        self.assertIn('--dangerously-bypass-approvals-and-sandbox', command)
+        self.assertFalse(set(command) & set(('--tools', '--allowedTools', '--disallowedTools', '--restricted', '--strict-mcp-config', '--permission-mode', '--sandbox')))
+
+    def test_validation_clamps_and_trims(self):
+        result = triage.validate_triage({**TRIAGE, 'worth': 3, 'size': 'XL', 'questions': ['  ', 'Which screen?']})
+        self.assertEqual(result['worth'], 1.0)
+        self.assertEqual(result['size'], 'M')
+        self.assertEqual(result['questions'], ['Which screen?'])
+
+    def test_diagrams_without_links_or_own_styling_survive(self):
+        self.assertEqual(triage.clean_diagram('```mermaid\nflowchart LR\n  A:::new --> B\n```'), 'flowchart LR\n  A:::new --> B')
+        for bad in ('flowchart LR\n  A --> B\n  click A "https://x"', 'flowchart LR\n  A --> B\n  style A fill:red',
+                    '%%{init: {"securityLevel": "loose"}}%%\nflowchart LR\n  A --> B', 'pie\n  "a": 1', 'x' * 10):
+            self.assertEqual(triage.clean_diagram(bad), '')
+        result = triage.validate_triage({key: value for key, value in TRIAGE.items() if key not in ('steps', 'diagram')})
+        self.assertEqual((result['steps'], result['diagram']), ([], ''))
+
+    def test_research_prompt_carries_the_persons_comments(self):
+        comments = [{'section': 'research', 'quote': 'Guard the optional', 'text': 'Crash is in the view model, not the view'}]
+        prompt = triage.triage_prompt({**sources_item(), 'answers': []}, '', {}, 'repo', comments)
+        self.assertIn('On your research at "Guard the optional": Crash is in the view model', prompt)
+
+    def test_research_leaves_the_work_as_one_subtask_unless_parts_are_unrelated_or_too_big(self):
+        prompt = triage.triage_prompt({'source': 'manual', 'title': 'KMS upgrade', 'signal': {}}, '', {}, 'app')
+        self.assertIn('Prefer exactly one subtask that covers everything left', prompt)
+        self.assertIn('unrelated', prompt)
+        self.assertIn('too big to', prompt)
+
+    def test_subtasks_are_validated_and_too_many_fail_the_research_instead_of_being_dropped(self):
+        part = lambda n: {'title': f'Part {n}', 'goal': 'Do it', 'paths': ['A', ' '], 'size': 'XL', 'separate': ''}
+        result = triage.validate_triage({**TRIAGE, 'subtasks': [part(n) for n in range(triage.SUBTASK_LIMIT - 1)] + ['junk']})
+        self.assertEqual(len(result['subtasks']), triage.SUBTASK_LIMIT - 1)
+        self.assertEqual(result['subtasks'][0], {'title': 'Part 0', 'goal': 'Do it', 'paths': ['A'], 'size': 'M', 'separate': ''})
+        with self.assertRaisesRegex(ValueError, 'at most'):
+            triage.validate_triage({**TRIAGE, 'subtasks': [part(n) for n in range(triage.SUBTASK_LIMIT + 1)]})
+        self.assertEqual(triage.TRIAGE_SCHEMA['properties']['subtasks']['maxItems'], triage.SUBTASK_LIMIT)
+        self.assertNotIn('subtasks', triage.validate_triage(TRIAGE))
+
+    def test_research_checks_facts_itself_and_changes_nothing(self):
+        prompt = triage.triage_prompt({**sources_item(), 'answers': []}, '', {}, 'repo')
+        self.assertIn("package registry's latest release", prompt)
+        self.assertIn("don't change any file, branch, worktree or outside service", prompt)
+
+    def test_validation_rejects_missing_fields(self):
+        with self.assertRaises(ValueError):
+            triage.validate_triage({'summary': 'x'})
+
+    def test_sentry_score_blends_agent_and_signal(self):
+        item = {'source': 'sentry', 'signal': sources.SentrySource.signal(issue()),
+                'triage': {**TRIAGE, 'status': 'finished'}}
+        result = triage.score(item)
+        self.assertEqual(result['formula'], '0.6 × agent + 0.4 × signal')
+        self.assertAlmostEqual(result['value'], round(0.6 * 0.9 + 0.4 * result['signal'], 3))
+        self.assertEqual(set(result['parts']), {'volume', 'reach', 'severity', 'fresh', 'recency'})
+
+    def test_work_for_another_repository_scores_zero(self):
+        item = {'source': 'superwhisper', 'triage': {**TRIAGE, 'forThisRepo': False, 'status': 'finished'}}
+        self.assertEqual(triage.score(item)['value'], 0.0)
+
+    def test_run_structured_reports_the_agent_error(self):
+        runner = lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout='', stderr='boom\nError: quota\n')
+        with tempfile.TemporaryDirectory() as workdir, self.assertRaisesRegex(ValueError, 'quota'):
+            triage.run_structured({'agent': 'claude', 'cli': '/bin/echo'}, 'p', triage.TRIAGE_SCHEMA, workdir, workdir, runner=runner)
+
+    def test_tracked_research_is_stopped_with_its_group(self):
+        started = threading.Event()
+        result = {}
+
+        def run():
+            try:
+                triage.run_tracked(['sh', '-c', 'sleep 30 & wait'], cwd='.', input='', env=dict(os.environ), timeout=60)
+            except Exception as error:  # noqa: BLE001
+                result['error'] = error
+            started.set()
+        thread = threading.Thread(target=run)
+        thread.start()
+        deadline = time.time() + 5
+        while not triage.RUNNING and time.time() < deadline:
+            time.sleep(0.05)
+        triage.stop_research()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(triage.RUNNING, set())
+
+    def test_research_drops_inherited_agent_markers(self):
+        with unittest.mock.patch.dict(os.environ, {'CLAUDECODE': '1', 'CODEX_THREAD_ID': 'x'}):
+            env = triage.clean_env()
+        self.assertNotIn('CLAUDECODE', env)
+        self.assertNotIn('CODEX_THREAD_ID', env)
+        self.assertEqual(env['INBOX_HANDOFF'], '1')
+
+
+KICKOFF_CONFIG = {**server.DEFAULTS['kickoff'], 'auto': True, 'threshold': 0.8, 'cli': '/bin/echo'}
+HOST = {'idleCores': 8.0, 'pressure': 'normal', 'thermal': 'nominal', 'swapping': False, 'queue': []}
+
+
+def sources_item():
+    return {'id': 'a' * 12, 'source': 'manual', 'title': 'Fix it', 'signal': {'detail': 'details'}}
+
+
+def ready_item(**overrides):
+    item = {'id': 'a' * 12, 'state': 'ready', 'source': 'manual', 'title': 'Fix it', 'triage': {**TRIAGE, 'status': 'finished'},
+            'score': {'value': 0.9}}
+    item.update(overrides)
+    return item
+
+
+class GateTests(unittest.TestCase):
+    def failing(self, item, items=None, settings=None, host=HOST, work=()):
+        checks = kickoff.gate(item, items or [item], settings or {'auto': True}, KICKOFF_CONFIG, host, list(work))
+        return [check['check'] for check in checks if not check['ok']]
+
+    def test_a_clear_item_passes(self):
+        self.assertEqual(self.failing(ready_item()), [])
+
+    def test_auto_off_blocks(self):
+        self.assertEqual(self.failing(ready_item(), settings={'auto': False}), ['Automatic start is on'])
+
+    def test_questions_block(self):
+        item = ready_item(state='needs-you', triage={**TRIAGE, 'status': 'finished', 'questions': ['Which?']})
+        self.assertIn('Triaged with no open questions', self.failing(item))
+
+    def test_low_score_blocks(self):
+        self.assertEqual(self.failing(ready_item(score={'value': 0.5})), ['Score at least 80%'])
+
+    def test_duplicate_blocks(self):
+        item = ready_item(triage={**TRIAGE, 'status': 'finished', 'duplicates': [{'ref': 'abc123', 'note': 'fixed'}]})
+        self.assertEqual(self.failing(item), ['No duplicate found'])
+
+    def test_work_already_done_in_part_does_not_block_what_is_left(self):
+        subtask = {'title': 'Add backup codes', 'goal': 'New codes', 'paths': [], 'size': 'M', 'separate': ''}
+        partly = ready_item(triage={**TRIAGE, 'status': 'finished', 'subtasks': [subtask],
+                                    'duplicates': [{'ref': 'abc123', 'note': 'ML-KEM already shipped'}]})
+        self.assertEqual(self.failing(partly), [])
+        nothing = ready_item(triage={**TRIAGE, 'status': 'finished', 'subtasks': []})
+        self.assertEqual(self.failing(nothing), ['Work left to do'])
+
+    def test_busy_host_blocks(self):
+        self.assertEqual(self.failing(ready_item(), host={**HOST, 'idleCores': 0.5}), ['Host has room'])
+        self.assertEqual(self.failing(ready_item(), host=None), ['Host has room'])
+        self.assertEqual(self.failing(ready_item(), host={**HOST, 'thermal': 'serious'}), ['Host has room'])
+
+    def test_running_and_daily_limits_block(self):
+        running = [ready_item(id=str(n) * 12, state='planning') for n in range(2)]
+        self.assertIn('Inbox tasks running', self.failing(ready_item(), items=[ready_item(), *running]))
+        today = [ready_item(id=str(n) * 12, state='done', kickoff={'auto': True, 'startedAt': stamp()}) for n in range(4)]
+        self.assertIn('Automatic starts today', self.failing(ready_item(), items=[ready_item(), *today]))
+
+    def test_overlapping_worktree_blocks(self):
+        work = [{'branch': 'feature', 'path': '/w', 'paths': ['Sources/Foo/Bar.swift']}]
+        self.assertEqual(self.failing(ready_item(), work=work), ['No open work touches the same files'])
+        self.assertEqual(self.failing(ready_item(), work=[{'branch': 'x', 'path': '/w', 'paths': ['Sources/Foobar.swift']}]), [])
+
+    def test_too_many_worktrees_block(self):
+        work = [{'branch': f'b{n}', 'path': f'/w{n}', 'paths': []} for n in range(8)]
+        self.assertEqual(self.failing(ready_item(), work=work), ['Open worktrees'])
+
+    def test_starts_still_creating_their_worktree_count_as_open(self):
+        work = [{'branch': f'b{n}', 'path': f'/w{n}', 'paths': []} for n in range(7)]
+        creating = ready_item(id='b' * 12, state='planning', kickoff={'branch': 'inbox/x'})
+        self.assertEqual(self.failing(ready_item(), items=[ready_item(), creating], work=work), ['Open worktrees'])
+
+    def test_a_running_start_whose_worktree_is_listed_counts_once(self):
+        work = [{'branch': f'b{n}', 'path': f'/w{n}', 'paths': []} for n in range(7)]
+        planning = ready_item(id='b' * 12, state='planning', kickoff={'branch': 'b6'})
+        self.assertEqual(self.failing(ready_item(), items=[ready_item(), planning], work=work), [])
+
+    def test_an_unreadable_worktree_list_blocks(self):
+        checks = kickoff.gate(ready_item(), [ready_item()], {'auto': True}, KICKOFF_CONFIG, HOST, None)
+        self.assertEqual([check['check'] for check in checks if not check['ok']],
+                         ['Open worktrees', 'No open work touches the same files'])
+
+
+class KickoffTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = make_repo(self.tmp.name)
+        self.store = Store(Path(self.tmp.name) / 'store')
+        self.kickoff = kickoff.Kickoff(self.store, self.repo, dict(KICKOFF_CONFIG))
+        item = ready_item()
+        item.update(createdAt=stamp(), history=[], fingerprint='manual:x')
+        self.store.save(item)
+        self.id = item['id']
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_claim_starts_an_item_once(self):
+        self.kickoff.claim(self.id)
+        with self.assertRaisesRegex(ValueError, 'planning'):
+            self.kickoff.claim(self.id)
+
+    def test_planning_and_implementing_share_one_session_with_bypassed_permissions(self):
+        plan = kickoff.session_command('claude', 'sid', resume=False)
+        self.assertEqual(plan[plan.index('--session-id') + 1], 'sid')
+        work = kickoff.session_command('claude', 'sid', resume=True)
+        self.assertEqual(work[work.index('--resume') + 1], 'sid')
+        for command in (plan, work):
+            self.assertIn('--dangerously-skip-permissions', command)
+            self.assertFalse(set(command) & set(('--tools', '--allowedTools', '--disallowedTools', '--restricted', '--strict-mcp-config', '--permission-mode', '--sandbox')))
+
+    def plan_ready(self):
+        self.store.edit(self.id, lambda item: item.update(state='plan-ready', kickoff={
+            'branch': 'b', 'worktree': str(self.repo), 'session': 'sid', 'replies': [], 'plan': '## Steps\n1. Guard it'}))
+        prompts = []
+        self.kickoff.launch = lambda item_id, worktree, prompt, *args, **kwargs: prompts.append(prompt) or (999999, '/nonexistent')
+        return prompts
+
+    def test_plan_comments_go_with_the_reply_and_an_empty_reply_needs_one(self):
+        prompts = self.plan_ready()
+        with self.assertRaisesRegex(ValueError, 'reply or comment'):
+            self.kickoff.reply(self.id, '')
+        self.store.edit(self.id, lambda item: item.update(comments=[
+            {'id': 'c1', 'section': 'plan', 'quote': 'Guard it', 'text': 'Use a typed error instead', 'at': stamp()},
+            {'id': 'c2', 'section': 'research', 'quote': '', 'text': 'For research only', 'at': stamp()}]))
+        self.kickoff.reply(self.id, '')
+        self.assertIn('On your plan at "Guard it": Use a typed error instead', prompts[0])
+        self.assertNotIn('For research only', prompts[0])
+        item = self.store.get(self.id)
+        self.assertEqual(item['state'], 'planning')
+        self.assertEqual([c.get('sentTo') for c in item['comments']], ['planning agent', None])
+
+    def test_plan_comments_go_with_the_approval(self):
+        prompts = self.plan_ready()
+        self.store.edit(self.id, lambda item: item.update(comments=[{'id': 'c1', 'section': 'plan', 'quote': '', 'text': 'Add a snapshot test', 'at': stamp()}]))
+        self.kickoff.approve(self.id)
+        self.assertIn('Add a snapshot test', prompts[0])
+        self.assertEqual(self.store.get(self.id)['state'], 'implementing')
+
+    def test_plan_comments_come_back_when_the_run_ends_without_a_result(self):
+        self.plan_ready()
+        self.store.edit(self.id, lambda item: item.update(comments=[{'id': 'c1', 'section': 'plan', 'quote': '', 'text': 'Add a snapshot test', 'at': stamp()}]))
+        self.kickoff.approve(self.id)
+        self.assertEqual(self.store.get(self.id)['comments'][0]['run'], '/nonexistent')
+        self.kickoff.finish(self.store.get(self.id))
+        item = self.store.get(self.id)
+        self.assertEqual(item['state'], 'failed')
+        self.assertNotIn('sentAt', item['comments'][0])
+
+    def test_the_first_plan_takes_the_comments_on_the_task_and_research(self):
+        self.store.edit(self.id, lambda item: item.update(comments=[{'id': 'c1', 'section': 'research', 'quote': '', 'text': 'Skip the iPad layout', 'at': stamp()}]))
+        prompts = []
+        self.kickoff.launch = lambda item_id, worktree, prompt, *args, **kwargs: prompts.append(prompt) or (999999, '/nonexistent')
+        self.kickoff.claim(self.id)
+        self.kickoff.prepare(self.id)
+        self.assertIn('Skip the iPad layout', prompts[0])
+        self.assertEqual(self.store.get(self.id)['comments'][0]['sentTo'], 'planning agent')
+
+    def test_a_branch_belongs_to_one_item(self):
+        other = ready_item(id='b' * 12, createdAt=stamp(), history=[], fingerprint='manual:y',
+                           kickoff={'branch': self.kickoff.branch_for(self.store.get(self.id))})
+        self.store.save(other)
+        with self.assertRaisesRegex(ValueError, 'belongs to another item'):
+            self.kickoff.claim(self.id)
+        self.assertNotEqual(self.kickoff.branch_for(self.store.get(self.id)), self.kickoff.branch_for(ready_item(id='c' * 12)))
+
+    def test_each_run_reads_only_its_own_log(self):
+        script = Path(self.tmp.name) / 'fake-claude'
+        script.write_text('#!/bin/sh\nif [ -f "$0.quiet" ]; then exit 1; fi\nprintf \'{"type":"result","result":"first plan"}\\n\'\n')
+        script.chmod(0o755)
+        self.kickoff.config = {**self.kickoff.config, 'cli': str(script)}
+        first = self.kickoff.launch(self.id, str(self.repo), 'plan', 'sid', resume=False, implement=False, phase='plan')[1]
+        self.kickoff.processes[self.id].wait(10)
+        Path(f'{script}.quiet').touch()
+        second = self.kickoff.launch(self.id, str(self.repo), 'revise', 'sid', resume=True, implement=False, phase='plan')[1]
+        self.kickoff.processes[self.id].wait(10)
+        self.assertNotEqual(first, second)
+        self.assertEqual(kickoff.final_result(first)['result'], 'first plan')
+        self.assertIsNone(kickoff.final_result(second))
+
+    def test_an_unexpected_error_fails_the_start_instead_of_leaving_it_planning(self):
+        self.kickoff.claim(self.id)
+        with unittest.mock.patch.object(kickoff, 'main_checkout', lambda repo: {}['missing']):
+            self.kickoff.prepare(self.id)
+        self.assertEqual(self.store.get(self.id)['state'], 'failed')
+
+    def test_a_start_opens_the_session_in_the_main_checkout_where_the_agent_makes_its_worktree(self):
+        linked = Path(self.tmp.name) / 'server-checkout'
+        git(self.repo, 'worktree', 'add', '-q', '-b', 'server', str(linked))
+        self.kickoff = kickoff.Kickoff(self.store, linked, dict(KICKOFF_CONFIG))
+        self.kickoff.claim(self.id)
+        branch = self.store.get(self.id)['kickoff']['branch']
+        launched = []
+
+        def launch(item_id, cwd, prompt, session, resume, implement, phase):
+            launched.append((cwd, prompt, resume))
+            git(self.repo, 'worktree', 'add', '-q', '-b', branch, str(Path(self.tmp.name) / 'agent-made'))
+            log_path = self.store.logs / f'{item_id}-{phase}.log'
+            log_path.write_text(json.dumps({'type': 'result', 'result': '## Goal\nFix it', 'is_error': False}) + '\n')
+            return 999999, str(log_path)
+
+        self.kickoff.launch = launch
+        self.kickoff.prepare(self.id)
+        cwd, prompt, resume = launched[0]
+        self.assertEqual(Path(cwd).resolve(), self.repo.resolve())
+        self.assertIn(f"Set up a worktree for it the way the repository's\ninstructions say, on branch {branch}", prompt)
+        self.assertFalse(resume)
+        self.kickoff.reconcile(self.store.items())
+        item = self.store.get(self.id)
+        self.assertEqual(item['state'], 'plan-ready')
+        self.assertEqual(Path(item['kickoff']['worktree']).resolve(), (Path(self.tmp.name) / 'agent-made').resolve())
+        self.assertEqual(Path(item['kickoff']['cwd']).resolve(), self.repo.resolve())
+        self.kickoff.launch = lambda item_id, cwd, prompt, *args, **kwargs: launched.append((cwd, prompt, True)) or (999999, '/nonexistent')
+        self.kickoff.approve(self.id)
+        self.assertEqual(Path(launched[1][0]).resolve(), self.repo.resolve())
+        self.assertIn(f'in your worktree on {branch}', launched[1][1])
+
+    def test_a_worktree_on_the_branch_that_the_item_never_started_is_not_adopted(self):
+        branch = self.kickoff.branch_for(self.store.get(self.id))
+        git(self.repo, 'worktree', 'add', '-q', '-b', branch, str(Path(self.tmp.name) / 'someone-else'))
+        with self.assertRaisesRegex(ValueError, 'did not start'):
+            self.kickoff.claim(self.id)
+        self.store.edit(self.id, lambda item: item.update(state='failed', kickoff={'branch': branch}))
+        self.kickoff.claim(self.id)
+        self.assertEqual(self.store.get(self.id)['state'], 'planning')
+
+    def test_a_plan_that_left_no_worktree_on_its_branch_cannot_be_approved(self):
+        log_path = self.store.logs / 'plan.log'
+        log_path.write_text(json.dumps({'type': 'result', 'result': 'Setup failed; plan follows', 'is_error': False}) + '\n')
+        self.store.edit(self.id, lambda item: item.update(state='planning', kickoff={'branch': 'nowhere', 'pid': 999999, 'log': str(log_path)}))
+        self.kickoff.reconcile(self.store.items())
+        item = self.store.get(self.id)
+        self.assertEqual((item['state'], item['kickoff']['plan']), ('failed', 'Setup failed; plan follows'))
+        with self.assertRaisesRegex(ValueError, 'no plan waiting'):
+            self.kickoff.approve(self.id)
+
+    def test_a_finished_run_does_not_overwrite_a_stop_made_while_it_was_read(self):
+        log_path = self.store.logs / 'plan.log'
+        log_path.write_text(json.dumps({'type': 'result', 'result': 'Plan', 'is_error': False}) + '\n')
+        self.store.edit(self.id, lambda item: item.update(state='planning', kickoff={'branch': 'b', 'pid': 999999, 'log': str(log_path)}))
+        lookup = self.kickoff.worktree_of
+
+        def stop_during_lookup(branch):
+            self.kickoff.stop(self.id)
+            return lookup(branch)
+        self.kickoff.worktree_of = stop_during_lookup
+        self.kickoff.finish(self.store.get(self.id))
+        item = self.store.get(self.id)
+        self.assertEqual((item['state'], item['kickoff']['error']), ('failed', 'Stopped by the person'))
+        self.assertNotIn('plan', item['kickoff'])
+
+    def test_a_stop_before_the_launch_prevents_it(self):
+        self.kickoff.claim(self.id)
+        main = kickoff.main_checkout
+
+        def stop_then_find(repo):
+            self.kickoff.stop(self.id)
+            return main(repo)
+        launched = []
+        self.kickoff.launch = lambda *args, **kwargs: launched.append(args) or (999999, '/nonexistent')
+        with unittest.mock.patch.object(kickoff, 'main_checkout', stop_then_find):
+            self.kickoff.prepare(self.id)
+        item = self.store.get(self.id)
+        self.assertEqual(launched, [])
+        self.assertEqual((item['state'], item['kickoff']['error']), ('failed', 'Stopped by the person'))
+
+    def test_an_implementation_that_left_no_worktree_on_its_branch_fails_instead_of_waiting_in_review(self):
+        log_path = self.store.logs / 'done.log'
+        log_path.write_text(json.dumps({'type': 'result', 'result': 'Changed it', 'is_error': False}) + '\n')
+        self.store.edit(self.id, lambda item: item.update(state='implementing', kickoff={'branch': 'nowhere', 'pid': 999999, 'log': str(log_path)}))
+        self.kickoff.reconcile(self.store.items())
+        item = self.store.get(self.id)
+        self.assertEqual(item['state'], 'failed')
+        self.assertIn('no worktree is on nowhere', item['kickoff']['error'])
+        self.assertEqual(item['kickoff']['summary'], 'Changed it')
+
+    def test_a_start_whose_agent_never_launched_fails(self):
+        self.store.edit(self.id, lambda item: item.update(state='planning', kickoff={'startedAt': stamp(hours_ago=2)}))
+        self.kickoff.reconcile(self.store.items())
+        self.assertEqual(self.store.get(self.id)['state'], 'failed')
+
+    def test_the_agent_reads_its_prompt_on_stdin(self):
+        script = Path(self.tmp.name) / 'fake-claude'
+        script.write_text('#!/bin/sh\nprintf \'{"type":"result","result":"%s"}\\n\' "$(cat)"\n')
+        script.chmod(0o755)
+        self.kickoff.config = {**self.kickoff.config, 'cli': str(script)}
+        pid, log_path = self.kickoff.launch(self.id, str(self.repo), 'plan this', 'sid', resume=False, implement=False, phase='plan')
+        self.kickoff.processes[self.id].wait(10)
+        self.assertEqual(kickoff.final_result(log_path)['result'], 'plan this')
+
+    def test_a_run_without_a_result_fails(self):
+        self.store.edit(self.id, lambda item: item.update(state='planning', kickoff={'pid': 999999, 'log': '/nonexistent'}))
+        self.kickoff.reconcile(self.store.items())
+        self.assertEqual(self.store.get(self.id)['state'], 'failed')
+
+    def test_review_is_done_once_the_worktree_is_gone(self):
+        self.store.edit(self.id, lambda item: item.update(state='in-review', kickoff={'branch': 'gone', 'worktree': '/nonexistent'}))
+        self.kickoff.reconcile(self.store.items())
+        self.assertEqual(self.store.get(self.id)['state'], 'done')
+
+    def review_left(self, commit):
+        git(self.repo, 'branch', 'left')
+        if commit:
+            git(self.repo, 'worktree', 'add', '-q', str(Path(self.tmp.name) / 'left'), 'left')
+            (Path(self.tmp.name) / 'left' / 'New.swift').write_text('x')
+            git(Path(self.tmp.name) / 'left', 'add', '.')
+            git(Path(self.tmp.name) / 'left', 'commit', '-qm', 'work')
+            git(self.repo, 'worktree', 'remove', str(Path(self.tmp.name) / 'left'))
+        self.store.edit(self.id, lambda item: item.update(state='in-review', kickoff={'branch': 'left', 'worktree': '/nonexistent'}))
+        self.kickoff.reconcile(self.store.items())
+        return self.store.get(self.id)
+
+    def test_a_removed_worktree_with_an_unmerged_branch_goes_back_to_the_person(self):
+        item = self.review_left(commit=True)
+        self.assertEqual(item['state'], 'failed')
+        self.assertIn('not merged', item['kickoff']['error'])
+
+    def test_a_removed_worktree_with_a_merged_branch_is_done(self):
+        self.assertEqual(self.review_left(commit=False)['state'], 'done')
+
+    def test_open_work_lists_linked_worktrees_with_their_changes(self):
+        git(self.repo, 'worktree', 'add', '-q', '-b', 'feature', str(Path(self.tmp.name) / 'feature'))
+        (Path(self.tmp.name) / 'feature' / 'Sources' / 'New.swift').write_text('x')
+        work = kickoff.open_work(self.repo, 'main')
+        self.assertEqual([entry['branch'] for entry in work], ['feature'])
+        self.assertEqual(work[0]['paths'], ['Sources/New.swift'])
+
+
+class InboxTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = make_repo(self.tmp.name)
+        self.inbox = server.Inbox(self.repo, server.load_config(self.repo), store=Store(Path(self.tmp.name) / 'store'))
+        self.answer = dict(TRIAGE)
+        triage_module = sys.modules['server']
+        self.original = triage_module.run_structured
+        triage_module.run_structured = lambda *args, **kwargs: self.answer
+
+    def tearDown(self):
+        sys.modules['server'].run_structured = self.original
+        self.tmp.cleanup()
+
+    def add(self, title='Fix login'):
+        return sources.manual_item(self.inbox.store, title, 'details')['id']
+
+    def test_triage_routes_by_answer(self):
+        first = self.add('one')
+        self.inbox.triage(first)
+        self.assertEqual(self.inbox.store.get(first)['state'], 'ready')
+        self.answer = {**TRIAGE, 'questions': ['Which screen?']}
+        second = self.add('two')
+        self.inbox.triage(second)
+        self.assertEqual(self.inbox.store.get(second)['state'], 'needs-you')
+        self.answer = {**TRIAGE, 'forThisRepo': False}
+        third = self.add('three')
+        self.inbox.triage(third)
+        self.assertEqual(self.inbox.store.get(third)['state'], 'elsewhere')
+        self.answer = {**TRIAGE, 'duplicates': [{'ref': '8e4d98be3', 'note': 'already fixed'}]}
+        fourth = self.add('four')
+        self.inbox.triage(fourth)
+        self.assertEqual(self.inbox.store.get(fourth)['state'], 'covered')
+
+    def test_research_leaves_an_item_covered_only_when_no_subtask_is_left(self):
+        subtask = lambda title: {'title': title, 'goal': f'{title} done', 'paths': ['Sources/A'], 'size': 'M', 'separate': ''}
+        done = [{'ref': '285450f2c', 'note': 'ML-KEM already shipped'}]
+        cases = [([subtask('Backup codes')], 'ready'), ([subtask('Backup codes'), subtask('Agent approval')], 'split'), ([], 'covered')]
+        for subtasks, expected in cases:
+            self.answer = {**TRIAGE, 'duplicates': done, 'subtasks': subtasks}
+            identifier = self.add(f'KMS upgrade {expected}')
+            self.inbox.triage(identifier)
+            self.assertEqual(self.inbox.store.get(identifier)['state'], expected)
+
+    def test_each_subtask_of_a_split_item_starts_once_as_an_item_with_the_shared_research(self):
+        self.inbox.kickoff.prepare = lambda item_id: None
+        self.answer = {**TRIAGE, 'subtasks': [
+            {'title': 'Add backup codes', 'goal': 'Settings makes new codes', 'paths': ['Modules/KMS'], 'size': 'M', 'separate': ''},
+            {'title': 'Approve agents', 'goal': 'Agent approval works', 'paths': [], 'size': 'L', 'separate': 'Unrelated screens'}]}
+        parent = self.add('KMS upgrade')
+        self.inbox.store.edit(parent, lambda i: i.update(answers=[{'question': 'Which screen?', 'answer': 'Settings', 'at': 'x'}]))
+        self.inbox.triage(parent)
+        with self.assertRaisesRegex(ValueError, 'subtasks instead'):
+            self.inbox.act(parent, 'start', {})
+        run = self.inbox.store.get(parent)['triageRun']
+        with self.assertRaisesRegex(ValueError, 'Research changed'):
+            self.inbox.act(parent, 'start-subtask', {'index': 1, 'run': 'an earlier run'})
+        self.inbox.act(parent, 'start-subtask', {'index': 1, 'run': run})
+        link = self.inbox.store.get(parent)['triage']['subtasks'][1]['item']
+        child = self.inbox.store.get(link)
+        self.assertEqual((child['state'], child['source'], child['parent'], child['title']), ('planning', 'subtask', parent, 'Approve agents'))
+        self.assertEqual(child['triage']['subtasks'], [self.answer['subtasks'][1]])
+        self.assertEqual(child['triage']['paths'], TRIAGE['paths'])
+        self.assertEqual((child['triage']['approach'], child['triage']['steps'], child['triage']['diagram']), ('', [], ''))
+        self.assertEqual(child['signal']['others'], ['Add backup codes'])
+        brief = kickoff.brief(child)
+        self.assertIn('This part: Approve agents', brief)
+        self.assertIn('leave them out:\n- Add backup codes', brief)
+        self.assertIn('Scope: Agent approval works', brief)
+        self.assertIn('Which screen? → Settings', brief)
+        with self.assertRaisesRegex(ValueError, 'already started'):
+            self.inbox.act(parent, 'start-subtask', {'index': 1, 'run': run})
+        for index in (2, True, '0'):
+            with self.assertRaisesRegex(ValueError, 'Unknown subtask'):
+                self.inbox.act(parent, 'start-subtask', {'index': index, 'run': run})
+        self.assertEqual(self.inbox.store.get(parent)['state'], 'split')
+
+    def test_an_item_with_questions_and_several_subtasks_never_starts_whole(self):
+        self.answer = {**TRIAGE, 'questions': ['Which screen?'], 'subtasks': [
+            {'title': title, 'goal': title, 'paths': [], 'size': 'M', 'separate': ''} for title in ('One', 'Two')]}
+        identifier = self.add('Two parts')
+        self.inbox.triage(identifier)
+        self.assertEqual(self.inbox.store.get(identifier)['state'], 'needs-you')
+        with self.assertRaisesRegex(ValueError, 'subtasks instead'):
+            self.inbox.act(identifier, 'start', {})
+
+    def test_failed_triage_is_retryable(self):
+        self.answer = {'summary': 'incomplete'}
+        identifier = self.add()
+        self.inbox.triage(identifier)
+        item = self.inbox.store.get(identifier)
+        self.assertEqual(item['state'], 'failed')
+        self.inbox.act(identifier, 'retriage', {})
+        self.assertEqual(self.inbox.store.get(identifier)['state'], 'new')
+
+    def test_answers_send_an_item_back_to_research(self):
+        identifier = self.add()
+        with self.assertRaisesRegex(ValueError, 'new again'):
+            self.inbox.act(identifier, 'answer', {'answers': [{'question': 'Which?', 'answer': 'Login'}]})
+        self.inbox.store.edit(identifier, lambda item: item.update(state='needs-you'))
+        self.inbox.act(identifier, 'answer', {'answers': [{'question': 'Which?', 'answer': 'Login'}]})
+        item = self.inbox.store.get(identifier)
+        self.assertEqual(item['state'], 'new')
+        self.assertIn('Login', server.triage_prompt(item, '', {}, 'repo'))
+
+    def test_dismiss_and_restore(self):
+        identifier = self.add()
+        self.inbox.triage(identifier)
+        self.inbox.act(identifier, 'dismiss', {'reason': 'noise'})
+        item = self.inbox.store.get(identifier)
+        self.assertEqual((item['state'], item['decision']['reason']), ('dismissed', 'noise'))
+        self.inbox.act(identifier, 'restore', {})
+        self.assertEqual(self.inbox.store.get(identifier)['state'], 'ready')
+
+    def test_snooze_ends_on_its_own(self):
+        identifier = self.add()
+        self.inbox.triage(identifier)
+        self.inbox.act(identifier, 'snooze', {'days': 1})
+        self.inbox.store.edit(identifier, lambda item: item['decision'].update(until=time.time() - 1))
+        self.inbox.wake_snoozed(self.inbox.store.items())
+        self.assertEqual(self.inbox.store.get(identifier)['state'], 'ready')
+
+    def test_a_dismissal_during_research_wins_over_its_result(self):
+        identifier = self.add()
+
+        def dismiss_meanwhile(*args, **kwargs):
+            self.inbox.act(identifier, 'dismiss', {'reason': 'noise'})
+            return self.answer
+        sys.modules['server'].run_structured = dismiss_meanwhile
+        self.inbox.triage(identifier)
+        item = self.inbox.store.get(identifier)
+        self.assertEqual(item['state'], 'dismissed')
+        self.assertEqual(item['history'][-1]['event'], 'triage result discarded')
+
+    def test_research_takes_the_comments_once_and_gives_them_back_when_it_fails(self):
+        identifier = self.add()
+        self.inbox.act(identifier, 'comment', {'section': 'source', 'quote': 'details', 'text': 'Only on iPad'})
+        self.inbox.act(identifier, 'comment', {'section': 'plan', 'text': 'Not for research'})
+        prompts = []
+        sys.modules['server'].run_structured = lambda config, prompt, *args, **kwargs: prompts.append(prompt) or {'summary': 'broken'}
+        self.inbox.triage(identifier)
+        self.assertIn('Only on iPad', prompts[0])
+        self.assertNotIn('Not for research', prompts[0])
+        self.assertFalse(any(c.get('sentAt') for c in self.inbox.store.get(identifier)['comments']))
+        sys.modules['server'].run_structured = lambda config, prompt, *args, **kwargs: prompts.append(prompt) or self.answer
+        self.inbox.triage(identifier)
+        self.inbox.triage(identifier)
+        self.assertIn('Only on iPad', prompts[1])
+        self.assertNotIn('Only on iPad', prompts[2])
+        sent = [c for c in self.inbox.store.get(identifier)['comments'] if c['section'] == 'source'][0]
+        self.assertEqual(sent['sentTo'], 'research')
+
+    def test_a_discarded_research_result_gives_its_comments_back(self):
+        identifier = self.add()
+        self.inbox.act(identifier, 'comment', {'section': 'research', 'text': 'Only on iPad'})
+
+        def dismiss_meanwhile(*args, **kwargs):
+            self.inbox.act(identifier, 'dismiss', {'reason': 'later'})
+            return self.answer
+        sys.modules['server'].run_structured = dismiss_meanwhile
+        self.inbox.triage(identifier)
+        item = self.inbox.store.get(identifier)
+        self.assertEqual(item['state'], 'dismissed')
+        self.assertFalse(item['comments'][0].get('sentAt'))
+
+    def test_an_item_an_agent_works_on_is_not_researched_again(self):
+        identifier = self.add()
+        self.inbox.store.edit(identifier, lambda item: item.update(state='planning'))
+        with self.assertRaisesRegex(ValueError, 'planning again'):
+            self.inbox.act(identifier, 'retriage', {})
+
+    def test_only_an_unread_comment_can_be_deleted(self):
+        identifier = self.add()
+        self.inbox.act(identifier, 'comment', {'section': 'research', 'text': 'Check the iPad layout'})
+        comment = self.inbox.store.get(identifier)['comments'][0]
+        self.inbox.triage(identifier)
+        with self.assertRaisesRegex(ValueError, 'no agent has read'):
+            self.inbox.act(identifier, 'uncomment', {'comment': comment['id']})
+        self.inbox.act(identifier, 'comment', {'section': 'research', 'text': 'Second thought'})
+        second = self.inbox.store.get(identifier)['comments'][1]
+        self.inbox.act(identifier, 'uncomment', {'comment': second['id']})
+        self.assertEqual(len(self.inbox.store.get(identifier)['comments']), 1)
+        with self.assertRaisesRegex(ValueError, 'Write a comment'):
+            self.inbox.act(identifier, 'comment', {'section': 'research', 'text': ' '})
+        with self.assertRaisesRegex(ValueError, 'Unknown section'):
+            self.inbox.act(identifier, 'comment', {'section': 'nowhere', 'text': 'x'})
+
+    def test_repository_web_address_comes_from_origin(self):
+        for origin, web in [('git@github.com:org/app.git', 'https://github.com/org/app'),
+                            ('https://user@gitlab.com/group/sub/app.git', 'https://gitlab.com/group/sub/app'),
+                            ('ssh://git@github.com/org/app', 'https://github.com/org/app')]:
+            git(self.repo, 'remote', 'remove', 'origin') if 'origin' in git(self.repo, 'remote') else None
+            git(self.repo, 'remote', 'add', 'origin', origin)
+            self.assertEqual(server.web_url(self.repo), web)
+        self.assertEqual(server.web_url(self.repo, 'https://code.example/app/'), 'https://code.example/app')
+
+    def test_an_automatic_start_rechecks_a_fresh_worktree_list(self):
+        identifier = self.add()
+        self.inbox.triage(identifier)
+        self.inbox.store.edit(identifier, lambda item: item.update(score={'value': 0.95}))
+        self.inbox.store.edit_record('settings', lambda record: record.update(auto=True))
+        self.inbox.work, self.inbox.work_at = [], time.time()
+        full = [{'branch': f'b{n}', 'path': f'/w{n}', 'paths': []} for n in range(8)]
+        with unittest.mock.patch.object(server, 'broker_status', return_value=HOST), \
+                unittest.mock.patch.object(server, 'open_work', return_value=full):
+            self.inbox.kickoff_tick()
+        self.assertEqual(self.inbox.store.get(identifier)['state'], 'ready')
+        self.assertIn('Open worktrees', [check['check'] for check in self.inbox.gates[identifier] if not check['ok']])
+
+    def test_a_failed_meeting_is_retried_later_and_on_poll(self):
+        self.inbox.sources['superwhisper'] = sources.SuperwhisperSource({'recordings': self.tmp.name})
+        self.inbox.store.edit_record('meetings', lambda r: r.update(meetings={'7': {'status': 'pending', 'datetime': 'd'}}))
+        sys.modules['server'].run_structured = unittest.mock.Mock(side_effect=ValueError('busy'))
+        self.inbox.sources['superwhisper'].meeting_text = lambda recording: 'text'
+        self.inbox.extract('7')
+        meeting = self.inbox.store.record('meetings')['meetings']['7']
+        self.assertEqual((meeting['status'], meeting['attempts']), ('failed', 1))
+        self.assertEqual(self.inbox.next_job(), (None, None))
+        old = (datetime.now(timezone.utc) - timedelta(minutes=11)).isoformat()
+        self.inbox.store.edit_record('meetings', lambda r: r['meetings']['7'].update(extractedAt=old))
+        self.assertEqual(self.inbox.next_job(), ('extract', '7'))
+        self.inbox.store.edit_record('meetings', lambda r: r['meetings']['7'].update(attempts=3))
+        self.assertEqual(self.inbox.next_job(), (None, None))
+        self.inbox.retry_meetings()
+        self.assertEqual(self.inbox.next_job(), ('extract', '7'))
+
+    def test_recover_restarts_interrupted_triage(self):
+        identifier = self.add()
+        self.inbox.store.edit(identifier, lambda item: item.update(state='triaging'))
+        self.inbox.recover()
+        self.assertEqual(self.inbox.store.get(identifier)['state'], 'new')
+
+    def test_meeting_actions_become_items(self):
+        recordings = Path(self.tmp.name) / 'recordings' / '7'
+        recordings.mkdir(parents=True)
+        (recordings / 'meta.json').write_text(json.dumps({'kind': 'meeting', 'segments': [{'speaker': 0, 'text': 'hi'}]}))
+        self.inbox.sources['superwhisper'] = sources.SuperwhisperSource({'recordings': str(recordings.parent)})
+        self.inbox.store.edit_record('meetings', lambda r: r.update(meetings={'7': {'status': 'pending', 'datetime': 'd'}}))
+        self.answer = {'actions': [{'title': 'Add retry to login', 'detail': '', 'quote': 'retry', 'speaker': 'Ann',
+                                    'owner': '', 'mine': True}, {'title': '  ', 'detail': '', 'quote': '', 'speaker': '', 'owner': '', 'mine': False}]}
+        self.assertEqual(self.inbox.next_job(), ('extract', '7'))
+        self.inbox.extract('7')
+        meeting = self.inbox.store.record('meetings')['meetings']['7']
+        self.assertEqual(meeting['status'], 'extracted')
+        self.assertEqual([item['title'] for item in self.inbox.store.items()], ['Add retry to login'])
+
+
+class ConfigTests(unittest.TestCase):
+    def write(self, text):
+        handle = tempfile.NamedTemporaryFile('w', suffix='.toml', delete=False)
+        handle.write(text)
+        handle.close()
+        self.addCleanup(os.unlink, handle.name)
+        return handle.name
+
+    def test_unknown_settings_fail(self):
+        with self.assertRaisesRegex(ValueError, 'kickoff.treshold'):
+            server.load_config('.', self.write('[kickoff]\ntreshold = 0.5\n'))
+
+    def test_sentry_needs_org_and_project(self):
+        with self.assertRaisesRegex(ValueError, 'org and project'):
+            server.load_config('.', self.write('[sources.sentry]\norg = "a"\n'))
+
+    def test_defaults_fill_in(self):
+        config = server.load_config('.', self.write('[sources.superwhisper]\nsince-days = 3\n[kickoff]\nthreshold = 0.7\n'))
+        self.assertEqual(config['sources']['superwhisper']['since-days'], 3)
+        self.assertEqual(config['sources']['superwhisper']['interval'], 120)
+        self.assertEqual(config['kickoff']['threshold'], 0.7)
+        self.assertEqual(config['kickoff']['max-worktrees'], 8)
+
+
+class HttpTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        repo = make_repo(self.tmp.name)
+        inbox = server.Inbox(repo, server.load_config(repo), store=Store(Path(self.tmp.name) / 'store'))
+        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        self.port = self.httpd.server_address[1]
+        server.Handler.inbox, server.Handler.token, server.Handler.port = inbox, 'tok', self.port
+        threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.tmp.cleanup()
+
+    def call(self, path, body=None, token='tok', host=None):
+        request = urllib.request.Request(f'http://127.0.0.1:{self.port}{path}', method='POST' if body is not None else 'GET',
+                                         data=json.dumps(body).encode() if body is not None else None,
+                                         headers={'X-Inbox-Token': token, **({'Host': host} if host else {})})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read() or b'{}') if 'json' in response.headers['Content-Type'] else None
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, json.loads(error.read() or b'{}')
+
+    def test_api_needs_the_token(self):
+        self.assertEqual(self.call('/api/state', token='wrong')[0], 401)
+        self.assertEqual(self.call('/api/state')[0], 200)
+
+    def test_foreign_host_is_refused(self):
+        self.assertEqual(self.call('/api/state', host='evil.example')[0], 403)
+
+    def test_unchanged_revision_returns_no_items(self):
+        status, state = self.call('/api/state')
+        _, again = self.call(f"/api/state?revision={state['revision']}")
+        self.assertEqual(again, {'revision': state['revision'], 'unchanged': True})
+
+    def test_add_item_and_act_on_it(self):
+        status, created = self.call('/api/items', {'title': 'Add retry', 'text': 'why'})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call(f"/api/items/{created['id']}/dismiss", {'reason': 'later'})[0], 200)
+        _, state = self.call('/api/state')
+        self.assertEqual(state['items'][0]['state'], 'dismissed')
+
+    def test_bad_requests_are_explained(self):
+        self.assertEqual(self.call('/api/items', {'title': ''}), (400, {'error': 'Give the task a title'}))
+        self.assertEqual(self.call('/api/items/zzz/dismiss', {})[0], 404)
+        self.assertEqual(self.call('/api/items/' + 'a' * 12 + '/dismiss', {})[0], 404)
+
+    def test_summary_lists_what_needs_the_person_first_and_only_the_best_ready_items(self):
+        store = server.Handler.inbox.store
+        def put(title, state, value=0.5, **extra):
+            identifier = self.call('/api/items', {'title': title})[1]['id']
+            store.edit(identifier, lambda item: item.update(state=state, score={'value': value}, **extra))
+            return identifier
+        for index in range(7):
+            put(f'Ready {index}', 'ready', value=index / 10)
+        put('Crash', 'failed', kickoff={'error': 'Clone failed\nsecond line'})
+        plan = put('Plan', 'plan-ready', kickoff={'branch': 'claude/inbox-plan'})
+        put('Asks', 'needs-you', triage={'questions': ['Which screen?', 'Which build?']})
+        put('Building', 'implementing', kickoff={'branch': 'claude/inbox-build', 'startedAt': '2026-12-18T08:00:00+00:00'})
+        put('Gone', 'dismissed')
+        store.edit_record('sources', lambda record: record.update(sentry={'ok': False, 'error': 'HTTPError: 401'}, superwhisper={'ok': True}))
+        status, summary = self.call('/api/summary')
+        self.assertEqual(status, 200)
+        groups = {group['key']: group for group in summary['groups']}
+        self.assertEqual([group['key'] for group in summary['groups']], ['needs-you', 'review', 'working', 'ready'])
+        self.assertEqual([item['title'] for item in groups['needs-you']['items']], ['Plan', 'Asks', 'Crash'])
+        self.assertEqual([item['detail'] for item in groups['needs-you']['items']], ['claude/inbox-plan', '2 questions', 'Clone failed'])
+        self.assertEqual(groups['needs-you']['items'][0]['id'], plan)
+        self.assertEqual(groups['working']['items'][0]['since'], '2026-12-18T08:00:00+00:00')
+        self.assertEqual(groups['ready']['count'], 7)
+        self.assertEqual([item['title'] for item in groups['ready']['items']], [f'Ready {index}' for index in (6, 5, 4, 3, 2)])
+        self.assertEqual(summary['sourceErrors'], [{'name': 'sentry', 'error': 'HTTPError: 401'}])
+        self.assertEqual(self.call('/api/summary', token='wrong')[0], 401)
+
+    def test_summary_breaks_score_ties_like_the_page_and_counts_only_subtasks_left_to_start(self):
+        store = server.Handler.inbox.store
+        def put(title, state, value, updated, **extra):
+            identifier = self.call('/api/items', {'title': title})[1]['id']
+            item = {**store.get(identifier), 'state': state, 'score': {'value': value}, 'updatedAt': updated, **extra}
+            write_json(store.path(identifier), item)
+            return identifier
+        for index in range(6):
+            put(f'Tied {index}', 'ready', 0.6, f'2026-12-18T08:0{index}:00+00:00')
+        put('Unscored', 'ready', None, '2026-12-18T09:00:00+00:00')
+        child = put('Backup codes', 'planning', 0.6, '2026-12-18T08:00:00+00:00')
+        subtasks = [{'title': 'Backup codes', 'item': child}, {'title': 'Agents'}, {'title': 'Limits', 'item': 'gone00000000'}]
+        put('KMS upgrade', 'split', 0.6, '2026-12-18T08:00:00+00:00', triage={'subtasks': subtasks})
+        put('All started', 'split', 0.6, '2026-12-18T07:00:00+00:00', triage={'subtasks': [{'title': 'Only', 'item': child}]})
+        groups = {group['key']: group for group in self.call('/api/summary')[1]['groups']}
+        self.assertEqual([item['title'] for item in groups['ready']['items']], [f'Tied {index}' for index in (5, 4, 3, 2, 1)])
+        self.assertEqual([item['detail'] for item in groups['needs-you']['items']], ['2 subtasks to start', 'Every subtask started'])
+
+
+if __name__ == '__main__':
+    unittest.main()

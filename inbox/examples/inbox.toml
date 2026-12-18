@@ -1,0 +1,24 @@
+# <repo>/.config/inbox.toml
+name = "inbox"
+target = "main"
+
+[triage]
+agent = "claude"
+
+[sources.sentry]
+org = "acme"
+project = "acme-ios"
+query = "is:unresolved"
+period = "14d"
+interval = 600
+
+[sources.superwhisper]
+since-days = 7
+
+[kickoff]
+auto = false
+threshold = 0.8
+branch = "inbox/{slug}-{short}"
+max-running = 2
+max-per-day = 4
+max-worktrees = 8

@@ -22,6 +22,7 @@ self-contained and optional.
 | [resource-broker](resource-broker) | One global build lock makes every agent wait for every other agent's build, even while the Mac sits half idle. A native LaunchAgent admits as many builds as the cores, memory and thermal state allow, and releases a crashed holder the moment it exits. |
 | [worktree-simulator](worktree-simulator) | Worktrees that share a simulator overwrite each other's app, Keychain and data. Each worktree gets its own device, created and deleted with it. |
 | [menu-bar](menu-bar) | Whether a build waits for the Mac, a lock or the merge queue only shows when you ask the terminal. A menu bar app shows the CPU and memory split between brokered builds and everything else, who holds or waits for what, and each repository's merge queue. |
+| [inbox](inbox) | Crashes and meeting action items need reading before anyone codes, and agents can do the reading. A local page researches each item with a read-only agent, scores whether it's worth doing, asks only what blocks it, and starts the clear ones as a plan in their own worktree for you to approve. |
 | [design-canvas](design-canvas) | Design tools draw pictures of an iOS app and leave code to guess. An early canvas where every screen is a SwiftUI tree built from tokens and components, drawn with iOS's own look and inspectable by people and agents. |
 
 I wrote about the workflow behind the session broker in
