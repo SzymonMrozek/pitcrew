@@ -3563,7 +3563,7 @@ if '--output-last-message' in sys.argv:
                 process.wait = Mock(side_effect=KeyboardInterrupt)
             return process
         with patch.object(m.subprocess, 'Popen', side_effect=popen), self.assertRaises(KeyboardInterrupt):
-            m.validate_batch(self.review.store, self.root, self.batch_config(['sleep', '30', '{commit}']), first['id'])
+            m.validate_batch(self.review.store, self.root, self.batch_config(['sh', '-c', 'sleep 30', '{commit}']), first['id'])
         (batch,) = m.batch_for(self.review.store, first['id'])
         self.assertEqual((batch['status'], batch['interrupted']), ('failed', True))
         self.assertFalse(m.validating_batch(self.review.store, first['id']))
