@@ -24,6 +24,10 @@ polling two local sources every two seconds:
   the review's interactions, the review sent to its agent, its approval and
   the times a review page was active, so the app never reads the store's files
   itself.
+- **inbox**: each inbox store's `server.json` names the tool as `inbox`, the
+  running server's address and its PID. The app asks for `/api/summary` with
+  the token in `X-Inbox-Token`; the server picks the groups and the items
+  worth showing, so the card only draws them.
 
 `PitcrewMenuBarCore` holds everything that isn't a view: wire format,
 decoding, discovery, formatting. The app target holds the views, the icon and
@@ -52,6 +56,9 @@ the polling model.
    it.** The shared server outlives the worktree in its `--repo` argument, so
    discovery reads the path of the server's stderr, which is
    `<store>/shared-server.log`, and falls back to resolving `--repo`.
+   An inbox server is found by its working directory and `--repo`, and its
+   store by the `server.json` that names the inbox, never by the store's name,
+   which each repository configures.
 
 ## Incidental choices
 
@@ -77,7 +84,7 @@ the polling model.
   polls, as holders come and go or a reason wraps, moves the whole window, and
   so does switching to a card of another height. Every card therefore sits in
   one fixed-height scroll view, the tab strip and the rows below it show on
-  every tab (Open merge queue is disabled without a queue), and list rows keep
+  every tab (Open inbox and Open merge queue are disabled without one), and list rows keep
   to one line with the full text in a tooltip, since their text changes between
   polls. `--render` draws the card whole instead, at least that tall, because
   `ImageRenderer` can't draw a `ScrollView`.

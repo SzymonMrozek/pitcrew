@@ -5,7 +5,15 @@ import PitcrewMenuBarCore
 enum Tab: Hashable {
     case broker
     case reviews
+    case inbox(InboxStore)
     case queue(ReviewStore)
+}
+
+struct InboxState: Equatable {
+    var reading: InboxReading
+    /// The server its store records, kept apart from the reading so the page opens while a summary fails.
+    var server: InboxServer?
+    var updated: Date
 }
 
 struct QueueState: Equatable {
@@ -46,6 +54,8 @@ final class Monitor {
     private(set) var stores: [ReviewStore] = []
     private(set) var queues: [ReviewStore: QueueState] = [:]
     private(set) var reviews: [ReviewStore: ReviewsState] = [:]
+    private(set) var inboxStores: [InboxStore] = []
+    private(set) var inboxes: [InboxStore: InboxState] = [:]
     /// Whether macOS keeps the app's notifications from showing as banners.
     private(set) var notificationsOff = false
     var selection: Tab = .broker
@@ -56,23 +66,29 @@ final class Monitor {
     @ObservationIgnored private var polling: [Task<Void, Never>] = []
     @ObservationIgnored private var brokerRefreshing = false
     @ObservationIgnored private var queuesRefreshing = false
+    @ObservationIgnored private var inboxesRefreshing = false
     @ObservationIgnored private var lastDiscovery = Date.distantPast
     @ObservationIgnored private let storesKey = "reviewStores"
+    @ObservationIgnored private let inboxStoresKey = "inboxStores"
 
     static let interval: Duration = .seconds(2)
     static let discoveryInterval: TimeInterval = 30
 
-    /// Watches `stores` alone when given; otherwise the stores saved last time and those discovery finds.
-    /// Posts a notification through `notifier` when a review's new interaction is ready or a sent review fails.
-    init(client: BrokerClient = BrokerClient(), stores: [ReviewStore]? = nil, notifier: ReviewNotifier? = nil) {
+    /// Watches `stores` and `inboxStores` alone when given; otherwise the stores saved last time and those discovery
+    /// finds. Posts a notification through `notifier` when a review's new interaction is ready or a sent review fails.
+    init(client: BrokerClient = BrokerClient(), stores: [ReviewStore]? = nil, inboxStores: [InboxStore] = [],
+         notifier: ReviewNotifier? = nil) {
         self.client = client
         self.notifier = notifier
         discovers = stores == nil
         if let stores {
             self.stores = stores
+            self.inboxStores = inboxStores
         } else {
             let saved = UserDefaults.standard.stringArray(forKey: storesKey) ?? []
             self.stores = saved.map(ReviewStore.init(path:)).filter(\.exists)
+            let savedInboxes = UserDefaults.standard.stringArray(forKey: inboxStoresKey) ?? []
+            self.inboxStores = savedInboxes.map(InboxStore.init(path:)).filter(\.exists)
         }
     }
 
@@ -93,6 +109,12 @@ final class Monitor {
             },
             Task { [weak self] in
                 while !Task.isCancelled {
+                    await self?.refreshInboxes()
+                    try? await Task.sleep(for: Monitor.interval)
+                }
+            },
+            Task { [weak self] in
+                while !Task.isCancelled {
                     await self?.refreshNotificationSettings()
                     try? await Task.sleep(for: Monitor.interval)
                 }
@@ -100,11 +122,13 @@ final class Monitor {
         ]
     }
 
-    /// Reads both sources at once; each applies its own result when it arrives.
+    /// Reads every source at once; each applies its own result when it arrives. Queues go first: their pass
+    /// discovers the inboxes.
     func refresh() async {
         async let broker: Void = refreshBroker()
-        async let queues: Void = refreshQueues()
-        _ = await (broker, queues)
+        await refreshQueues()
+        await refreshInboxes()
+        _ = await broker
     }
 
     func refreshNow() {
@@ -167,17 +191,48 @@ final class Monitor {
         }
     }
 
+    private func refreshInboxes() async {
+        guard !inboxesRefreshing else { return }
+        inboxesRefreshing = true
+        defer { inboxesRefreshing = false }
+        await withTaskGroup(of: (InboxStore, InboxServer?, InboxReading).self) { group in
+            for store in inboxStores {
+                group.addTask { (store, store.server(), await readInbox(of: store)) }
+            }
+            for await (store, server, reading) in group where inboxStores.contains(store) {
+                if inboxes[store]?.reading == reading, inboxes[store]?.server == server {
+                    inboxes[store]?.updated = Date()
+                } else {
+                    inboxes[store] = InboxState(reading: reading, server: server, updated: Date())
+                }
+            }
+        }
+    }
+
+    /// Review stores from running review servers; inbox stores from running inbox servers and from the Git common
+    /// directories that hold a review store, so an inbox whose server stopped stays listed, saying so.
     private func discover() async {
-        let found = await Task.detached(priority: .utility) {
-            ProcessScanner.reviewStores()
+        let known = stores
+        let (found, foundInboxes) = await Task.detached(priority: .utility) {
+            let reviewStores = ProcessScanner.reviewStores()
+            let commons = Set((known + reviewStores).map { URL(fileURLWithPath: $0.path).deletingLastPathComponent().path })
+            return (reviewStores, ProcessScanner.inboxStores() + commons.flatMap(InboxStore.stores(inCommonDirectory:)))
         }.value
         let merged = Array(Set(stores + found)).filter(\.exists).sorted { $0.path < $1.path }
-        guard merged != stores else { return }
-        stores = merged
-        queues = queues.filter { merged.contains($0.key) }
-        reviews = reviews.filter { merged.contains($0.key) }
-        UserDefaults.standard.set(merged.map(\.path), forKey: storesKey)
-        if case let .queue(store) = selection, !merged.contains(store) { selection = .broker }
+        if merged != stores {
+            stores = merged
+            queues = queues.filter { merged.contains($0.key) }
+            reviews = reviews.filter { merged.contains($0.key) }
+            UserDefaults.standard.set(merged.map(\.path), forKey: storesKey)
+            if case let .queue(store) = selection, !merged.contains(store) { selection = .broker }
+        }
+        let mergedInboxes = Array(Set(inboxStores + foundInboxes)).filter(\.exists).sorted { $0.path < $1.path }
+        if mergedInboxes != inboxStores {
+            inboxStores = mergedInboxes
+            inboxes = inboxes.filter { mergedInboxes.contains($0.key) }
+            UserDefaults.standard.set(mergedInboxes.map(\.path), forKey: inboxStoresKey)
+            if case let .inbox(store) = selection, !mergedInboxes.contains(store) { selection = .broker }
+        }
     }
 
     var brokerStatus: BrokerStatus? {
@@ -185,7 +240,19 @@ final class Monitor {
         return nil
     }
 
-    var tabs: [Tab] { [.broker, .reviews] + stores.map(Tab.queue) }
+    var tabs: [Tab] { [.broker, .reviews] + inboxStores.map(Tab.inbox) + stores.map(Tab.queue) }
+
+    /// "Inbox", with the repository's folder when several repositories have one.
+    func tabTitle(of store: InboxStore) -> String {
+        inboxStores.count > 1 ? "Inbox · \(store.repositoryName)" : "Inbox"
+    }
+
+    /// The inbox the Open inbox row opens: on an Inbox tab that repository's alone, elsewhere the first whose server
+    /// runs, whether or not its last summary arrived.
+    var inboxPage: URL? {
+        if case let .inbox(store) = selection { return inboxes[store]?.server?.page }
+        return inboxStores.lazy.compactMap { self.inboxes[$0]?.server?.page }.first
+    }
 
     /// Reviews across every repository by what they wait for.
     var reviewCounts: (ready: Int, working: Int, attention: Int) {

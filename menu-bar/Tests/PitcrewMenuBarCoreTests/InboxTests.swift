@@ -1,0 +1,95 @@
+import Foundation
+import PitcrewMenuBarCore
+import Testing
+@testable import PitcrewMenuBar
+
+struct InboxTests {
+    static let json = """
+    {"repository": "app", "auto": true,
+     "groups": [
+       {"key": "needs-you", "count": 2, "items": [
+         {"id": "9b498eaf0205", "title": "KMS upgrade", "state": "plan-ready", "source": "superwhisper", "score": 0.6,
+          "detail": "claude/inbox-kms-upgrade-9b498e", "since": "2026-12-18T08:00:00+00:00"},
+         {"id": "1ec7fbde5143", "title": "Crash on launch", "state": "failed", "source": "sentry", "score": 0.2,
+          "detail": "Clone failed", "since": null}]},
+       {"key": "review", "count": 0, "items": []},
+       {"key": "working", "count": 1, "items": [
+         {"id": "e2f0889c0000", "title": "Trades picker", "state": "implementing", "source": "manual", "score": 0.6,
+          "detail": "claude/inbox-trades", "since": "2026-12-18T08:00:00.123456+00:00"}]},
+       {"key": "ready", "count": 7, "items": [
+         {"id": "aaaa00000000", "title": "Retry", "state": "ready", "source": "manual", "score": 0.84, "detail": "", "since": null}]}],
+     "sourceErrors": [{"name": "sentry", "error": "HTTPError: 401"}]}
+    """
+
+    @Test func decodesTheSummaryAndCountsWhatNeedsThePerson() throws {
+        let summary = try InboxSummary.decode(Data(Self.json.utf8))
+        #expect(summary.auto)
+        #expect(summary.count("needs-you") == 2)
+        #expect(summary.count("ready") == 7)
+        #expect(summary.count("missing") == 0)
+        #expect(summary.failed == 1)
+        #expect(summary.sourceErrors.map(\.name) == ["sentry"])
+        #expect(summary.sourceErrors.map(\.error) == ["HTTPError: 401"])
+    }
+
+    @Test func describesEachRowByWhatItWaitsFor() throws {
+        let summary = try InboxSummary.decode(Data(Self.json.utf8))
+        let now = try #require(Timestamp.parse("2026-12-18T08:12:00+00:00"))
+        let rows = summary.groups.flatMap(\.items).map { InboxCard.detail(of: $0, now: now) }
+        #expect(rows == ["Plan ready to approve · claude/inbox-kms-upgrade-9b498e", "Clone failed",
+                         "Building · 12m · claude/inbox-trades", "Ready · 84%"])
+    }
+
+    @Test func opensTheInboxPageOnOneItemWithItsToken() throws {
+        let server = try #require(InboxServer(url: "http://127.0.0.1:8741/#secret"))
+        #expect(server.page.absoluteString == "http://127.0.0.1:8741/#secret")
+        #expect(server.page(item: "9b498eaf0205").absoluteString == "http://127.0.0.1:8741/?item=9b498eaf0205#secret")
+        #expect(server.summaryRequest.value(forHTTPHeaderField: "X-Inbox-Token") == "secret")
+        #expect(server.summaryRequest.url?.path == "/api/summary")
+        #expect(InboxServer(url: "http://example.com:8741/#secret") == nil)
+    }
+
+    @Test func findsTheRepositoryOfARunningInboxServer() {
+        let cwd = "/work/app"
+        #expect(ProcessScanner.inboxRepository(["python3", "/work/app/Tools/pitcrew/inbox/server.py", "serve"], workingDirectory: cwd) == cwd)
+        #expect(ProcessScanner.inboxRepository(["python3", "inbox/server.py", "--repo", "../other", "serve"], workingDirectory: cwd) == "/work/other")
+        #expect(ProcessScanner.inboxRepository(["python3", "/tools/inbox/server.py", "--repo=/work/other", "serve"], workingDirectory: cwd) == "/work/other")
+        #expect(ProcessScanner.inboxRepository(["python3", "/work/app/inbox/server.py", "url"], workingDirectory: cwd) == nil)
+        #expect(ProcessScanner.inboxRepository(["python3", "/work/app/local-review/server.py", "--serve"], workingDirectory: cwd) == nil)
+    }
+
+    @Test func listsOnlyStoresWhoseServerRecordNamesTheInbox() throws {
+        let common = NSTemporaryDirectory() + "pmb-inbox-\(getpid())-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: common) }
+        for (name, record) in [("app-inbox", #"{"tool": "inbox", "url": "http://127.0.0.1:1/#t", "pid": 999999}"#),
+                               ("review", #"{"url": "http://127.0.0.1:2/#t"}"#)] {
+            try FileManager.default.createDirectory(atPath: common + "/" + name, withIntermediateDirectories: true)
+            try Data(record.utf8).write(to: URL(fileURLWithPath: common + "/\(name)/server.json"))
+        }
+        let stores = InboxStore.stores(inCommonDirectory: common)
+        #expect(stores.map(\.path) == [common + "/app-inbox"])
+        #expect(stores.first?.server() == nil)
+    }
+
+    @MainActor
+    @Test func opensTheSelectedInboxWhileItsSummaryFails() async throws {
+        let root = NSTemporaryDirectory() + "pmb-inbox-open-\(getpid())-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        func store(_ name: String, port: Int) throws -> InboxStore {
+            try FileManager.default.createDirectory(atPath: root + "/" + name, withIntermediateDirectories: true)
+            let record = #"{"tool": "inbox", "url": "http://127.0.0.1:\#(port)/#tok", "pid": \#(getpid())}"#
+            try Data(record.utf8).write(to: URL(fileURLWithPath: root + "/\(name)/server.json"))
+            return InboxStore(path: root + "/" + name)
+        }
+        let first = try store("a-inbox", port: 9), second = try store("b-inbox", port: 10)
+        let monitor = Monitor(client: BrokerClient(socketPath: root + "/none.sock"), stores: [], inboxStores: [first, second])
+        await monitor.refresh()
+        guard case .failed = monitor.inboxes[first]?.reading else {
+            Issue.record("expected a failed summary, got \(String(describing: monitor.inboxes[first]?.reading))")
+            return
+        }
+        #expect(monitor.inboxPage?.absoluteString == "http://127.0.0.1:9/#tok")
+        monitor.selection = .inbox(second)
+        #expect(monitor.inboxPage?.absoluteString == "http://127.0.0.1:10/#tok")
+    }
+}
