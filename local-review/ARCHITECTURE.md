@@ -314,7 +314,11 @@ Each of these cost real debugging time.
   killed launch that got no prompt leaves no transcript. It then allows the
   connected connectors' tools with `apply_flag_settings`, since `--allowedTools`
   and `dontAsk` deny them otherwise and `mcp__*` allows nothing, and only then
-  sends the prompt. The agent's stdout still goes straight to its log, so
+  sends the prompt. If the list still never arrives, the prompt goes in anyway:
+  the agent reports what it couldn't reach, as a desktop session would. A merge
+  request withdrawn while the gate waits is stopped before a relaunch or the
+  prompt, since the wait can last minutes. Run as a script, the gate is the
+  agent's parent for the whole run, which the inbox uses to keep one PID. The agent's stdout still goes straight to its log, so
   control answers are read back from there. An account that never had
   connectors waits once for the list and isn't relaunched;
   `claude-connectors.json` in the store remembers that it has some.

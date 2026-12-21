@@ -97,7 +97,7 @@ def read_json_safely(path):
 def as_gated_run(fake):
     """Claude deliveries go through connector_gate.run_to_end; this hands a subprocess.run-style fake the command, prompt
     and log that run gets."""
-    def run(command, *, cwd, env, prompt, log_path, seen_path):
+    def run(command, *, cwd, env, prompt, log_path, seen_path, wanted=None):
         assert Path(seen_path).name == 'claude-connectors.json'
         with open(log_path, 'w') as log:
             return fake(command, cwd=cwd, env=env, input=prompt, stdout=log).returncode
@@ -5522,6 +5522,9 @@ for line in sys.stdin:
                 reconnected.add(request['serverName'])
             answer(event['request_id'])
         elif request['subtype'] == 'apply_flag_settings':
+            if scenario.get('rejectSettings'):
+                print(json.dumps({'type': 'control_response', 'response': {'subtype': 'error', 'request_id': event['request_id'], 'error': 'rejected'}}), flush=True)
+                continue
             (state / f'settings-{launch}.json').write_text(json.dumps(request['settings']))
             answer(event['request_id'])
     elif event['type'] == 'user':
@@ -5553,10 +5556,12 @@ class ConnectorGateTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def run_gate(self, launches, recovers=()):
-        env = {**self.env, 'FAKE_CLAUDE_SCENARIO': json.dumps({'launches': launches, 'recovers': list(recovers)})}
+    def run_gate(self, launches, recovers=(), wanted=None, **scenario):
+        env = {**self.env, 'FAKE_CLAUDE_SCENARIO': json.dumps({'launches': launches, 'recovers': list(recovers), **scenario})}
         returncode = connector_gate.run_to_end([str(self.cli), '--print'], cwd=str(self.root), env=env, prompt='Fix it.',
-                                               log_path=self.log, seen_path=self.seen)
+                                               log_path=self.log, seen_path=self.seen, wanted=wanted)
+        if returncode is None:
+            return None, None, []
         events = [json.loads(line) for line in self.log.read_text().splitlines() if line.startswith('{')]
         return returncode, next(event for event in events if event.get('subtype') == 'connector_gate'), events
 
@@ -5624,6 +5629,39 @@ class ConnectorGateTests(unittest.TestCase):
         self.assertIsNone(gate.run(process, 'Fix it.', lambda old: None))
         self.assertIsNotNone(process.poll())
         self.assertFalse((self.state / 'prompt.txt').exists())
+
+    def test_rejected_allow_rules_are_reported_and_the_prompt_still_goes_in(self):
+        returncode, report, _ = self.run_gate([[[connector('claude.ai Figma', 'connected')]]], rejectSettings=True)
+        self.assertEqual(returncode, 0)
+        self.assertEqual((report['connected'], report['allowed']), (['claude.ai Figma'], False))
+        self.assertEqual((self.state / 'prompt.txt').read_text(), 'Fix it.')
+
+    def test_a_run_no_longer_wanted_stops_before_the_prompt(self):
+        self.seen.write_text('{}')
+        checks = []
+        returncode, _, _ = self.run_gate([[[]]], wanted=lambda: checks.append(1) and False)
+        self.assertIsNone(returncode)
+        self.assertEqual(len(self.launches()), 1, 'A withdrawn run is not relaunched')
+        self.assertFalse((self.state / 'prompt.txt').exists())
+
+    def test_withdrawal_while_connectors_settle_stops_before_the_prompt(self):
+        returncode, _, _ = self.run_gate([[[connector('claude.ai Figma', 'connected')]]], wanted=lambda: False)
+        self.assertIsNone(returncode)
+        self.assertFalse((self.state / 'prompt.txt').exists())
+
+    def test_script_mode_appends_to_the_callers_log_and_exits_with_the_agent(self):
+        prompt = self.root / 'prompt.txt'
+        prompt.write_text('From a file.')
+        self.log.write_text('')
+        env = {**self.env, 'FAKE_CLAUDE_SCENARIO': json.dumps({'launches': [[[connector('claude.ai Figma', 'connected')]]]})}
+        with self.log.open('a') as log:
+            result = subprocess.run([sys.executable, str(TOOL / 'connector_gate.py'), '--log', str(self.log), '--prompt-file', str(prompt),
+                                     '--seen', str(self.seen), '--', str(self.cli), '--print'], cwd=self.root, env=env,
+                                    stdout=log, stderr=subprocess.STDOUT, timeout=60)
+        self.assertEqual(result.returncode, 0, self.log.read_text())
+        self.assertEqual((self.state / 'prompt.txt').read_text(), 'From a file.')
+        self.assertEqual(connector_gate.last_note(self.log)['connected'], ['claude.ai Figma'])
+        self.assertIn('"Done: From a file."', self.log.read_text())
 
     def test_tool_rule_matches_the_cli_tool_prefix(self):
         self.assertEqual(connector_gate.tool_rule('claude.ai Claude Docs'), 'mcp__claude_ai_Claude_Docs')

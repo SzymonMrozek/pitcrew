@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
-import threading
+import sys
 import uuid
 
 import session as session_view
@@ -17,10 +17,13 @@ from store import (ACTIVE_KICKOFF, FIRST_PLAN_SECTIONS, PLAN_SECTIONS, claim_com
                    release_comments, slug, take_comments)
 from triage import CLAUDE_ACCESS, agent_cli, clean_env, source_text
 
+# local-review runs the same agents for reviews and merges and owns the gate. Loading it by path keeps local-review's
+# server.py from shadowing this tool's.
+CONNECTOR_GATE = Path(__file__).resolve().parent.parent / 'local-review' / 'connector_gate.py'
+
+
 def load_connector_gate():
-    """local-review runs the same agents for reviews and merges and owns the gate. Loading it by path keeps
-    local-review's server.py from shadowing this tool's."""
-    spec = importlib.util.spec_from_file_location('connector_gate', Path(__file__).resolve().parent.parent / 'local-review' / 'connector_gate.py')
+    spec = importlib.util.spec_from_file_location('connector_gate', CONNECTOR_GATE)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -330,48 +333,16 @@ class Kickoff:
         run = f'{item_id}-{phase}-{uuid.uuid4().hex[:8]}'
         log_path, prompt_path = self.store.logs / f'{run}.log', self.store.logs / f'{run}.prompt'
         prompt_path.write_text(prompt)
+        # The gate is the agent's parent for the whole run, so the PID recorded here survives its relaunches and a server
+        # restart, and stopping the run's process group stops both.
+        command = [sys.executable, str(CONNECTOR_GATE), '--log', str(log_path), '--prompt-file', str(prompt_path),
+                   '--seen', str(self.store.root / 'claude-connectors.json'), '--', *session_command(cli, session, resume)]
         log_path.write_text('')
-        gate = connector_gate.Gate(session_command(cli, session, resume), cwd=cwd, env=clean_env(), log_path=log_path,
-                                   seen_path=self.store.root / 'claude-connectors.json', start_new_session=True)
-        process = gate.spawn()
+        with open(log_path, 'a') as output:
+            process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                       env=clean_env(), start_new_session=True)
         self.processes[item_id] = process
-        threading.Thread(target=self.hand_prompt, args=(item_id, gate, process, prompt, str(log_path)), daemon=True).start()
         return process.pid, str(log_path)
-
-    def hand_prompt(self, item_id, gate, process, prompt, log_path):
-        """Sends the prompt once the agent's claude.ai connectors settle. A relaunch records its PID under the store lock
-        before the old process stops, so a poll never reads the run as finished; a run stopped or replaced meanwhile gets
-        no relaunch. A server that stops before the prompt is sent ends the agent without one, and the run fails."""
-        def relaunch(old):
-            replacement = []
-
-            def swap(item):
-                kickoff = item.get('kickoff') or {}
-                if item.get('state') in ACTIVE_KICKOFF and kickoff.get('log') == log_path and kickoff.get('pid') == old.pid:
-                    replacement.append(gate.spawn())
-                    kickoff['pid'] = replacement[0].pid
-                    self.processes[item_id] = replacement[0]
-            try:
-                self.store.edit(item_id, swap)
-            except KeyError:
-                pass
-            return replacement[0] if replacement else None
-
-        try:
-            gate.run(process, prompt, relaunch)
-        except Exception as error:  # noqa: BLE001 - a gate that dies silently would leave the agent waiting forever
-            gate.stop(self.processes.get(item_id) or process)
-            self.note(item_id, 'agent not started', f'{type(error).__name__}: {error}')
-            return
-        report = gate.report or {}
-        if report.get('unavailable') or report.get('listMissing'):
-            self.note(item_id, 'claude.ai connectors unavailable', ', '.join(report.get('unavailable') or []) or 'the connector list did not load')
-
-    def note(self, item_id, event, detail):
-        try:
-            self.store.edit(item_id, lambda item: log(item, event, detail))
-        except KeyError:
-            pass
 
     def claim(self, item_id, auto=False, implement=False):
         """Marks the item first, so a second click or the next gate pass can't start it twice; prepare does the slow part.
@@ -552,6 +523,7 @@ class Kickoff:
     def finish(self, item):
         finished = item['kickoff'].get('log', '')
         result = final_result(finished)
+        gate = connector_gate.last_note(finished) or {}
         worktree = self.worktree_of(item['kickoff'].get('branch'))
 
         def change(item):
@@ -562,6 +534,8 @@ class Kickoff:
             kickoff.pop('pid', None)
             if worktree:
                 kickoff['worktree'] = worktree
+            if gate.get('unavailable') or gate.get('listMissing'):
+                log(item, 'claude.ai connectors unavailable', ', '.join(gate.get('unavailable') or []) or 'the connector list did not load')
             if item['state'] == 'replying':
                 # An answer only adds to the conversation; the item waits where it did.
                 item['state'] = waited_state(item)

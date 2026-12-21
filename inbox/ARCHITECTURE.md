@@ -185,13 +185,14 @@ Replace these freely:
   the first stream-json message, and kickoff keeps each one in a file beside
   its log.
 - **Connectors load after a headless run starts.** During a claude.ai outage a
-  run planned and implemented without Figma. Kickoff hands its prompt to
-  local-review's `connector_gate.py`, loaded by path so local-review's
-  `server.py` can't shadow this one. The gate holds the prompt until the
-  connectors settle and may relaunch the agent; the relaunch records its PID on
-  the item under the store lock before the first process stops, so a poll
-  never reads the killed launch as a finished run. A server that stops before
-  the prompt goes in ends that agent without one, and the run fails.
+  run planned and implemented without Figma. Kickoff starts local-review's
+  `connector_gate.py` as a detached script that runs the agent, holds the
+  prompt file until the connectors settle, and may relaunch the CLI. The item
+  records the gate's PID, which stays the same through relaunches, so a poll
+  never reads a killed launch as the run ending. The gate outlives a server
+  restart, and stopping the run's process group stops the gate and its agent.
+  Kickoff loads the module by path only to read the gate's note from the log,
+  so local-review's `server.py` can't shadow this one.
 - **Pages poll while someone types.** The page redraws only when the server's
   revision changes, never while a text field has focus, and keeps drafts and
   open cards across redraws.

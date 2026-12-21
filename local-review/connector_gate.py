@@ -5,8 +5,11 @@
 without them. The gate starts the CLI with stream-json input, which waits for its first message, and asks it for
 `mcp_status` until the connectors settle. It reconnects the ones that failed, relaunches the CLI when the list never
 arrived, allows the connected connectors' tools for agents that run with an allow list, and only then sends the prompt.
-The agent's stdout goes straight to its log file, so it outlives the process that started it; control answers are read
-back from that log."""
+The agent's stdout goes straight to its log file; control answers are read back from that log.
+
+Run as a script, it is the agent's parent for its whole run, so a caller that must outlive it, such as the inbox server,
+starts this detached and tracks one PID that never changes, even when the gate relaunches the CLI."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -50,9 +53,11 @@ class Gate:
     it. The CLI's global config names the connectors that ever connected; `seen_path` remembers the ones the gate saw,
     for a config that doesn't."""
 
-    def __init__(self, command, *, cwd, env, log_path, seen_path=None, start_new_session=False, clock=time):
+    def __init__(self, command, *, cwd, env, log_path, seen_path=None, wanted=None, start_new_session=False, clock=time):
+        """`wanted()` returning false (a withdrawn approval) stops the agent before a relaunch or the prompt."""
         self.command, self.cwd, self.env = stream_command(command), cwd, env
         self.log_path, self.seen_path = Path(log_path), Path(seen_path) if seen_path else None
+        self.wanted = wanted
         self.start_new_session = start_new_session
         self.clock = clock
         self.offset = 0
@@ -183,10 +188,23 @@ class Gate:
         with open(self.log_path, 'a') as log:
             log.write(json.dumps({'type': 'system', 'subtype': 'connector_gate', **report}) + '\n')
 
+    def still_wanted(self, process):
+        if self.wanted is None or self.wanted():
+            return True
+        self.stop(process)
+        return False
+
+    def allow(self, process, connected):
+        """Agents with an allow list can call the connected connectors' tools only after this; False when the CLI
+        never accepted the rules, so the log says why those tools were denied."""
+        settings = {'subtype': 'apply_flag_settings', 'settings': {'permissions': {'allow': [tool_rule(name) for name in connected]}}}
+        return any(self.request(process, settings) is not None for _ in range(2))
+
     def run(self, process, prompt, relaunch):
-        """Sends the prompt once the connectors settle and returns the process that got it, or None when `relaunch`
-        gave none back (the run was stopped or replaced). `relaunch(old)` starts the replacement with `spawn`, records
-        it wherever the caller tracks the agent, and returns it; the gate stops the old process afterwards."""
+        """Sends the prompt once the connectors settle and returns the process that got it, or None when the run is no
+        longer wanted or `relaunch` gave none back. `relaunch(old)` starts the replacement with `spawn` and returns it;
+        the gate stops the old process afterwards. When the list never arrives after the last launch, the prompt still
+        goes in: the agent then works, and reports what it couldn't reach, as a desktop session without them would."""
         launches = 1
         while True:
             connectors = self.settle(process)
@@ -195,6 +213,8 @@ class Gate:
             if connectors or launches > len(RELAUNCH_PAUSES) or not self.expects_connectors():
                 break
             self.clock.sleep(RELAUNCH_PAUSES[launches - 1])
+            if not self.still_wanted(process):
+                return None
             replacement = relaunch(process)
             self.stop(process)
             if replacement is None:
@@ -204,12 +224,12 @@ class Gate:
         connected = [server['name'] for server in connectors if server.get('status') == 'connected']
         if connectors:
             self.remember_connectors()
-        if connected:
-            self.request(process, {'subtype': 'apply_flag_settings',
-                                   'settings': {'permissions': {'allow': [tool_rule(name) for name in connected]}}})
+        allowed = self.allow(process, connected) if connected else True
+        if not self.still_wanted(process):
+            return None
         self.note({'launches': launches, 'connected': connected,
                    'unavailable': [server['name'] for server in connectors if server.get('status') != 'connected'],
-                   'listMissing': not connectors and self.expects_connectors()})
+                   'listMissing': not connectors and self.expects_connectors(), 'allowed': allowed})
         try:
             process.stdin.write(user_message(prompt))
             process.stdin.close()
@@ -218,9 +238,45 @@ class Gate:
         return process
 
 
-def run_to_end(command, *, cwd, env, prompt, log_path, seen_path=None):
-    """A gated run the caller waits for, with nothing else tracking the agent: its exit status."""
-    Path(log_path).write_text('')
-    gate = Gate(command, cwd=cwd, env=env, log_path=log_path, seen_path=seen_path)
+def run_to_end(command, *, cwd, env, prompt, log_path, seen_path=None, wanted=None, fresh_log=True):
+    """A gated run the caller waits for: the agent's exit status, or None when it was stopped as no longer wanted."""
+    if fresh_log:
+        Path(log_path).write_text('')
+    gate = Gate(command, cwd=cwd, env=env, log_path=log_path, seen_path=seen_path, wanted=wanted)
     process = gate.run(gate.spawn(), prompt, lambda old: gate.spawn())
-    return process.wait()
+    return None if process is None else process.wait()
+
+
+def last_note(log_path):
+    """The gate's report in an agent log, or None when it wrote none."""
+    note = None
+    try:
+        with open(log_path) as log:
+            for line in log:
+                if '"connector_gate"' in line:
+                    try:
+                        note = json.loads(line)
+                    except ValueError:
+                        pass
+    except OSError:
+        return None
+    return note
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Run a headless Claude command once its claude.ai connectors settle.')
+    parser.add_argument('--log', required=True, help='The agent log, which the caller created and this appends to')
+    parser.add_argument('--prompt-file', required=True)
+    parser.add_argument('--seen', help='Marker file remembering that this account has claude.ai connectors')
+    parser.add_argument('command', nargs=argparse.REMAINDER, help='The claude command, after --')
+    arguments = parser.parse_args(argv)
+    command = arguments.command[1:] if arguments.command[:1] == ['--'] else arguments.command
+    if not command:
+        parser.error('a claude command is required after --')
+    returncode = run_to_end(command, cwd=os.getcwd(), env=dict(os.environ), prompt=Path(arguments.prompt_file).read_text(),
+                            log_path=arguments.log, seen_path=arguments.seen, fresh_log=False)
+    return 1 if returncode is None else returncode
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

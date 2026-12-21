@@ -38,12 +38,12 @@ def agent_cli(origin):
     return provider, label, cli
 
 
-def run_agent(provider, command, *, cwd, env, log_path, prompt):
+def run_agent(provider, command, *, cwd, env, log_path, prompt, wanted=None):
     """`prompt` is what the agent reads on stdin. Claude gets it as its first message once its claude.ai connectors
-    settle; see connector_gate."""
+    settle, unless `wanted()` turned false meanwhile; see connector_gate."""
     if provider == 'claude':
         return connector_gate.run_to_end(command, cwd=cwd, env=env, prompt=prompt, log_path=log_path,
-                                         seen_path=Path(log_path).parent / 'claude-connectors.json')
+                                         seen_path=Path(log_path).parent / 'claude-connectors.json', wanted=wanted)
     with Path(log_path).open('w') as log:
         return subprocess.run(command, cwd=cwd, input=prompt, stdout=log, stderr=subprocess.STDOUT, text=True, env=env).returncode
 
@@ -123,6 +123,12 @@ def deliver(path):
         return  # A withdrawn approval leaves the queue without launching an agent.
 
 
+def still_pending(path, request_id):
+    """A merge request nobody withdrew or finished: a Claude agent still waiting for its connectors gets the prompt only then."""
+    current = read_json(path, None)
+    return bool(current) and current.get('id') == request_id and current.get('status') == 'pending'
+
+
 def unfinished_merge(path):
     """The approval while it is pending, working or its merge process still runs; a merge its exited worker landed is recorded first."""
     current = read_json(path, None)
@@ -180,7 +186,10 @@ def deliver_reserved(path, prompt=None):
         else:
             command = [cli, 'exec', '--cd', request['repo'], '--sandbox', 'danger-full-access', '-c', 'approval_policy="never"',
                        '--output-last-message', str(output), '-']
-        returncode = run_agent(provider, command, cwd=request['repo'], env=env, log_path=log_path, prompt=request['prompt'])
+        returncode = run_agent(provider, command, cwd=request['repo'], env=env, log_path=log_path, prompt=request['prompt'],
+                               wanted=lambda: still_pending(path, request_id))
+        if returncode is None:
+            return
         response = final_response(provider, log_path, output)
         update(status='blocked', delivery='finished' if returncode == 0 else 'failed',
                summary=response.strip() or 'The agent stopped without merging. Copy the request into your agent chat to continue.')
@@ -238,7 +247,10 @@ def deliver_merge_conversation(path, request, provider, label, cli, update):
     log_path = path.with_name(request['id'] + '-agent.log')
     output = path.with_name(request['id'] + '-agent-response.txt')
     returncode = run_agent(provider, command, cwd=request['repo'], env=env, log_path=log_path,
-                           prompt=request['prompt'] if provider == 'claude' else None)
+                           prompt=request['prompt'] if provider == 'claude' else None,
+                           wanted=lambda: still_pending(path, request['id']))
+    if returncode is None:
+        return
     if returncode:
         response = final_response(provider, log_path, output).strip()
         update(status='blocked', delivery='failed', summary=response or f'Could not send the merge request to {label}. Resume the saved request.')
