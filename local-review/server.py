@@ -2,6 +2,7 @@
 """Local, persistent Git review. Python standard library only."""
 import argparse
 from contextlib import closing, contextmanager
+import copy
 import difflib
 from datetime import datetime, timezone
 import fcntl
@@ -35,7 +36,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.31.0'
+RELEASE = '0.31.1'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -544,6 +545,32 @@ def read_json(path, default):
         return default
 
 
+POLLED_JSON = {}
+POLLED_JSON_LOCK = threading.Lock()
+
+
+def read_polled_json(path, default):
+    """`read_json` for the store files every queue and reviews poll walks: a file whose inode, size and modification
+    time match its last read isn't opened again. Hundreds of reviews make that walk thousands of file reads, which a
+    loaded machine can stretch past a client's timeout. Returns a copy, so callers may change it."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return default
+    key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    with POLLED_JSON_LOCK:
+        cached = POLLED_JSON.get(path)
+    if cached is None or cached[0] != key:
+        value = read_json(path, None)
+        if value is None:
+            return default
+        # Keyed by the stat taken before the read: a file replaced in between is read again on the next poll.
+        cached = (key, value)
+        with POLLED_JSON_LOCK:
+            POLLED_JSON[path] = cached
+    return copy.deepcopy(cached[1])
+
+
 def process_alive(pid):
     if not isinstance(pid, int) or pid <= 0:
         return False
@@ -616,7 +643,7 @@ def queue_requests(store):
     requests = []
     paths = list((store / 'queue-history').glob('*.json')) + list(store.glob('*-merge-request.json'))
     for path in paths:
-        request = read_json(path, None)
+        request = read_polled_json(path, None)
         if not request:
             continue
         request = {**request, 'path': str(path)}
@@ -1242,13 +1269,13 @@ def active_reviews(store):
     remotes = remote_names(store.parent)
     candidates = {}
     for path in (store / 'reviews').glob('*.json'):
-        saved = read_json(path, None)
+        saved = read_polled_json(path, None)
         if not saved or not saved.get('branch') or reviews_own_target(saved['branch'], saved.get('target') or '', remotes):
             continue
         git_dir = checkout_git_dir(saved['repo'])
         if checked_out_branch(git_dir) != saved['branch']:
             continue
-        session = read_json(store / f'{saved["sessionId"]}.json', None)
+        session = read_polled_json(store / f'{saved["sessionId"]}.json', None)
         request = requests.get(saved['sessionId'])
         if session is None or (request and request['status'] == 'merged'):
             continue
@@ -1270,7 +1297,7 @@ def review_activity(store, saved, session, request):
     iterations = session.get('iterations') or []
     latest = iterations[-1] if iterations else None
     pending = session.get('pendingIteration')
-    handoff = read_json(store / f'{saved["sessionId"]}-review-handoff.json', None)
+    handoff = read_polled_json(store / f'{saved["sessionId"]}-review-handoff.json', None)
     if handoff and handoff['status'] == 'running' and handoff.get('workerPid') and not process_alive(handoff['workerPid']):
         handoff = {**handoff, 'status': 'failed', 'summary': handoff.get('summary') or 'The agent stopped before reporting back.'}
     # Time on an earlier interaction, in a tab left open on it, doesn't show the latest one.

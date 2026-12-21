@@ -2598,6 +2598,22 @@ class ReviewTests(unittest.TestCase):
         m.write_json(Path(first['path']), {**first, 'status': 'working', 'workerPid': exited.pid, 'mergePid': os.getpid()})
         self.assertEqual(self.review.merge_queue()['current'], first['id'])
 
+    def test_polled_json_reads_each_change_and_hands_out_copies(self):
+        path = self.review.store / 'polled.json'
+        self.assertEqual(m.read_polled_json(path, 'missing'), 'missing')
+        m.write_json(path, {'status': 'pending', 'commits': ['a']})
+        first = m.read_polled_json(path, None)
+        first['commits'].append('changed by a caller')
+        self.assertEqual(m.read_polled_json(path, None), {'status': 'pending', 'commits': ['a']}, 'A caller\'s change stays its own')
+        m.write_json(path, {'status': 'merged', 'commits': ['a']})
+        self.assertEqual(m.read_polled_json(path, None)['status'], 'merged', 'A replaced file is read again')
+        stat = path.stat()
+        path.write_text(path.read_text().replace('merged', 'failed'))
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))
+        self.assertEqual(m.read_polled_json(path, None)['status'], 'failed', 'A file rewritten in place with the same size is read again')
+        path.unlink()
+        self.assertIsNone(m.read_polled_json(path, None))
+
     def test_active_reviews_tell_what_each_live_review_waits_for(self):
         store = self.review.store
         state = lambda: [(r['branch'], r['state']) for r in m.active_reviews(store)]
