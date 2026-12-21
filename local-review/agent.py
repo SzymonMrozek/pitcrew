@@ -13,8 +13,9 @@ import uuid
 
 import threading
 
-from server import (AGENT_LABELS, ANTIGRAVITY_DATA_DIR, ORIGIN_PROVIDERS, clean_env, early_prompt, env_prefix,
-                    next_while_merging, process_alive, queue_slot, read_json, record_landed_merge, write_json)
+from server import (AGENT_LABELS, ANTIGRAVITY_DATA_DIR, ORIGIN_PROVIDERS, RESTART_PAUSE_PROMPT, clean_env, early_prompt, env_prefix,
+                    next_while_merging, process_alive, queue_slot, read_json, record_landed_merge, restart_resume_prompt,
+                    update_restart_entry, write_json)
 
 CLAUDE_TOOLS = ('Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash')
 # These conversations take the message and reply on their own; delivery confirms receipt, not the reply.
@@ -292,8 +293,37 @@ def deliver_review(path):
         update(status='failed', finishedAt=datetime.now(timezone.utc).isoformat(), summary=f'Sending the review failed: {error}')
 
 
+def deliver_restart(path, review, phase):
+    """Send a paused agent the restart notice (`pause`) or the message to continue (`resume`), as a review is sent."""
+    path = Path(path)
+    store = path.parent
+    entry = next((entry for entry in (read_json(path, None) or {}).get('sessions', []) if entry['review'] == review), None)
+    if not entry or (entry.get(phase) or {}).get('status') != 'sending':
+        return
+    prompt = RESTART_PAUSE_PROMPT if phase == 'pause' else restart_resume_prompt(entry)
+    output = path.with_name(f'restart-{review}-{phase}-response.txt')
+    log_path = path.with_name(f'restart-{review}-{phase}.log')
+    try:
+        provider, label, cli = agent_cli(entry['agent'])
+        env = conversation_env(entry['agent'])
+        command = conversation_command(provider, cli, entry['agent'].get('sessionId'), prompt, env)
+        with log_path.open('w') as log:
+            result = subprocess.run(command, cwd=entry['repo'], input=prompt if provider == 'claude' else None,
+                                    stdout=log, stderr=subprocess.STDOUT, text=True, env=env)
+        if provider in QUEUED_PROVIDERS and result.returncode == 0:
+            update_restart_entry(store, review, phase, status='delivered', summary=f'Queued in the {label} conversation.')
+            return
+        response = final_response(provider, log_path, output).strip()
+        update_restart_entry(store, review, phase, status='finished' if result.returncode == 0 else 'failed',
+                             summary=response[-500:] or f'{label} stopped without replying.')
+    except Exception as error:
+        update_restart_entry(store, review, phase, status='failed', summary=f'Sending failed: {error}')
+
+
 if __name__ == '__main__':
     if sys.argv[1] == '--review':
         deliver_review(sys.argv[2])
+    elif sys.argv[1] == '--restart':
+        deliver_restart(*sys.argv[2:5])
     else:
         deliver(sys.argv[1])

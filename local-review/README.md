@@ -439,6 +439,48 @@ and send again for the next round. The button stays disabled while the agent is
 mid-request (an interaction is recorded as begun but not finished), while it
 handles the previous review, and once a merge is requested.
 
+## Pause for a restart
+
+Before restarting the Mac, `--prepare-restart` asks every agent whose review
+is **Agent working** or answering a sent review to stop at a safe point: start
+nothing long, stop its background commands, leave the worktree and the open
+interaction as they are, and end its turn with a note of what remains. It
+records them in `<git-common-dir>/<name>/restart.json` and prints them as
+JSON, with the approvals still merging, which a restart interrupts.
+
+```bash
+review --prepare-restart        # before the restart
+review --resume-after-restart   # after it
+```
+
+Codex and Antigravity conversations get the notice the way **Send to agent**
+reaches them. A running Claude turn takes no message from outside, so the
+notice waits in `~/.local/state/local-review/restart-pause/<session>.json`
+until `restart_hook.py`, a `PostToolUse` hook, hands it to that session after
+its next tool call. A session in one long command reads it when the command
+ends. Register the hook in the repository's `.claude/settings.json`; the shell
+test keeps it free while no notice waits:
+
+```json
+{"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command":
+  "for notice in \"$HOME\"/.local/state/local-review/restart-pause/*.json; do [ -e \"$notice\" ] && [ -f \"$CLAUDE_PROJECT_DIR/<path>/local-review/restart_hook.py\" ] && exec python3 \"$CLAUDE_PROJECT_DIR/<path>/local-review/restart_hook.py\"; break; done; exit 0"}]}]}}
+```
+
+After the restart, `--resume-after-restart` starts the shared review server,
+then asks each agent it paused to continue, the way **Send to agent** does:
+Claude resumes in the background, Codex and Antigravity get a queued message.
+It skips a Claude session that is still mid-turn, which never stopped, and a
+review that is no longer live in the same worktree and branch, and drops
+notices no session picked up. Both commands wait up to 15 seconds for Codex
+and Antigravity deliveries, so their report says whether each was queued; a
+resumed Claude turn runs in the background. Running it again retries only the
+deliveries that failed or were interrupted, such as an Antigravity
+conversation before the app was open; the rest get one message. The shared server records the repository's
+launcher and main checkout in `shared-server.json` (`restart`); without a
+configured launcher, that is `server.py` at the same path in the main
+checkout, which outlives the worktree that started the server. So the
+[menu bar app](../menu-bar) can run both commands while no server runs.
+
 ## Approve and merge
 
 **Approve & merge** shows a summary of the full branch. **Ask agent to merge**
