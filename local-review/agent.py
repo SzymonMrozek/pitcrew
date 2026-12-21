@@ -13,6 +13,7 @@ import uuid
 
 import threading
 
+import connector_gate
 from server import (AGENT_LABELS, ANTIGRAVITY_DATA_DIR, ORIGIN_PROVIDERS, RESTART_PAUSE_PROMPT, clean_env, early_prompt, env_prefix,
                     next_while_merging, process_alive, queue_slot, read_json, record_landed_merge, restart_resume_prompt,
                     update_restart_entry, write_json)
@@ -35,6 +36,16 @@ def agent_cli(origin):
     if not cli:
         raise ValueError(f'{label} CLI is unavailable. Copy the saved request into your agent chat.')
     return provider, label, cli
+
+
+def run_agent(provider, command, *, cwd, env, log_path, prompt):
+    """`prompt` is what the agent reads on stdin. Claude gets it as its first message once its claude.ai connectors
+    settle; see connector_gate."""
+    if provider == 'claude':
+        return connector_gate.run_to_end(command, cwd=cwd, env=env, prompt=prompt, log_path=log_path,
+                                         seen_path=Path(log_path).parent / 'claude-connectors.json')
+    with Path(log_path).open('w') as log:
+        return subprocess.run(command, cwd=cwd, input=prompt, stdout=log, stderr=subprocess.STDOUT, text=True, env=env).returncode
 
 
 def agentapi(cli, *args):
@@ -169,11 +180,9 @@ def deliver_reserved(path, prompt=None):
         else:
             command = [cli, 'exec', '--cd', request['repo'], '--sandbox', 'danger-full-access', '-c', 'approval_policy="never"',
                        '--output-last-message', str(output), '-']
-        with log_path.open('w') as log:
-            result = subprocess.run(command, cwd=request['repo'], input=request['prompt'],
-                                    stdout=log, stderr=subprocess.STDOUT, text=True, env=env)
+        returncode = run_agent(provider, command, cwd=request['repo'], env=env, log_path=log_path, prompt=request['prompt'])
         response = final_response(provider, log_path, output)
-        update(status='blocked', delivery='finished' if result.returncode == 0 else 'failed',
+        update(status='blocked', delivery='finished' if returncode == 0 else 'failed',
                summary=response.strip() or 'The agent stopped without merging. Copy the request into your agent chat to continue.')
     except Exception as error:
         update(status='blocked', delivery='failed', summary=f'Agent delivery failed: {error}')
@@ -228,10 +237,9 @@ def deliver_merge_conversation(path, request, provider, label, cli, update):
         return
     log_path = path.with_name(request['id'] + '-agent.log')
     output = path.with_name(request['id'] + '-agent-response.txt')
-    with log_path.open('w') as log:
-        result = subprocess.run(command, cwd=request['repo'], input=request['prompt'] if provider == 'claude' else None,
-                                stdout=log, stderr=subprocess.STDOUT, text=True, env=env)
-    if result.returncode:
+    returncode = run_agent(provider, command, cwd=request['repo'], env=env, log_path=log_path,
+                           prompt=request['prompt'] if provider == 'claude' else None)
+    if returncode:
         response = final_response(provider, log_path, output).strip()
         update(status='blocked', delivery='failed', summary=response or f'Could not send the merge request to {label}. Resume the saved request.')
         return
@@ -279,15 +287,14 @@ def deliver_review(path):
         provider, label, cli = agent_cli(handoff['agent'])
         env = conversation_env(handoff['agent'])
         command = conversation_command(provider, cli, handoff['agent'].get('sessionId'), handoff['prompt'], env)
-        with log_path.open('w') as log:
-            result = subprocess.run(command, cwd=handoff['repo'], input=handoff['prompt'] if provider == 'claude' else None,
-                                    stdout=log, stderr=subprocess.STDOUT, text=True, env=env)
-        if provider in QUEUED_PROVIDERS and result.returncode == 0:
+        returncode = run_agent(provider, command, cwd=handoff['repo'], env=env, log_path=log_path,
+                               prompt=handoff['prompt'] if provider == 'claude' else None)
+        if provider in QUEUED_PROVIDERS and returncode == 0:
             update(status='delivered', finishedAt=datetime.now(timezone.utc).isoformat(),
                    summary=f'Review queued in the original {label} conversation. Follow its reply there, then refresh to review the changes.')
             return
         response = final_response(provider, log_path, output).strip()
-        update(status='finished' if result.returncode == 0 else 'failed', finishedAt=datetime.now(timezone.utc).isoformat(),
+        update(status='finished' if returncode == 0 else 'failed', finishedAt=datetime.now(timezone.utc).isoformat(),
                summary=response or f'{label} stopped without replying. Open the conversation to continue.')
     except Exception as error:
         update(status='failed', finishedAt=datetime.now(timezone.utc).isoformat(), summary=f'Sending the review failed: {error}')
@@ -307,14 +314,13 @@ def deliver_restart(path, review, phase):
         provider, label, cli = agent_cli(entry['agent'])
         env = conversation_env(entry['agent'])
         command = conversation_command(provider, cli, entry['agent'].get('sessionId'), prompt, env)
-        with log_path.open('w') as log:
-            result = subprocess.run(command, cwd=entry['repo'], input=prompt if provider == 'claude' else None,
-                                    stdout=log, stderr=subprocess.STDOUT, text=True, env=env)
-        if provider in QUEUED_PROVIDERS and result.returncode == 0:
+        returncode = run_agent(provider, command, cwd=entry['repo'], env=env, log_path=log_path,
+                               prompt=prompt if provider == 'claude' else None)
+        if provider in QUEUED_PROVIDERS and returncode == 0:
             update_restart_entry(store, review, phase, status='delivered', summary=f'Queued in the {label} conversation.')
             return
         response = final_response(provider, log_path, output).strip()
-        update_restart_entry(store, review, phase, status='finished' if result.returncode == 0 else 'failed',
+        update_restart_entry(store, review, phase, status='finished' if returncode == 0 else 'failed',
                              summary=response[-500:] or f'{label} stopped without replying.')
     except Exception as error:
         update_restart_entry(store, review, phase, status='failed', summary=f'Sending failed: {error}')

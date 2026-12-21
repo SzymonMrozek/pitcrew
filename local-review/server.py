@@ -36,9 +36,11 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.31.1'
+RELEASE = '0.32.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
+# The Python files a merge or review delivery runs, copied into the runtime folder that outlives the launching worktree.
+RUNTIME_SCRIPTS = ('server.py', 'agent.py', 'connector_gate.py')
 GIT = 'git'
 WEB_ASSETS = ('index.html', 'app.mjs', 'context.mjs', 'definitions.mjs', 'diff.mjs', 'highlight.mjs', 'modules.mjs', 'review-time.mjs', 'stats.mjs', 'summary.mjs', 'files.mjs', 'element-feedback.mjs', 'comment-cursor.svg', 'style.css', 'queue.html', 'queue.mjs', 'overview.html', 'overview.mjs', 'markdown.mjs', 'vendor/marked.mjs', 'vendor/mermaid.min.js')
 DEFAULTS = {
@@ -5032,7 +5034,7 @@ def newer_release(release):
 
 
 def runtime_version():
-    return digest(b''.join((ASSETS / name).read_bytes() for name in ('server.py', 'agent.py', *WEB_ASSETS)))
+    return digest(b''.join((ASSETS / name).read_bytes() for name in (*RUNTIME_SCRIPTS, *WEB_ASSETS)))
 
 
 def shared_server(store, root, base, version):
@@ -5363,7 +5365,7 @@ def main():
     # The shared server must still launch merge workers after its source worktree is removed.
     AGENT_RUNTIME = store / 'runtime' / version
     AGENT_RUNTIME.mkdir(parents=True, exist_ok=True)
-    for name in ('server.py', 'agent.py'):
+    for name in RUNTIME_SCRIPTS:
         (AGENT_RUNTIME / name).write_bytes((ASSETS / name).read_bytes())
     # Keep assets in memory so merging this tool's own worktree can remove it safely.
     server.assets = {name: (ASSETS / name).read_bytes() for name in WEB_ASSETS}

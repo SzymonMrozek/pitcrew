@@ -45,7 +45,9 @@ Keep these, whatever your stack.
    conversation.** Every run has the access of a session the person starts in
    the repository with permission checks bypassed: their settings, hooks, MCP
    servers, skills and every tool, so it can check a package registry or a
-   service the way they would. Research and planning are told not to change
+   service the way they would. Kickoff runs get their prompt only once their
+   claude.ai connectors have loaded, through local-review's
+   `connector_gate.py`. Research and planning are told not to change
    files; nothing else stops them. Each research run is a new session.
    Meeting extraction is the one run without tools, settings or MCP servers,
    outside the repository: it reads what other people said, which must not
@@ -179,8 +181,17 @@ Replace these freely:
   whatever the umask.
 - **List flags swallow a trailing prompt.** Flags such as `--allowedTools`
   take every argument after them, so a prompt placed last became a tool name
-  and the CLI exited with "Input must be provided". Prompts go in on stdin,
-  and kickoff keeps each one in a file beside its log.
+  and the CLI exited with "Input must be provided". Prompts go in on stdin as
+  the first stream-json message, and kickoff keeps each one in a file beside
+  its log.
+- **Connectors load after a headless run starts.** During a claude.ai outage a
+  run planned and implemented without Figma. Kickoff hands its prompt to
+  local-review's `connector_gate.py`, loaded by path so local-review's
+  `server.py` can't shadow this one. The gate holds the prompt until the
+  connectors settle and may relaunch the agent; the relaunch records its PID on
+  the item under the store lock before the first process stops, so a poll
+  never reads the killed launch as a finished run. A server that stops before
+  the prompt goes in ends that agent without one, and the run fails.
 - **Pages poll while someone types.** The page redraws only when the server's
   revision changes, never while a text field has focus, and keeps drafts and
   open cards across redraws.

@@ -26,6 +26,7 @@ from unittest.mock import Mock, patch
 TOOL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOL))
 from agent import deliver, deliver_restart, deliver_review, hold_until_finished, require_codex_queue  # noqa: E402
+import connector_gate  # noqa: E402
 import restart_hook  # noqa: E402
 
 spec = importlib.util.spec_from_file_location('review_server', TOOL / 'server.py')
@@ -91,6 +92,16 @@ def read_json_safely(path):
         return json.loads(path.read_text())
     except (OSError, ValueError):
         return {}
+
+
+def as_gated_run(fake):
+    """Claude deliveries go through connector_gate.run_to_end; this hands a subprocess.run-style fake the command, prompt
+    and log that run gets."""
+    def run(command, *, cwd, env, prompt, log_path, seen_path):
+        assert Path(seen_path).name == 'claude-connectors.json'
+        with open(log_path, 'w') as log:
+            return fake(command, cwd=cwd, env=env, input=prompt, stdout=log).returncode
+    return run
 
 
 class ReviewTests(unittest.TestCase):
@@ -887,7 +898,7 @@ class ReviewTests(unittest.TestCase):
         first = launch(self.root)
         self.assertEqual(first, origin + '?review=' + self.review.session_id + '#persisted-token')
         runtime = self.review.store / 'runtime' / m.read_json(metadata, {})['version']
-        for name in ('server.py', 'agent.py'):
+        for name in m.RUNTIME_SCRIPTS:
             self.assertEqual((runtime / name).read_bytes(), (m.ASSETS / name).read_bytes())
         worktree = self.root / 'second-review'
         self.git('worktree', 'add', '-b', 'second-feature', str(worktree), 'main')
@@ -1007,7 +1018,7 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(kwargs['input'], m.restart_resume_prompt(entry))
             kwargs['stdout'].write(json.dumps({'type': 'result', 'result': 'Continued and finished.'}) + '\n')
             return subprocess.CompletedProcess(command, 0)
-        with patch('agent.subprocess.run', side_effect=resume):
+        with patch('agent.connector_gate.run_to_end', side_effect=as_gated_run(resume)):
             deliver_restart(store / 'restart.json', self.review.session_id, 'resume')
         resume = m.read_json(store / 'restart.json', {})['sessions'][0]['resume']
         self.assertEqual((resume['status'], resume['summary']), ('finished', 'Continued and finished.'))
@@ -1071,7 +1082,7 @@ class ReviewTests(unittest.TestCase):
     def test_legacy_launcher_cannot_replace_the_upgraded_running_server(self):
         metadata = self.review.store / 'shared-server.json'
         legacy_assets = self.review.common / 'legacy-review-tool'
-        for name in ('server.py', 'agent.py', *m.WEB_ASSETS):
+        for name in (*m.RUNTIME_SCRIPTS, *m.WEB_ASSETS):
             destination = legacy_assets / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes((m.ASSETS / name).read_bytes())
@@ -1108,7 +1119,7 @@ class ReviewTests(unittest.TestCase):
         metadata = self.review.store / 'shared-server.json'
         def copy_tool(name, release):
             assets = self.review.common / name
-            for asset in ('server.py', 'agent.py', *m.WEB_ASSETS):
+            for asset in (*m.RUNTIME_SCRIPTS, *m.WEB_ASSETS):
                 destination = assets / asset
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes((m.ASSETS / asset).read_bytes())
@@ -3786,7 +3797,7 @@ if '--output-last-message' in sys.argv:
             kwargs['stdout'].write(json.dumps({'type': 'result', 'result': 'Executing; polling stopped.'}) + '\n')
             return subprocess.CompletedProcess(command, 0)
         started = time.monotonic()
-        with patch('agent.subprocess.run', side_effect=resumed):
+        with patch('agent.connector_gate.run_to_end', side_effect=as_gated_run(resumed)):
             deliver(request['path'])
         self.assertGreaterEqual(time.monotonic() - started, .8, 'The queue stays reserved while the execution runs')
         self.assertEqual(self.review.merge_request()['status'], 'blocked')
@@ -3939,7 +3950,7 @@ if '--output-last-message' in sys.argv:
             self.assertEqual(command[:3], ['/fake/claude', '--resume', 'claude-session-1'])
             kwargs['stdout'].write(json.dumps({'type': 'result', 'result': 'Added it.'}) + '\n')
             return subprocess.CompletedProcess(command, 1)
-        with patch('agent.subprocess.run', side_effect=claude):
+        with patch('agent.connector_gate.run_to_end', side_effect=as_gated_run(claude)):
             deliver_review(handoff['path'])
         self.assertEqual((self.review.review_handoff()['status'], self.review.review_handoff()['summary']), ('failed', 'Added it.'))
 
@@ -4012,7 +4023,7 @@ if '--output-last-message' in sys.argv:
             self.assertEqual(kwargs['input'], request['prompt'])
             kwargs['stdout'].write(json.dumps({'type': 'result', 'result': 'A decision is required.'}) + '\n')
             return subprocess.CompletedProcess(command, 0)
-        with patch('agent.subprocess.run', side_effect=resumed):
+        with patch('agent.connector_gate.run_to_end', side_effect=as_gated_run(resumed)):
             deliver(request['path'])
         self.assertEqual(self.review.merge_request()['status'], 'blocked')
         self.assertEqual(self.review.merge_request()['summary'], 'A decision is required.')
@@ -4332,7 +4343,7 @@ if '--output-last-message' in sys.argv:
             kwargs['stdout'].write('A harmless startup warning\n')
             kwargs['stdout'].write(json.dumps({'type': 'result', 'result': 'Claude needs an answer to a comment.'}) + '\n')
             return subprocess.CompletedProcess(command, 0)
-        with patch.dict(os.environ, {'CLAUDECODE': '1'}), patch('agent.subprocess.run', side_effect=worker):
+        with patch.dict(os.environ, {'CLAUDECODE': '1'}), patch('agent.connector_gate.run_to_end', side_effect=as_gated_run(worker)):
             deliver(request['path'])
         saved = self.review.merge_request()
         self.assertEqual(saved['status'], 'blocked')
@@ -5482,6 +5493,141 @@ class CodexQueueCompatibilityTests(unittest.TestCase):
         for error in (FileNotFoundError('missing'), subprocess.TimeoutExpired('codex', 10)):
             with patch('agent.subprocess.run', side_effect=error), self.assertRaisesRegex(ValueError, 'saved request can be retried'):
                 require_codex_queue('/unavailable/codex')
+
+
+FAKE_CLAUDE = r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+state = Path(os.environ['FAKE_CLAUDE_STATE'])
+scenario = json.loads(os.environ['FAKE_CLAUDE_SCENARIO'])
+launches = sorted(state.glob('launch-*.json'))
+launch = len(launches)
+(state / f'launch-{launch}.json').write_text(json.dumps({'argv': sys.argv[1:]}))
+statuses = scenario['launches'][min(launch, len(scenario['launches']) - 1)]
+asked = 0
+reconnected = set()
+def answer(request_id, response=None):
+    print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': request_id, 'response': response or {}}}), flush=True)
+for line in sys.stdin:
+    event = json.loads(line)
+    if event['type'] == 'control_request':
+        request = event['request']
+        if request['subtype'] == 'mcp_status':
+            servers = statuses[min(asked, len(statuses) - 1)]
+            asked += 1
+            servers = [{**server, 'status': 'connected'} if server['name'] in reconnected else server for server in servers]
+            answer(event['request_id'], {'mcpServers': servers})
+        elif request['subtype'] == 'mcp_reconnect':
+            if request['serverName'] in scenario.get('recovers', []):
+                reconnected.add(request['serverName'])
+            answer(event['request_id'])
+        elif request['subtype'] == 'apply_flag_settings':
+            (state / f'settings-{launch}.json').write_text(json.dumps(request['settings']))
+            answer(event['request_id'])
+    elif event['type'] == 'user':
+        (state / 'prompt.txt').write_text(event['message']['content'])
+        print(json.dumps({'type': 'result', 'result': 'Done: ' + event['message']['content']}), flush=True)
+"""
+
+
+def connector(name, status):
+    return {'name': name, 'status': status, 'scope': 'claudeai'}
+
+
+class ConnectorGateTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.cli = self.root / 'claude'
+        self.cli.write_text(FAKE_CLAUDE)
+        self.cli.chmod(0o755)
+        self.state = self.root / 'state'
+        self.state.mkdir()
+        self.log = self.root / 'agent.log'
+        self.seen = self.root / 'claude-connectors.json'
+        self.config = self.root / 'config'
+        self.config.mkdir()
+        self.env = {**os.environ, 'FAKE_CLAUDE_STATE': str(self.state), 'CLAUDE_CONFIG_DIR': str(self.config)}
+        for name, value in (('LIST_WAIT', .5), ('SETTLE_WAIT', 2), ('STARTUP_WAIT', 5), ('POLL', .05), ('RELAUNCH_PAUSES', (0, 0))):
+            patcher = patch.object(connector_gate, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_gate(self, launches, recovers=()):
+        env = {**self.env, 'FAKE_CLAUDE_SCENARIO': json.dumps({'launches': launches, 'recovers': list(recovers)})}
+        returncode = connector_gate.run_to_end([str(self.cli), '--print'], cwd=str(self.root), env=env, prompt='Fix it.',
+                                               log_path=self.log, seen_path=self.seen)
+        events = [json.loads(line) for line in self.log.read_text().splitlines() if line.startswith('{')]
+        return returncode, next(event for event in events if event.get('subtype') == 'connector_gate'), events
+
+    def launches(self):
+        return sorted(self.state.glob('launch-*.json'))
+
+    def test_prompt_waits_for_pending_connectors_and_allows_their_tools(self):
+        figma, docs = 'claude.ai Figma', 'claude.ai Claude Docs'
+        returncode, report, events = self.run_gate([[
+            [{'name': 'design-canvas', 'status': 'failed', 'scope': 'user'}],
+            [connector(figma, 'pending'), connector(docs, 'pending')],
+            [connector(figma, 'connected'), connector(docs, 'connected'), connector('claude.ai Google Drive', 'needs-auth')],
+        ]])
+        self.assertEqual(returncode, 0)
+        self.assertEqual((self.state / 'prompt.txt').read_text(), 'Fix it.')
+        self.assertEqual(report['connected'], [figma, docs])
+        self.assertEqual(report['unavailable'], ['claude.ai Google Drive'])
+        self.assertEqual(json.loads((self.state / 'settings-0.json').read_text()),
+                         {'permissions': {'allow': ['mcp__claude_ai_Figma', 'mcp__claude_ai_Claude_Docs']}})
+        self.assertEqual(json.loads(self.launches()[0].read_text())['argv'][-2:], ['--input-format', 'stream-json'])
+        self.assertEqual([event['type'] for event in events][-1], 'result', 'The prompt goes in only after the gate wrote its note')
+        self.assertTrue(self.seen.exists())
+
+    def test_failed_connectors_are_reconnected_before_the_prompt(self):
+        returncode, report, _ = self.run_gate([[[connector('claude.ai Figma', 'failed'), connector('claude.ai Notion', 'failed')]]],
+                                              recovers=['claude.ai Figma'])
+        self.assertEqual(returncode, 0)
+        self.assertEqual((report['connected'], report['unavailable'], report['launches']), (['claude.ai Figma'], ['claude.ai Notion'], 1))
+
+    def test_missing_connector_list_relaunches_until_it_loads(self):
+        self.seen.write_text('{}')
+        returncode, report, events = self.run_gate([[[]], [[]], [[connector('claude.ai Figma', 'connected')]]])
+        self.assertEqual(returncode, 0)
+        self.assertEqual(len(self.launches()), 3)
+        self.assertEqual((report['launches'], report['connected'], report['listMissing']), (3, ['claude.ai Figma'], False))
+        self.assertFalse((self.state / 'settings-0.json').exists(), 'Only the launch that gets the prompt is configured')
+        self.assertEqual(sum(event['type'] == 'result' for event in events), 1)
+
+    def test_missing_list_gives_up_after_the_last_launch_and_still_sends_the_prompt(self):
+        self.seen.write_text('{}')
+        returncode, report, _ = self.run_gate([[[]]])
+        self.assertEqual(returncode, 0)
+        self.assertEqual(len(self.launches()), 3)
+        self.assertEqual((report['launches'], report['connected'], report['listMissing']), (3, [], True))
+        self.assertEqual((self.state / 'prompt.txt').read_text(), 'Fix it.')
+
+    def test_connectors_the_cli_saw_connect_count_before_the_gate_ever_saw_them(self):
+        (self.config / '.claude.json').write_text(json.dumps({'claudeAiMcpEverConnected': ['claude.ai Figma']}))
+        returncode, report, _ = self.run_gate([[[]], [[connector('claude.ai Figma', 'connected')]]])
+        self.assertEqual(returncode, 0)
+        self.assertEqual((report['launches'], report['connected']), (2, ['claude.ai Figma']))
+
+    def test_account_without_connectors_waits_once_and_never_relaunches(self):
+        returncode, report, _ = self.run_gate([[[]]])
+        self.assertEqual(returncode, 0)
+        self.assertEqual(len(self.launches()), 1)
+        self.assertEqual((report['launches'], report['listMissing']), (1, False))
+        self.assertFalse(self.seen.exists())
+
+    def test_relaunch_declined_by_the_caller_stops_the_waiting_agent(self):
+        self.seen.write_text('{}')
+        env = {**self.env, 'FAKE_CLAUDE_SCENARIO': json.dumps({'launches': [[[]]]})}
+        gate = connector_gate.Gate([str(self.cli), '--print'], cwd=str(self.root), env=env, log_path=self.log, seen_path=self.seen)
+        process = gate.spawn()
+        self.assertIsNone(gate.run(process, 'Fix it.', lambda old: None))
+        self.assertIsNotNone(process.poll())
+        self.assertFalse((self.state / 'prompt.txt').exists())
+
+    def test_tool_rule_matches_the_cli_tool_prefix(self):
+        self.assertEqual(connector_gate.tool_rule('claude.ai Claude Docs'), 'mcp__claude_ai_Claude_Docs')
+        self.assertEqual(connector_gate.tool_rule('claude.ai Google Drive (2)'), 'mcp__claude_ai_Google_Drive__2_')
 
 
 if __name__ == '__main__':

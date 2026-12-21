@@ -406,6 +406,11 @@ class KickoffTests(unittest.TestCase):
         self.repo = make_repo(self.tmp.name)
         self.store = Store(Path(self.tmp.name) / 'store')
         self.kickoff = kickoff.Kickoff(self.store, self.repo, dict(KICKOFF_CONFIG))
+        cli_config = Path(self.tmp.name) / 'claude-config'
+        cli_config.mkdir()
+        environment = unittest.mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(cli_config)})
+        environment.start()
+        self.addCleanup(environment.stop)
         item = ready_item()
         item.update(createdAt=stamp(), history=[], fingerprint='manual:x')
         self.store.save(item)
@@ -607,13 +612,22 @@ class KickoffTests(unittest.TestCase):
         self.kickoff.reconcile(self.store.items())
         self.assertEqual(self.store.get(self.id)['state'], 'failed')
 
-    def test_the_agent_reads_its_prompt_on_stdin(self):
+    def test_the_agent_gets_its_prompt_as_its_first_stream_json_message(self):
         script = Path(self.tmp.name) / 'fake-claude'
-        script.write_text('#!/bin/sh\nprintf \'{"type":"result","result":"%s"}\\n\' "$(cat)"\n')
+        script.write_text('#!/usr/bin/env python3\nimport json, sys\n'
+                          'assert sys.argv[-2:] == ["--input-format", "stream-json"]\n'
+                          'for line in sys.stdin:\n'
+                          '    event = json.loads(line)\n'
+                          '    if event["type"] == "control_request":\n'
+                          '        print(json.dumps({"type": "control_response", "response": {"subtype": "success",'
+                          ' "request_id": event["request_id"], "response": {"mcpServers": []}}}), flush=True)\n'
+                          '    else:\n'
+                          '        print(json.dumps({"type": "result", "result": event["message"]["content"]}), flush=True)\n')
         script.chmod(0o755)
         self.kickoff.config = {**self.kickoff.config, 'cli': str(script)}
-        pid, log_path = self.kickoff.launch(self.id, str(self.repo), 'plan this', 'sid', resume=False, implement=False, phase='plan')
-        self.kickoff.processes[self.id].wait(10)
+        with unittest.mock.patch.multiple(kickoff.connector_gate, LIST_WAIT=.2, POLL=.05):
+            pid, log_path = self.kickoff.launch(self.id, str(self.repo), 'plan this', 'sid', resume=False, implement=False, phase='plan')
+            self.kickoff.processes[self.id].wait(10)
         self.assertEqual(kickoff.final_result(log_path)['result'], 'plan this')
 
     def test_a_run_without_a_result_fails(self):
@@ -653,6 +667,41 @@ class KickoffTests(unittest.TestCase):
         self.assertEqual([entry['branch'] for entry in work], ['feature'])
         self.assertEqual(work[0]['paths'], ['Sources/New.swift'])
 
+
+    def test_a_run_whose_connector_list_failed_is_relaunched_and_the_item_records_the_new_pid(self):
+        """The first agent never gets the connector list; the second does and alone receives the prompt."""
+        state = Path(self.tmp.name) / 'cli-state'
+        state.mkdir()
+        cli = Path(self.tmp.name) / 'claude'
+        cli.write_text('#!/usr/bin/env python3\nimport json, os, sys\nfrom pathlib import Path\n'
+                       f'state = Path({str(state)!r})\n'
+                       'launch = len(list(state.glob("launch-*")))\n(state / f"launch-{launch}").write_text(str(os.getpid()))\n'
+                       'servers = [] if launch == 0 else [{"name": "claude.ai Figma", "status": "connected", "scope": "claudeai"}]\n'
+                       'for line in sys.stdin:\n'
+                       '    event = json.loads(line)\n'
+                       '    if event["type"] == "control_request":\n'
+                       '        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": event["request_id"],'
+                       ' "response": {"mcpServers": servers}}}), flush=True)\n'
+                       '    elif event["type"] == "user":\n'
+                       '        (state / "prompt").write_text(event["message"]["content"])\n'
+                       '        print(json.dumps({"type": "result", "result": "Planned"}), flush=True)\n')
+        cli.chmod(0o755)
+        self.kickoff.config['cli'] = str(cli)
+        (self.store.root / 'claude-connectors.json').write_text('{}')
+        gate = kickoff.connector_gate
+        with unittest.mock.patch.multiple(gate, LIST_WAIT=.3, POLL=.05, RELAUNCH_PAUSES=(0, 0)):
+            self.kickoff.claim(self.id)
+            self.kickoff.prepare(self.id)
+            first = self.store.get(self.id)['kickoff']['pid']
+            deadline = time.monotonic() + 20
+            while not (state / 'prompt').exists() and time.monotonic() < deadline:
+                time.sleep(.05)
+        item = self.store.get(self.id)
+        self.assertIn('the task', (state / 'prompt').read_text())
+        self.assertEqual(item['kickoff']['pid'], int((state / 'launch-1').read_text()))
+        self.assertNotEqual(item['kickoff']['pid'], first)
+        self.assertFalse(kickoff.alive(first))
+        self.assertEqual(item['state'], 'planning', 'The killed first launch never reads as a finished run')
 
     def launched_runs(self):
         launched = []
