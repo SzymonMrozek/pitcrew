@@ -36,7 +36,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.32.0'
+RELEASE = '0.33.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 # The Python files a merge or review delivery runs, copied into the runtime folder that outlives the launching worktree.
@@ -183,6 +183,8 @@ CONFIG = {
         # with env added, where {batch} is the batch ID. max 1 turns batching off.
         'batch': {'max': 1, 'command': [], 'env': {}},
     },
+    # Project rules appended to the request that asks the agent to discard its branch and remove what it created.
+    'discard': {'instructions': ''},
     # Changes on these paths alter what people see in the app, so the review expects a demo recording.
     # Simulator recordings switch the device to this appearance, dark or light, and restore it afterwards.
     # status-bar "fixed" shows 9:41, full signal and battery while recording; text-size sets a content size
@@ -276,6 +278,8 @@ def load_config(root, strict=None):
             raise ValueError(f'Each merge check in {path} needs a command list')
         for pattern in check.get('paths', []):
             re.compile(pattern)
+    if not isinstance(config['discard']['instructions'], str):
+        raise ValueError(f'[discard] instructions in {path} must be a string')
     for pattern in config['demos']['paths']:
         re.compile(pattern)
     if config['demos']['appearance'] not in APPEARANCES:
@@ -1346,7 +1350,7 @@ def review_activity(store, saved, session, request):
         'latest': latest and {'id': latest['id'], 'number': latest.get('number', len(iterations)), 'summary': latest.get('summary', '')[:500],
                               'startedAt': latest.get('startedAt'), 'finishedAt': latest.get('finishedAt'), 'answersReview': answers_review},
         'pending': pending and {'id': pending['id'], 'request': pending.get('request', '')[:500], 'startedAt': pending.get('startedAt')},
-        'handoff': handoff and {key: handoff.get(key) for key in ('id', 'status', 'sentAt', 'finishedAt')} | {'summary': (handoff.get('summary') or '')[-500:]},
+        'handoff': handoff and {key: handoff.get(key) for key in ('id', 'kind', 'status', 'sentAt', 'finishedAt')} | {'summary': (handoff.get('summary') or '')[-500:]},
         'merge': request and {'id': request['id'], 'status': request['status'], 'summary': (request.get('summary') or '')[-500:]},
         'openComments': sum(1 for comment in session.get('comments') or [] if not comment.get('resolved')),
         'activityAt': max((stamp for stamp in activity if stamp), key=epoch_ms, default=None),
@@ -2452,6 +2456,7 @@ class Review:
                     'demos': self.demo_state(iteration),
                     'run': self.run_state(live),
                     'mergeBlocker': merge_blocker,
+                    'discardBlocker': self.discard_blocker(merge_id),
                     # Pages loaded before the server upgraded still read canMerge.
                     'canMerge': merge_blocker is None}
 
@@ -4240,6 +4245,8 @@ class Review:
             return f'No changes against {self.target} to merge.'
         if dirty := next((file['path'] for file in self.files if file['submoduleDirty']), None):
             return f'Commit the uncommitted changes inside {dirty}, then refresh.'
+        if self.discard_pending():
+            return 'You asked the agent to discard this branch. Send it a note with Send to agent to change your mind.'
         return self.handoff_blocker(merging=True)
 
     def handoff_blocker(self, merging=False):
@@ -4258,6 +4265,68 @@ class Review:
         if handoff and handoff['status'] == 'running':
             return 'The agent is still handling the previous review.'
         return None
+
+    def discard_blocker(self, merge_id=None):
+        """Why Discard is unavailable right now, if anything stops it. The page shows it as the button's title."""
+        if merge_id:
+            return 'This page shows a queued merge request. Discard from its live review.'
+        request = self.merge_request()
+        if self.job['status'] in ('running', 'merged') or (request and request['status'] == 'merged'):
+            return 'This branch is merging or already merged.'
+        if request and request['status'] in ('pending', 'working'):
+            return 'A merge is requested. Withdraw it from the merge queue before discarding the branch.'
+        if request and request['status'] == 'cancelled' and process_alive(request.get('mergePid')):
+            return 'The withdrawn approval\'s merge attempt is still stopping. Discard once it ends.'
+        if not self.worktree_available():
+            return self.handoff_blocker()
+        if reviews_own_target(self.branch, self.target, remote_names(self.common)):
+            return f'This review compares {self.branch} with its own target, {self.target}. Only a branch reviewed against another target can be discarded.'
+        git_dir = checkout_git_dir(self.repo)
+        if git_dir is None or git_dir.resolve() == self.common.resolve():
+            return "This is the repository's main checkout. Only a linked worktree can be discarded."
+        current, legacy = review_identities(str(self.repo), self.branch, self.target, git_dir)
+        if self.session_id not in (current, legacy) or (self.session_id == legacy and (self.store / f'{current}.json').exists()):
+            return 'This review belongs to an earlier worktree at this path. Discard from the review of the current one.'
+        return self.handoff_blocker()
+
+    def discard_pending(self):
+        """A discard request queued in a Codex or Antigravity conversation that hasn't removed the worktree yet."""
+        handoff = self.review_handoff()
+        return bool(handoff and handoff.get('kind') == 'discard' and handoff['status'] == 'delivered' and self.worktree_available())
+
+    def request_discard(self, branch):
+        """Ask the conversation that wrote the change to drop the branch and remove its worktree and resources.
+
+        The page asks the person to type the branch name; it must match here too, so no request discards by accident."""
+        if blocker := self.discard_blocker():
+            raise ValueError(blocker)
+        if not isinstance(branch, str) or branch.strip() != self.branch:
+            raise ValueError(f'Type the branch name, {self.branch}, to confirm discarding it.')
+        instructions = self.config['discard']['instructions'].strip()
+        handoff = {'id': secrets.token_hex(12), 'kind': 'discard', 'status': 'running', 'sentAt': datetime.now(timezone.utc).isoformat(),
+                   'agent': self.origin_agent(), 'repo': str(self.repo), 'branch': self.branch, 'target': self.target,
+                   'comments': [], 'note': '', 'summary': ''}
+        handoff['prompt'] = (f'The user reviewed branch {self.branch} (targeting {self.target}) in {self.repo} and decided to discard it. '
+            'Handle this as if they had typed it in this conversation. Do not merge, approve or request a merge, do not commit or push, '
+            'do not finish the open review interaction or begin a new one, and do not open review or queue pages in any browser. '
+            'Stop the background commands you started for this work, such as builds, tests, app runs and demo recordings. '
+            f'Then remove the worktree at {self.repo}, uncommitted and untracked files included, delete the branch {self.branch} '
+            'even though it is not merged, and remove the resources created for it, such as its simulator and caches. Use the '
+            "repository's worktree tool so its removal hooks run. "
+            f'Leave {self.target}, every other branch and every other worktree untouched. '
+            'End with a short note of what you removed and anything you could not remove.\n'
+            + (f'\nRepository instructions:\n{instructions}\n' if instructions else ''))
+        path = self.store / f'{self.session_id}-review-handoff.json'
+        handoff['path'] = str(path)
+        with path.with_suffix('.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            write_json(path, handoff)
+            try:
+                handoff['workerPid'] = self.launch_review_worker(path, handoff['id'])
+            except OSError as error:
+                handoff.update(status='failed', summary=f'Could not start the agent: {error}. Ask it to discard the branch in its chat.')
+            write_json(path, handoff)
+        return handoff
 
     def handoff_state(self):
         handoff = self.review_handoff()
@@ -4956,6 +5025,12 @@ class Handler(BaseHTTPRequestHandler):
                     if parse_qs(url.query).get('merge'):
                         raise ValueError('Saved merge views are read-only')
                     review.send_review(body.get('note', ''))
+                    self.send(200, review.state(iteration))
+                    return
+                if route == '/api/discard':
+                    if parse_qs(url.query).get('merge'):
+                        raise ValueError('Saved merge views are read-only')
+                    review.request_discard(body.get('branch'))
                     self.send(200, review.state(iteration))
                     return
                 if route == '/api/conversation':

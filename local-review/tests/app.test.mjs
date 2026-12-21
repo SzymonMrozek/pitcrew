@@ -321,6 +321,84 @@ test('send to agent reflects blockers, unsent comments and the last delivery', (
   assert.deepEqual([send.hidden, send.disabled], [true, true], 'Saved merge views cannot send');
 });
 
+test('discard shows the server reason and a discard request reports in the review status', () => {
+  const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
+  const render = source.slice(source.indexOf('function agentName('), source.indexOf('async function updateMergeProgress('));
+  const node = () => ({hidden: false, disabled: false, textContent: '', title: '', children: [], replaceChildren() {this.children = [];}, append(...items) {this.children.push(...items);}});
+  const nodes = {'#send-review': node(), '#discard': node(), '#review-handoff-status': node()};
+  const context = vm.createContext({
+    $: selector => nodes[selector], watchedMerge: null, sessionStorage: {getItem: () => null, setItem() {}},
+    el: (tag, className, text) => ({tag, className, textContent: text}), button: text => ({tag: 'button', textContent: text}),
+    state: {agent: {provider: 'claude'}, discardBlocker: null, handoff: {unsent: 0, blocker: null, last: null}},
+  });
+  vm.runInContext(render, context);
+  const discard = nodes['#discard'], box = nodes['#review-handoff-status'];
+  context.renderDiscard();
+  assert.deepEqual([discard.hidden, discard.disabled], [false, false]);
+  assert.match(discard.title, /Ask the Claude conversation that wrote this change to drop the branch/);
+  context.state.discardBlocker = 'A merge is requested. Withdraw it from the merge queue before discarding the branch.';
+  context.renderDiscard();
+  assert.deepEqual([discard.disabled, discard.title], [true, context.state.discardBlocker]);
+  context.state.handoff = {unsent: 0, blocker: 'The agent is still handling the previous review.', last: {id: 'd1', kind: 'discard', status: 'running', branch: 'claude/x', comments: [], agent: {provider: 'claude'}}};
+  context.renderHandoff();
+  assert.deepEqual(box.children.map(child => child.textContent).slice(0, 1), ['Claude is discarding this branch']);
+  assert.match(box.children[1].textContent, /remove its worktree, branch claude\/x/);
+  context.state.handoff.last = {...context.state.handoff.last, status: 'delivered', summary: 'Discard request queued.', agent: {provider: 'codex'}};
+  context.renderHandoff();
+  assert.deepEqual(box.children.map(child => child.textContent), ['Discard request sent to Codex', 'Discard request queued.', 'Dismiss']);
+  context.state.handoff.last = {...context.state.handoff.last, status: 'failed', summary: 'Codex is unavailable.'};
+  context.renderHandoff();
+  assert.equal(box.children[0].textContent, 'Discard request not delivered');
+  context.state.handoff = null;
+  context.renderDiscard();
+  assert.deepEqual([discard.hidden, discard.disabled], [true, true], 'Saved merge views cannot discard');
+});
+
+test('discard sends only after the dialog opens and the branch name is typed', async () => {
+  const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf("$('#discard').onclick"), source.indexOf('let mergeRevision;'));
+  const submit = {disabled: false}, input = {value: '', focus() {}};
+  const form = {elements: {branch: input}, querySelector: () => submit, reset() {input.value = '';}};
+  const dialog = {open: false, showModal() {this.open = true;}, close() {this.open = false;}};
+  const nodes = {'#discard': {}, '#discard-form': form, '#discard-dialog': dialog, '#discard-heading': {}, '#discard-branch': {}, '#discard-summary': {}, '#discard-error': {hidden: true}};
+  const sent = [], notices = [];
+  const context = vm.createContext({
+    $: selector => nodes[selector], agentName: () => 'Claude', updateChrome() {}, notice: text => notices.push(text),
+    run: action => action(), api: async (route, body) => {sent.push([route, body]); return context.state;},
+    state: {branch: 'claude/x', target: 'main', repo: '/repo.worktrees/x', agent: {provider: 'claude'}},
+  });
+  vm.runInContext(code, context);
+  nodes['#discard'].onclick();
+  assert.deepEqual([dialog.open, submit.disabled, nodes['#discard-heading'].textContent], [true, true, 'Discard claude/x?']);
+  assert.match(nodes['#discard-summary'].textContent, /removes the worktree at \/repo\.worktrees\/x .* deletes the branch claude\/x/);
+  const event = {preventDefault() {}, target: form, currentTarget: form};
+  for (const typed of ['claude', 'claude/X', 'main']) {
+    input.value = typed;
+    form.oninput(event);
+    assert.equal(submit.disabled, true, typed);
+    form.onsubmit(event);
+  }
+  assert.equal(sent.length, 0, 'A wrong or partial name never sends');
+  input.value = ' claude/x ';
+  form.oninput(event);
+  assert.equal(submit.disabled, false);
+  form.onsubmit(event);
+  await new Promise(setImmediate);
+  assert.equal(JSON.stringify(sent), JSON.stringify([['discard', {branch: 'claude/x'}]]));
+  assert.deepEqual([dialog.open, [...notices]], [false, ['Asked Claude to discard claude/x.']]);
+  context.api = async route => {
+    if (route === 'discard') throw new Error('A merge is requested. Withdraw it from the merge queue before discarding the branch.');
+    return {...context.state, discardBlocker: 'A merge is requested. Withdraw it from the merge queue before discarding the branch.'};
+  };
+  nodes['#discard'].onclick();
+  input.value = 'claude/x';
+  form.oninput(event);
+  form.onsubmit(event);
+  await new Promise(setImmediate);
+  assert.deepEqual([dialog.open, nodes['#discard-error'].hidden, submit.disabled], [true, false, true], 'A refusal shows in the dialog and keeps it closed to retries');
+  assert.match(nodes['#discard-error'].textContent, /Withdraw it from the merge queue/);
+});
+
 test('withdraw approval shows while pending and while the leader\'s merge batch validates', () => {
   const source = readFileSync(new URL('../app.mjs', import.meta.url), 'utf8');
   const render = source.slice(source.indexOf('function renderMergeRequest('), source.indexOf('function agentName('));

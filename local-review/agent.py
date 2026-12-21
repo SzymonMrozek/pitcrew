@@ -279,7 +279,7 @@ def deliver_merge_conversation(path, request, provider, label, cli, update):
 
 
 def deliver_review(path):
-    """Send feedback to the conversation that wrote the change."""
+    """Send feedback, or the request to discard the branch, to the conversation that wrote the change."""
     path = Path(path)
     lock_path = path.with_suffix('.lock')
     handoff = read_json(path, None)
@@ -293,6 +293,7 @@ def deliver_review(path):
             if current and current['id'] == handoff['id']:
                 write_json(path, {**current, **fields})
 
+    discarding = handoff.get('kind') == 'discard'
     output = path.with_name(handoff['id'] + '-review-response.txt')
     log_path = path.with_name(handoff['id'] + '-review.log')
     try:
@@ -303,13 +304,15 @@ def deliver_review(path):
                                prompt=handoff['prompt'] if provider == 'claude' else None)
         if provider in QUEUED_PROVIDERS and returncode == 0:
             update(status='delivered', finishedAt=datetime.now(timezone.utc).isoformat(),
-                   summary=f'Review queued in the original {label} conversation. Follow its reply there, then refresh to review the changes.')
+                   summary=f'Discard request queued in the original {label} conversation. Follow its reply there.' if discarding else
+                   f'Review queued in the original {label} conversation. Follow its reply there, then refresh to review the changes.')
             return
         response = final_response(provider, log_path, output).strip()
         update(status='finished' if returncode == 0 else 'failed', finishedAt=datetime.now(timezone.utc).isoformat(),
                summary=response or f'{label} stopped without replying. Open the conversation to continue.')
     except Exception as error:
-        update(status='failed', finishedAt=datetime.now(timezone.utc).isoformat(), summary=f'Sending the review failed: {error}')
+        update(status='failed', finishedAt=datetime.now(timezone.utc).isoformat(),
+               summary=f'Sending the {"discard request" if discarding else "review"} failed: {error}')
 
 
 def deliver_restart(path, review, phase):

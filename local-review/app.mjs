@@ -199,6 +199,7 @@ function updateChrome() {
   $('#approve-blocker').textContent = $('#approve-blocker').title = state.mergeBlocker || '';
   renderMergeRequest();
   renderHandoff();
+  renderDiscard();
   renderConversation();
   run(updateMergeProgress);
   $('#simulator').disabled = simulatorOpening || !state.simulator || state.job.status === 'running' || state.job.status === 'merged';
@@ -316,12 +317,24 @@ function renderHandoff() {
   box.replaceChildren();
   if (box.hidden) return;
   const name = agentName(last.agent), count = `${last.comments.length} comment${last.comments.length === 1 ? '' : 's'}`;
+  if (last.kind === 'discard') {
+    box.append(el('strong', '', last.status === 'running' ? (queuesMessages(last.agent) ? `Sending the discard request to ${name}` : `${name} is discarding this branch`) : last.status === 'delivered' ? `Discard request sent to ${name}` : last.status === 'finished' ? `${name} answered your discard request` : 'Discard request not delivered'));
+    box.append(el('span', '', last.status === 'running' ? `Asking the conversation that wrote this change to remove its worktree, branch ${last.branch} and the resources created for it. Follow its reply there.` : last.summary));
+    if (last.status !== 'running') box.append(button('Dismiss', () => {try {sessionStorage.setItem('review-handoff-dismissed', last.id);} catch {} renderHandoff();}));
+    return;
+  }
   box.append(el('strong', '', last.status === 'running' ? (queuesMessages(last.agent) ? `Sending review to ${name}` : `${name} is working on your review`) : last.status === 'delivered' ? `Review sent to ${name}` : last.status === 'finished' ? `${name} finished your review` : 'Review not delivered'));
   box.append(el('span', '', last.status === 'running' ? `Sending ${count}${last.note ? ' and a note' : ''} to the conversation that wrote this change. Follow its reply there, then refresh to review the changes.` : last.summary));
   if (last.status !== 'running') {
     if (['delivered', 'finished'].includes(last.status)) box.append(button('Refresh', () => load(true)));
     box.append(button('Dismiss', () => {try {sessionStorage.setItem('review-handoff-dismissed', last.id);} catch {} renderHandoff();}));
   }
+}
+function renderDiscard() {
+  const discard = $('#discard');
+  discard.hidden = !state.handoff;
+  discard.disabled = !state.handoff || Boolean(state.discardBlocker) || Boolean(watchedMerge);
+  discard.title = state.discardBlocker || `Ask the ${agentName(state.agent)} conversation that wrote this change to drop the branch and remove its worktree and resources`;
 }
 async function updateMergeProgress() {
   const request = state.mergeRequest, panel = $('#merge-progress');
@@ -1495,6 +1508,33 @@ $('#send-form').onsubmit = event => {
     const submit = event.target.querySelector('.primary'); submit.disabled = true;
     try {state = await api('review/send', {note: event.target.elements.note.value}); $('#send-dialog').close(); updateChrome(); notice(`Submitted your review to ${agentName(state.agent)}.`);}
     finally {submit.disabled = false;}
+  });
+};
+// Discarding takes two steps: the button opens the dialog, and the dialog sends only once the branch name is typed.
+$('#discard').onclick = () => {
+  const form = $('#discard-form');
+  form.reset();
+  form.querySelector('.danger').disabled = true;
+  $('#discard-error').hidden = true;
+  $('#discard-heading').textContent = `Discard ${state.branch}?`;
+  $('#discard-branch').textContent = state.branch;
+  $('#discard-summary').textContent = `The ${agentName(state.agent)} conversation that wrote this change stops its work on it, removes the worktree at ${state.repo} with its uncommitted files, deletes the branch ${state.branch} with its unmerged commits and removes the resources created for it, such as its simulator. Nothing is merged into ${state.target}, and the review page cannot undo it. The saved review stays readable.`;
+  $('#discard-dialog').showModal(); form.elements.branch.focus();
+};
+$('#discard-form').oninput = event => {const form = event.currentTarget; form.querySelector('.danger').disabled = form.elements.branch.value.trim() !== state.branch;};
+$('#discard-form').onsubmit = event => {
+  event.preventDefault();
+  const form = event.target, branch = form.elements.branch.value.trim(), submit = form.querySelector('.danger');
+  if (branch !== state.branch) return;
+  run(async () => {
+    submit.disabled = true;
+    $('#discard-error').hidden = true;
+    try {state = await api('discard', {branch}); $('#discard-dialog').close(); updateChrome(); notice(`Asked ${agentName(state.agent)} to discard ${branch}.`);}
+    catch (error) {
+      $('#discard-error').textContent = error.message; $('#discard-error').hidden = false;
+      try {state = await api('state'); updateChrome();} catch {}
+      submit.disabled = Boolean(state.discardBlocker);
+    }
   });
 };
 let mergeRevision;
