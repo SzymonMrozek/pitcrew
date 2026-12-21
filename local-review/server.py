@@ -547,12 +547,19 @@ def read_json(path, default):
 
 POLLED_JSON = {}
 POLLED_JSON_LOCK = threading.Lock()
+POLLED_JSON_IDLE_SECONDS = 600
+# Bound at import so tests that script `time.monotonic` for other code don't have their clock read by every poll.
+polled_json_clock = time.monotonic
+polled_json_swept = 0.0
 
 
 def read_polled_json(path, default):
     """`read_json` for the store files every queue and reviews poll walks: a file whose inode, size and modification
     time match its last read isn't opened again. Hundreds of reviews make that walk thousands of file reads, which a
-    loaded machine can stretch past a client's timeout. Returns a copy, so callers may change it."""
+    loaded machine can stretch past a client's timeout. A file no poll asked for in ten minutes, such as the session of
+    a review that closed, is forgotten. Returns a copy, so callers may change it."""
+    global polled_json_swept
+    now = polled_json_clock()
     try:
         stat = path.stat()
     except FileNotFoundError:
@@ -565,9 +572,13 @@ def read_polled_json(path, default):
         if value is None:
             return default
         # Keyed by the stat taken before the read: a file replaced in between is read again on the next poll.
-        cached = (key, value)
-        with POLLED_JSON_LOCK:
-            POLLED_JSON[path] = cached
+        cached = (key, value, now)
+    with POLLED_JSON_LOCK:
+        POLLED_JSON[path] = (cached[0], cached[1], now)
+        if now - polled_json_swept > POLLED_JSON_IDLE_SECONDS:
+            polled_json_swept = now
+            for idle in [entry for entry, (_, _, used) in POLLED_JSON.items() if now - used > POLLED_JSON_IDLE_SECONDS]:
+                del POLLED_JSON[idle]
     return copy.deepcopy(cached[1])
 
 

@@ -4,7 +4,8 @@ import Foundation
 /// of reviews; past this the server is unavailable rather than slow.
 public let serverRequestTimeout: TimeInterval = 10
 
-/// A reading a server can fail now and then: a run of failures shorter than `failureGrace` keeps the last answer.
+/// A reading a server can fail now and then: failures that arrive within `failureGrace` of the first in a run keep the
+/// last answer.
 public protocol FallibleReading: Equatable, Sendable {
     /// Whether the server runs but its answer didn't arrive or didn't decode.
     var isFailure: Bool { get }
@@ -12,10 +13,11 @@ public protocol FallibleReading: Equatable, Sendable {
     var isAnswer: Bool { get }
 }
 
-/// What a card shows for one server: its latest reading, unless failures began less than `failureGrace` ago and an
-/// answer came before them.
+/// What a card shows for one server: its latest reading, unless it is a failure that arrived within `failureGrace` of
+/// the first failure in a row and an answer came before them. The grace is checked as readings arrive, so with the
+/// closed menu's slower polls a held answer can show for a poll interval longer; its card says how old it is.
 public struct HeldReading<Reading: FallibleReading>: Equatable, Sendable {
-    /// How long failures may last before they replace the last answer.
+    /// How long after the first failure in a row a later failure still keeps the last answer.
     public static var failureGrace: TimeInterval { 15 }
 
     public private(set) var reading: Reading

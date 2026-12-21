@@ -116,8 +116,10 @@ the polling model.
   with hundreds of reviews answered `/api/reviews` in 0.1 s most of the time
   and in up to 8 s now and then, so a three-second timeout swapped the list for
   "didn't answer" every few minutes. Requests wait ten seconds, and a card keeps
-  its last answer, with its age in the header, until failures have lasted
-  fifteen seconds (`HeldReading`). A stopped server still shows at once.
+  its last answer, with its age in the header, until a failure arrives fifteen
+  seconds after the first in a row (`HeldReading`). A stopped server still
+  shows at once. The queue and reviews requests apply as each arrives, so a
+  slow queue answer doesn't hold back the reviews.
 - **An open connection keeps the broker alive.** The broker exits after ten
   idle minutes only when it has no clients. Reconnecting for every poll would
   let it exit and have launchd start it again on the next poll, every ten

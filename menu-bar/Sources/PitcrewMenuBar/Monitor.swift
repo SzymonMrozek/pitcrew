@@ -184,27 +184,37 @@ final class Monitor {
             lastDiscovery = Date()
             await discover()
         }
-        await withTaskGroup(of: (ReviewStore, QueueReading, ReviewsReading).self) { group in
+        await withTaskGroup(of: (ReviewStore, StoreReading).self) { group in
             for store in stores {
-                group.addTask {
-                    async let queue = readQueue(of: store)
-                    async let reviews = readReviews(of: store)
-                    return (store, await queue, await reviews)
-                }
+                group.addTask { (store, .queue(await readQueue(of: store))) }
+                group.addTask { (store, .reviews(await readReviews(of: store))) }
             }
-            for await (store, queue, reviews) in group where stores.contains(store) {
-                apply(queue, reviews, to: store)
+            for await (store, reading) in group where stores.contains(store) {
+                switch reading {
+                case let .queue(queue): apply(queue, to: store)
+                case let .reviews(reviews): apply(reviews, to: store)
+                }
             }
         }
     }
 
-    private func apply(_ queue: QueueReading, _ reading: ReviewsReading, to store: ReviewStore) {
+    /// One of a review server's two answers, applied as soon as it arrives so a slow one doesn't hold back the other.
+    private enum StoreReading: Sendable {
+        case queue(QueueReading)
+        case reviews(ReviewsReading)
+    }
+
+    private func apply(_ queue: QueueReading, to store: ReviewStore) {
         let now = Date()
         if queues[store] == nil {
             queues[store] = QueueState(held: HeldReading(queue, at: now))
         } else {
             queues[store]?.held.apply(queue, at: now)
         }
+    }
+
+    private func apply(_ reading: ReviewsReading, to store: ReviewStore) {
+        let now = Date()
         if reviews[store] == nil {
             reviews[store] = ReviewsState(held: HeldReading(reading, at: now))
         } else {

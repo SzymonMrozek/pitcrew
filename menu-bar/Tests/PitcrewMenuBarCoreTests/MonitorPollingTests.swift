@@ -56,6 +56,29 @@ struct MonitorPollingTests {
         #expect(monitor.queues[store]?.reading == .failed("The review server answered 500"))
     }
 
+    @Test func showsTheReviewsWithoutWaitingForASlowQueueAnswer() async throws {
+        let body = #"{"reviews": []}"#
+        let server = try SlowServer { requestLine in
+            requestLine.contains("/api/queue")
+                ? (5, "HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                : (0, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)")
+        }
+        defer { server.stop() }
+        try await waitUntil { server.port != nil }
+        let path = NSTemporaryDirectory() + "pmb-split-\(getpid())/.git/review"
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let record: [String: Any] = ["url": "http://127.0.0.1:\(try #require(server.port))/#token", "pid": Int(getpid())]
+        try JSONSerialization.data(withJSONObject: record).write(to: URL(fileURLWithPath: path + "/shared-server.json"))
+        let store = ReviewStore(path: path)
+        let monitor = Monitor(client: BrokerClient(socketPath: "/nonexistent/broker.sock"), stores: [store])
+
+        monitor.start()
+        try await waitUntil { monitor.reviews[store] != nil }
+        #expect(monitor.reviews[store]?.reading.isAnswer == true)
+        #expect(monitor.queues[store] == nil)
+    }
+
     @Test func aClosedMenuWindowKeepsTheMenuSizeWithoutDrawingIt() async throws {
         let store = ReviewStore(path: NSTemporaryDirectory() + "pmb-closed-\(getpid())/.git/review")
         let monitor = Monitor(client: BrokerClient(socketPath: "/nonexistent/broker.sock"), stores: [store])
@@ -98,19 +121,23 @@ private final class SlowServer: @unchecked Sendable {
     var port: UInt16? { listener.port.flatMap { $0.rawValue == 0 ? nil : $0.rawValue } }
     var requests: Int { lock.withLock { received } }
 
-    init() throws {
+    /// Answers each request after the delay `reply` gives for its request line, with the response it gives.
+    init(reply: @escaping @Sendable (_ requestLine: String) -> (delay: TimeInterval, response: String) = { _ in
+        (0.5, "HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }) throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { return }
             connection.start(queue: queue)
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] _, _, _, _ in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
                 guard let self else { return }
                 lock.withLock { received += 1 }
-                queue.asyncAfter(deadline: .now() + 0.5) {
-                    let reply = "HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                let requestLine = data.flatMap { String(data: $0, encoding: .utf8) }?.components(separatedBy: "\r\n").first ?? ""
+                let (delay, response) = reply(requestLine)
+                queue.asyncAfter(deadline: .now() + delay) {
+                    connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
                 }
             }
         }
