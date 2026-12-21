@@ -47,6 +47,16 @@ two-meter icon in the menu bar, and a card per source behind a switcher.
   settings…** in the menu opens their page in System Settings, and reads
   **Turn on notifications…** while they are off or have no banners.
 
+- **Prepare for restart…** asks, after a confirmation that lists them, every
+  agent whose review shows **Agent working** to stop at a safe point before
+  you restart the Mac, through each repository's
+  [local-review](../local-review#pause-for-a-restart) `--prepare-restart`, and
+  lists what each was told and the approvals still merging.
+  **Resume after restart** runs `--resume-after-restart`: it starts each
+  repository's review server and asks the paused agents to continue. Both run
+  the launcher the review server recorded, in your login shell from the
+  repository's main checkout, so they work while no server runs.
+
 Everything refreshes every two seconds while the menu is open. While it is
 closed the icon's meters refresh every five seconds, and the counts and
 notifications every fifteen, which spares the review server most of that

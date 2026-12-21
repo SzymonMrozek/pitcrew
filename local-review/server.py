@@ -35,7 +35,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.30.2'
+RELEASE = '0.31.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 GIT = 'git'
@@ -1312,6 +1312,162 @@ def review_activity(store, saved, session, request):
         'activityAt': max((stamp for stamp in activity if stamp), key=epoch_ms, default=None),
     }
 
+
+# Claude sessions read their pause notice from here through restart_hook.py; nothing else reaches a running Claude turn.
+RESTART_PAUSE_DIR = Path(os.environ.get('LOCAL_REVIEW_RESTART_PAUSE_DIR') or Path.home() / '.local' / 'state' / 'local-review' / 'restart-pause')
+RESTART_BUSY_STATES = ('working', 'answering')
+RESTART_SESSION = re.compile(r'[A-Za-z0-9-]{1,80}')
+
+RESTART_PAUSE_PROMPT = (
+    'The user is about to restart this computer and asked every working agent to pause. Stop at the next safe point: '
+    'start no new builds, tests, demo recordings or other long commands, and stop the background commands you started. '
+    'Leave the worktree as it is, uncommitted changes included, and keep the open review interaction open: do not finish it. '
+    'End your turn with a short note of what is done and what remains. You will get a message to continue after the restart.')
+
+
+def restart_resume_prompt(entry):
+    return (f'The computer has restarted since you paused for it. Continue the task you paused on branch {entry["branch"]} in {entry["repo"]}: '
+            'read your last note, check the worktree, and run again whatever the restart stopped, such as builds, tests, '
+            'simulators or demo recordings. Then finish the interaction as usual.')
+
+
+@contextmanager
+def restart_lock(store):
+    with (store / 'restart.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def restart_pause_marker(agent):
+    session = (agent or {}).get('sessionId')
+    return RESTART_PAUSE_DIR / f'{session}.json' if isinstance(session, str) and RESTART_SESSION.fullmatch(session) else None
+
+
+def launch_restart_worker(store, review, phase):
+    with (store / f'restart-{review}-{phase}-delivery.log').open('a') as log:
+        return subprocess.Popen([sys.executable, str(AGENT_RUNTIME / 'agent.py'), '--restart', str(store / 'restart.json'), review, phase],
+                                stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True).pid
+
+
+def prepare_restart(store):
+    """Ask every agent that works on a live review to pause for a restart, and remember them in `restart.json` to resume later.
+
+    A Claude session can't be messaged during its turn, so it gets a notice that restart_hook.py hands it after its next tool
+    call; Codex and Antigravity conversations take the message directly. Approvals that merge keep going."""
+    reviews = active_reviews(store)
+    now = datetime.now(timezone.utc).isoformat()
+    added = []
+    with restart_lock(store):
+        plan = read_json(store / 'restart.json', None)
+        if not plan or plan.get('status') != 'prepared':
+            plan = {'id': secrets.token_hex(8), 'status': 'prepared', 'sessions': []}
+        plan['preparedAt'] = now
+        known = {entry['review'] for entry in plan['sessions']}
+        for review in reviews:
+            if review['state'] not in RESTART_BUSY_STATES or review['sessionId'] in known:
+                continue
+            session = read_json(store / f'{review["sessionId"]}.json', {})
+            agent = (session.get('pendingIteration') or {}).get('agent') or session.get('agent')
+            entry = {'review': review['sessionId'], 'branch': review['branch'], 'title': review['title'], 'repo': review['repo'],
+                     'state': review['state'], 'agent': agent, 'pause': None, 'resume': None}
+            provider = (agent or {}).get('provider')
+            if provider == 'claude' and (marker := restart_pause_marker(agent)):
+                RESTART_PAUSE_DIR.mkdir(parents=True, exist_ok=True)
+                write_json(marker, {'message': RESTART_PAUSE_PROMPT, 'store': str(store), 'review': review['sessionId'], 'createdAt': now})
+                entry['pause'] = {'status': 'waiting', 'summary': 'Claude reads the notice after its next tool call.'}
+            elif provider in ORIGIN_PROVIDERS and agent.get('sessionId'):
+                entry['pause'] = {'status': 'sending', 'summary': f'Sending the notice to {AGENT_LABELS[provider]}.'}
+                added.append(entry)
+            else:
+                entry['pause'] = {'status': 'unreachable', 'summary': 'No agent conversation is recorded for this review.'}
+            plan['sessions'].append(entry)
+        write_json(store / 'restart.json', plan)
+    start_restart_workers(store, [entry['review'] for entry in added], 'pause')
+    return {'restart': read_json(store / 'restart.json', plan),
+            'merging': [review['title'] for review in reviews if review['state'] == 'merging']}
+
+
+def start_restart_workers(store, reviews, phase, wait=15):
+    """Start a delivery worker per review, then wait up to `wait` seconds so the report shows queued messages as delivered.
+
+    A Claude turn resumed in the background takes as long as its work, so a report can still say sending."""
+    pids = []
+    for review in reviews:
+        try:
+            pid = launch_restart_worker(store, review, phase)
+            update_restart_entry(store, review, phase, workerPid=pid)
+            pids.append(pid)
+        except OSError as error:
+            update_restart_entry(store, review, phase, status='failed', summary=f'Could not start the delivery: {error}')
+    deadline = time.monotonic() + wait
+    while pids and time.monotonic() < deadline:
+        sending = [entry for entry in (read_json(store / 'restart.json', None) or {}).get('sessions', [])
+                   if entry['review'] in reviews and (entry.get(phase) or {}).get('status') == 'sending']
+        if all((entry['agent'] or {}).get('provider') == 'claude' for entry in sending):
+            return
+        time.sleep(.2)
+
+
+def update_restart_entry(store, review, phase, **fields):
+    with restart_lock(store):
+        plan = read_json(store / 'restart.json', None)
+        entry = next((entry for entry in (plan or {}).get('sessions', []) if entry['review'] == review), None)
+        if not entry:
+            return None
+        entry[phase] = {**(entry.get(phase) or {}), **fields}
+        write_json(store / 'restart.json', plan)
+        return entry
+
+
+def busy_claude_sessions():
+    """Claude sessions in the middle of a turn, which a resumed turn would run alongside; none when the CLI can't say."""
+    cli = shutil.which('claude')
+    if not cli:
+        return set()
+    try:
+        result = subprocess.run([cli, 'agents', '--json'], capture_output=True, text=True, timeout=15, env=claude_cli_env())
+        return {item['sessionId'] for item in json.loads(result.stdout) if item.get('status') == 'busy'}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        return set()
+
+
+def resume_pending(entry):
+    """Whether resuming still owes this entry a message: never tried, or tried and failed or interrupted."""
+    resume = entry.get('resume') or {}
+    return not resume or resume.get('status') == 'failed' or (resume.get('status') == 'sending' and not process_alive(resume.get('workerPid')))
+
+
+def resume_after_restart(store):
+    """Message every agent the last prepare paused, the way Send to agent does. Running it again retries only the
+    deliveries that failed or were interrupted, such as an Antigravity conversation before the app was open."""
+    started = []
+    with restart_lock(store):
+        plan = read_json(store / 'restart.json', None)
+        if not plan or plan.get('status') not in ('prepared', 'resumed') or not any(map(resume_pending, plan['sessions'])):
+            return {'restart': None, 'resumed': 0}
+        live = {review['sessionId']: review for review in active_reviews(store)}
+        pending = [entry for entry in plan['sessions'] if resume_pending(entry)]
+        busy = busy_claude_sessions() if any((entry['agent'] or {}).get('provider') == 'claude' for entry in pending) else set()
+        for entry in pending:
+            if (marker := restart_pause_marker(entry['agent'])) and marker.exists():
+                marker.unlink(missing_ok=True)
+                entry['pause'] = {**(entry.get('pause') or {}), 'status': 'missed', 'summary': 'The agent ran no tool call before the restart.'}
+            provider = (entry['agent'] or {}).get('provider')
+            review = live.get(entry['review'])
+            if provider not in ORIGIN_PROVIDERS or not entry['agent'].get('sessionId'):
+                entry['resume'] = {'status': 'unreachable', 'summary': 'No agent conversation is recorded for this review.'}
+            elif not review or review['repo'] != entry['repo'] or review['branch'] != entry['branch']:
+                entry['resume'] = {'status': 'skipped', 'summary': 'The review is no longer live in its worktree: '
+                                   'the worktree is gone, has another branch, was recreated, or the review merged.'}
+            elif entry['agent']['sessionId'] in busy:
+                entry['resume'] = {'status': 'skipped', 'summary': 'The session is still working, so it never stopped for the restart.'}
+            else:
+                entry['resume'] = {'status': 'sending', 'summary': f'Sending the continue message to {AGENT_LABELS[provider]}.'}
+                started.append(entry['review'])
+        plan.update(status='resumed', resumedAt=datetime.now(timezone.utc).isoformat())
+        write_json(store / 'restart.json', plan)
+    start_restart_workers(store, started, 'resume')
+    return {'restart': read_json(store / 'restart.json', plan), 'resumed': len(started)}
 
 def push_destinations(store, targets):
     """Where each target would be pushed, shown before anyone schedules a push."""
@@ -4837,6 +4993,56 @@ def newer_release(release):
         return False
 
 
+def runtime_version():
+    return digest(b''.join((ASSETS / name).read_bytes() for name in ('server.py', 'agent.py', *WEB_ASSETS)))
+
+
+def shared_server(store, root, base, version):
+    """The running shared server's URL, after starting it or replacing an older one; the caller holds server-launch.lock."""
+    url = read_json(store / 'shared-server.json', {}).get('url')
+    if url:
+        try:
+            headers = {'X-Review-Token': url.split('#')[1]}
+            origin = url.split('#')[0]
+            request = urllib.request.Request(origin + 'api/health', headers=headers)
+            with urllib.request.urlopen(request, timeout=2) as response:
+                running = json.load(response)
+            if running.get('runtimeVersion', running['version']) != version and not newer_release(running.get('release')):
+                request = urllib.request.Request(origin + 'api/shutdown', data=b'{}',
+                    headers={**headers, 'Content-Type': 'application/json'})
+                with urllib.request.urlopen(request, timeout=2):
+                    pass
+                url = None
+        except (OSError, ValueError, urllib.error.HTTPError):
+            url = None
+    if not url:
+        with (store / 'shared-server.log').open('a') as log:
+            process = subprocess.Popen([sys.executable, str(ASSETS / 'server.py'), '--serve', '--repo', root, '--base', base],
+                                       stdout=subprocess.PIPE, stderr=log, start_new_session=True, text=True)
+            url = process.stdout.readline().strip()
+            process.stdout.close()
+            if not url.startswith('http://127.0.0.1:'):
+                raise SystemExit(f'Review server failed; see {log.name}')
+    return url
+
+
+def restart_checkout(common, root):
+    """The main checkout, which outlives the worktree that started the server."""
+    return Path(common).parent if Path(common).name == '.git' else Path(root)
+
+
+def restart_launcher(config, checkout, root):
+    """The launcher to run from the main checkout. Without a configured one, the tool's own server.py at the same path in
+    the main checkout, when it has one, since the worktree that started the server may be removed."""
+    if config['launcher']:
+        return config['launcher']
+    try:
+        same = Path(checkout) / (ASSETS / 'server.py').resolve().relative_to(Path(root).resolve())
+    except ValueError:
+        same = None
+    return shlex.join([Path(sys.executable).name, str(same if same and same.is_file() else ASSETS / 'server.py')])
+
+
 def main():
     global AGENT_RUNTIME
     parser = argparse.ArgumentParser(description=__doc__)
@@ -4857,6 +5063,10 @@ def main():
     iterations.add_argument('--overview-page', action='store_true', help="Print the URL of the page listing the repository's active reviews and its merge queue")
     iterations.add_argument('--remote-host', metavar='HOST', help='Accept requests that an HTTPS proxy on this Mac, such as tailscale serve, forwards as HOST, '
                             'and print the overview URL to open there; "off" stops accepting them')
+    iterations.add_argument('--prepare-restart', action='store_true',
+                            help='Ask every agent working on a live review to pause before a computer restart, and print who was asked as JSON')
+    iterations.add_argument('--resume-after-restart', action='store_true',
+                            help='After a restart: start the shared review server and message every agent --prepare-restart paused to continue')
     iterations.add_argument('--resume-merge-request', metavar='ID', help='Resume an interrupted or blocked approval in its existing worktree')
     iterations.add_argument('--implement-feedback', metavar='ID', action='append', help='Mark review tool feedback implemented (repeatable)')
     iterations.add_argument('--reopen-feedback', metavar='ID', action='append', help='Return review tool feedback to the open inbox (repeatable)')
@@ -4915,6 +5125,15 @@ def main():
     metadata = store / 'shared-server.json'
     if args.queue:
         print(json.dumps(merge_queue(store), indent=2))
+        return
+    if args.prepare_restart:
+        print(json.dumps(prepare_restart(store), indent=2))
+        return
+    if args.resume_after_restart:
+        with (store / 'server-launch.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            url = shared_server(store, root, args.base, runtime_version())
+        print(json.dumps({**resume_after_restart(store), 'server': url.split('#')[0]}, indent=2))
         return
     if args.remote_host:
         try:
@@ -5073,37 +5292,13 @@ def main():
         print(url, flush=True)
         if args.finish_iteration:
             print(url.replace('#', '&iteration=' + args.finish_iteration + '#'), flush=True)
-    version = digest(b''.join((ASSETS / name).read_bytes() for name in ('server.py', 'agent.py', *WEB_ASSETS)))
+    version = runtime_version()
     if not args.serve:
         register_review(review)
         # All worktrees serialize launch/restart and reuse one persisted port and token.
         with (store / 'server-launch.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            previous = read_json(metadata, {})
-            url = previous.get('url')
-            if url:
-                try:
-                    headers = {'X-Review-Token': url.split('#')[1]}
-                    origin = url.split('#')[0]
-                    request = urllib.request.Request(origin + 'api/health', headers=headers)
-                    with urllib.request.urlopen(request, timeout=2) as response:
-                        running = json.load(response)
-                    if running.get('runtimeVersion', running['version']) != version and not newer_release(running.get('release')):
-                        request = urllib.request.Request(origin + 'api/shutdown', data=b'{}',
-                            headers={**headers, 'Content-Type': 'application/json'})
-                        with urllib.request.urlopen(request, timeout=2):
-                            pass
-                        url = None
-                except (OSError, ValueError, urllib.error.HTTPError):
-                    url = None
-            if not url:
-                with (store / 'shared-server.log').open('a') as log:
-                    process = subprocess.Popen([sys.executable, str(ASSETS / 'server.py'), '--serve', '--repo', root, '--base', args.base],
-                                               stdout=subprocess.PIPE, stderr=log, start_new_session=True, text=True)
-                    url = process.stdout.readline().strip()
-                    process.stdout.close()
-                    if not url.startswith('http://127.0.0.1:'):
-                        raise SystemExit(f'Review server failed; see {log.name}')
+            url = shared_server(store, root, args.base, version)
             request = urllib.request.Request(url.split('#')[0] + 'api/refresh?review=' + review.session_id, data=b'{}',
                 headers={'X-Review-Token': url.split('#')[1], 'Content-Type': 'application/json'})
             with urllib.request.urlopen(request, timeout=60):
@@ -5135,7 +5330,9 @@ def main():
     # Keep assets in memory so merging this tool's own worktree can remove it safely.
     server.assets = {name: (ASSETS / name).read_bytes() for name in WEB_ASSETS}
     url = f'http://127.0.0.1:{server.server_port}/#{server.token}'
-    write_json(metadata, {'url': url, 'pid': os.getpid(), 'version': version, 'legacyVersion': server.legacy_version})
+    # The menu bar app runs the launcher from here to prepare for a restart and to start this server again after it.
+    restart = {'cwd': str(restart_checkout(common, root)), 'launcher': restart_launcher(config, restart_checkout(common, root), root)}
+    write_json(metadata, {'url': url, 'pid': os.getpid(), 'version': version, 'legacyVersion': server.legacy_version, 'restart': restart})
     print(url, flush=True)
     sys.stdout.close()
     try:

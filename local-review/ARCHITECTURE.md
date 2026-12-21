@@ -111,6 +111,14 @@ refresh that CLI path; it never changes providers or conversations. Delivery
 probes queue capabilities instead of guessing from a version number, and never
 falls back to `exec resume` for an open desktop conversation.
 
+A restart pause can't reach a Claude turn that is running: `claude --resume`
+from outside would start a second writer on the conversation, which is why
+**Send to agent** waits for the turn to end. The pause notice therefore waits
+in a file that a `PostToolUse` hook hands to that session after its next tool
+call, and only the resume goes through the conversation command. The hook
+checks for any notice in the shell before starting Python, because it runs
+after every tool call of every session.
+
 ## Incidental choices
 
 Replace these freely:

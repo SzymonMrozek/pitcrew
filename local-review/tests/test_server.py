@@ -25,7 +25,8 @@ from unittest.mock import Mock, patch
 
 TOOL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOL))
-from agent import deliver, deliver_review, hold_until_finished, require_codex_queue  # noqa: E402
+from agent import deliver, deliver_restart, deliver_review, hold_until_finished, require_codex_queue  # noqa: E402
+import restart_hook  # noqa: E402
 
 spec = importlib.util.spec_from_file_location('review_server', TOOL / 'server.py')
 m = importlib.util.module_from_spec(spec)
@@ -900,6 +901,166 @@ class ReviewTests(unittest.TestCase):
         with urllib.request.urlopen(urllib.request.Request(origin + 'api/state?' + second.split('?', 1)[1].split('#')[0],
                 headers={'X-Review-Token': 'persisted-token'})) as response:
             self.assertEqual(json.load(response)['branch'], 'second-feature')
+
+    def restart_pause_dir(self):
+        directory = self.homes / 'restart-pause'
+        for target in (patch.object(m, 'RESTART_PAUSE_DIR', directory), patch.object(restart_hook, 'PAUSE_DIR', directory)):
+            target.start()
+            self.addCleanup(target.stop)
+        return directory
+
+    def test_prepare_restart_pauses_working_agents_and_resume_continues_them(self):
+        self.restart_pause_dir()
+        store = self.review.store
+        m.register_review(self.review)
+        with patch.object(m, 'start_restart_workers') as launch:
+            self.assertEqual(m.prepare_restart(store)['restart']['sessions'], [], 'A review whose agent finished its turn is left alone')
+            launch.assert_called_once_with(store, [], 'pause')
+        self.review.begin_iteration('long-task', 'Rename the value')
+        with patch.object(m, 'start_restart_workers') as launch:
+            prepared = m.prepare_restart(store)
+            [entry] = prepared['restart']['sessions']
+            self.assertEqual((entry['review'], entry['state'], entry['agent']['sessionId'], entry['pause']['status']),
+                             (self.review.session_id, 'working', 'original-codex-chat', 'sending'))
+            launch.assert_called_once_with(store, [self.review.session_id], 'pause')
+            m.prepare_restart(store)
+            self.assertEqual(launch.call_args.args, (store, [], 'pause'))
+        self.assertEqual(len(m.read_json(store / 'restart.json', {})['sessions']), 1, 'Preparing again asks each agent once')
+
+        def codex(prompt):
+            def run(command, **kwargs):
+                self.assertEqual(command, ['/fake/codex', 'queue', '--thread', 'original-codex-chat', '--message', prompt])
+                self.assertEqual(kwargs['cwd'], str(self.review.repo))
+                return subprocess.CompletedProcess(command, 0)
+            return run
+        with patch('agent.subprocess.run', side_effect=codex(m.RESTART_PAUSE_PROMPT)):
+            deliver_restart(store / 'restart.json', self.review.session_id, 'pause')
+        [entry] = m.read_json(store / 'restart.json', {})['sessions']
+        self.assertEqual((entry['pause']['status'], entry['pause']['summary']), ('delivered', 'Queued in the Codex conversation.'))
+
+        with patch.object(m, 'start_restart_workers') as launch, patch.object(m, 'busy_claude_sessions', side_effect=AssertionError):
+            resumed = m.resume_after_restart(store)
+            launch.assert_called_once_with(store, [self.review.session_id], 'resume')
+        self.assertEqual((resumed['resumed'], resumed['restart']['status']), (1, 'resumed'))
+        with patch('agent.subprocess.run', side_effect=codex(m.restart_resume_prompt(entry))):
+            deliver_restart(store / 'restart.json', self.review.session_id, 'resume')
+        self.assertEqual(m.read_json(store / 'restart.json', {})['sessions'][0]['resume']['status'], 'delivered')
+        with patch.object(m, 'start_restart_workers') as launch:
+            self.assertEqual(m.resume_after_restart(store), {'restart': None, 'resumed': 0}, 'A delivered resume is not sent again')
+            launch.assert_not_called()
+        m.update_restart_entry(store, self.review.session_id, 'resume', status='failed', summary='Antigravity is not running.')
+        with patch.object(m, 'start_restart_workers') as launch:
+            self.assertEqual(m.resume_after_restart(store)['resumed'], 1, 'A failed delivery is retried')
+            launch.assert_called_once_with(store, [self.review.session_id], 'resume')
+        m.update_restart_entry(store, self.review.session_id, 'resume', status='sending', workerPid=2 ** 22 + 1)
+        with patch.object(m, 'start_restart_workers'), patch.object(m, 'process_alive', return_value=False):
+            self.assertEqual(m.resume_after_restart(store)['resumed'], 1, 'So is one whose worker stopped')
+        self.git('checkout', '-q', '-b', 'other-task')
+        m.update_restart_entry(store, self.review.session_id, 'resume', status='failed')
+        with patch.object(m, 'start_restart_workers') as launch:
+            [entry] = m.resume_after_restart(store)['restart']['sessions']
+            launch.assert_called_once_with(store, [], 'resume')
+        self.assertEqual(entry['resume']['status'], 'skipped', 'A worktree that moved to another branch gets no continue message')
+
+    def test_claude_sessions_get_the_restart_notice_from_the_hook_after_a_tool_call(self):
+        directory = self.restart_pause_dir()
+        store = self.review.store
+        self.review.begin_iteration('long-task', 'Rename the value')
+        claude = {'provider': 'claude', 'sessionId': 'claude-session-1', 'cli': '/fake/claude'}
+        self.review.session['agent'] = claude
+        self.review.session['pendingIteration']['agent'] = claude
+        self.review.save_session('agent', 'pendingIteration')
+        m.register_review(self.review)
+        with patch.object(m, 'start_restart_workers') as launch:
+            [entry] = m.prepare_restart(store)['restart']['sessions']
+            launch.assert_called_once_with(store, [], 'pause')
+        self.assertEqual(entry['pause']['status'], 'waiting')
+        self.assertTrue((directory / 'claude-session-1.json').exists())
+
+        self.assertIsNone(restart_hook.notice_for({'session_id': 'claude-session-1', 'agent_id': 'subagent'}), 'Subagents keep working')
+        self.assertIsNone(restart_hook.notice_for({'session_id': 'other-session'}))
+        self.assertIsNone(restart_hook.notice_for({'session_id': '../claude-session-1'}))
+        self.assertEqual(restart_hook.notice_for({'session_id': 'claude-session-1', 'tool_name': 'Bash'}),
+                         {'decision': 'block', 'reason': m.RESTART_PAUSE_PROMPT})
+        self.assertIsNone(restart_hook.notice_for({'session_id': 'claude-session-1'}), 'The notice is handed over once')
+        self.assertEqual(m.read_json(store / 'restart.json', {})['sessions'][0]['pause']['status'], 'delivered')
+
+        hook = subprocess.run([sys.executable, str(TOOL / 'restart_hook.py')], input='{"session_id": "claude-session-1"}',
+                              capture_output=True, text=True, timeout=10)
+        self.assertEqual((hook.returncode, hook.stdout), (0, ''))
+
+        with patch.object(m, 'start_restart_workers') as launch, patch.object(m, 'busy_claude_sessions', return_value={'claude-session-1'}):
+            [entry] = m.resume_after_restart(store)['restart']['sessions']
+            launch.assert_called_once_with(store, [], 'resume')
+        self.assertEqual(entry['resume']['status'], 'skipped', 'A session still in its turn never stopped')
+
+        with patch.object(m, 'start_restart_workers'):
+            m.prepare_restart(store)
+        with patch.object(m, 'start_restart_workers') as launch, patch.object(m, 'busy_claude_sessions', return_value=set()):
+            [entry] = m.resume_after_restart(store)['restart']['sessions']
+            launch.assert_called_once_with(store, [self.review.session_id], 'resume')
+        self.assertEqual(entry['pause']['status'], 'missed', 'A session that ran no tool call before the restart is still resumed')
+        self.assertFalse((directory / 'claude-session-1.json').exists(), 'A stale notice never reaches the resumed session')
+
+        def resume(command, **kwargs):
+            self.assertEqual(command[:3], ['/fake/claude', '--resume', 'claude-session-1'])
+            self.assertEqual(kwargs['input'], m.restart_resume_prompt(entry))
+            kwargs['stdout'].write(json.dumps({'type': 'result', 'result': 'Continued and finished.'}) + '\n')
+            return subprocess.CompletedProcess(command, 0)
+        with patch('agent.subprocess.run', side_effect=resume):
+            deliver_restart(store / 'restart.json', self.review.session_id, 'resume')
+        resume = m.read_json(store / 'restart.json', {})['sessions'][0]['resume']
+        self.assertEqual((resume['status'], resume['summary']), ('finished', 'Continued and finished.'))
+
+    def test_resume_after_restart_starts_the_shared_server_and_records_how_to_launch_it(self):
+        self.restart_pause_dir()
+        metadata = self.review.store / 'shared-server.json'
+        def stop():
+            saved = m.read_json(metadata, {})
+            if saved.get('pid') and m.process_alive(saved['pid']):
+                os.kill(saved['pid'], 15)
+        self.addCleanup(stop)
+        result = run_launcher([sys.executable, str(Path(m.__file__)), '--repo', str(self.root), '--resume-after-restart'], self.review.store)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        printed = json.loads(result.stdout)
+        saved = m.read_json(metadata, {})
+        self.assertEqual((printed['resumed'], printed['server']), (0, saved['url'].split('#')[0]))
+        self.assertNotIn('#', result.stdout, 'The token stays out of the output')
+        self.assertTrue(m.process_alive(saved['pid']))
+        self.assertEqual(saved['restart'], {'cwd': str(self.root.resolve()), 'launcher': m.launcher(m.load_config(self.root))})
+        prepared = run_launcher([sys.executable, str(Path(m.__file__)), '--repo', str(self.root), '--prepare-restart'], self.review.store)
+        self.assertEqual((prepared.returncode, json.loads(prepared.stdout)['merging']), (0, []), prepared.stderr)
+
+    def test_restart_workers_wait_for_queued_deliveries_but_not_for_claude_turns(self):
+        store = self.review.store
+        m.write_json(store / 'restart.json', {'status': 'prepared', 'sessions': [
+            {'review': 'codex-review', 'agent': {'provider': 'codex'}, 'pause': {'status': 'sending'}},
+            {'review': 'claude-review', 'agent': {'provider': 'claude'}, 'pause': {'status': 'sending'}}]})
+        def launch(store, review, phase):
+            if review == 'codex-review':
+                threading.Timer(.3, m.update_restart_entry, (store, review, phase), {'status': 'delivered'}).start()
+            return 4242
+        started = time.monotonic()
+        with patch.object(m, 'launch_restart_worker', side_effect=launch):
+            m.start_restart_workers(store, ['codex-review', 'claude-review'], 'pause', wait=10)
+        self.assertLess(time.monotonic() - started, 5)
+        codex, claude = m.read_json(store / 'restart.json', {})['sessions']
+        self.assertEqual((codex['pause']['status'], claude['pause']['status'], claude['pause']['workerPid']), ('delivered', 'sending', 4242))
+        with patch.object(m, 'launch_restart_worker', side_effect=OSError('no python')):
+            m.start_restart_workers(store, ['claude-review'], 'resume', wait=10)
+        self.assertEqual(m.read_json(store / 'restart.json', {})['sessions'][1]['resume']['status'], 'failed')
+
+    def test_restart_launcher_survives_removing_the_worktree_that_started_the_server(self):
+        checkout, worktree = self.root / 'main-checkout', self.root / 'worktree'
+        (checkout / 'tool').mkdir(parents=True)
+        (checkout / 'tool' / 'server.py').write_text('')
+        with patch.object(m, 'ASSETS', worktree / 'tool'):
+            self.assertEqual(m.restart_launcher({'launcher': 'review --'}, checkout, worktree), 'review --')
+            self.assertEqual(m.restart_launcher({'launcher': ''}, checkout, worktree),
+                             shlex.join([Path(sys.executable).name, str(checkout / 'tool' / 'server.py')]))
+            self.assertEqual(m.restart_launcher({'launcher': ''}, self.root / 'elsewhere', worktree),
+                             shlex.join([Path(sys.executable).name, str(worktree / 'tool' / 'server.py')]))
+        self.assertEqual(m.restart_checkout(self.root / '.git', worktree), self.root)
 
     def test_shared_registry_imports_existing_queue_snapshot(self):
         self.review.request_merge(self.review.approval_revision(), 'fix(test): approval', 'Existing queue snapshot')
