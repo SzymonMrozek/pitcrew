@@ -3,17 +3,33 @@ repository's main checkout, as the person would open one; the agent sets up its 
 instructions say and writes a plan, and only the person's approval lets it implement. The person may instead start an
 item straight into implementing, and may message its session whenever no run is going. Nothing here merges."""
 from datetime import datetime
+import importlib.util
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import uuid
 
 import session as session_view
 from store import (ACTIVE_KICKOFF, FIRST_PLAN_SECTIONS, PLAN_SECTIONS, claim_comments, comment_notes, log, now, parse_time,
                    release_comments, slug, take_comments)
 from triage import CLAUDE_ACCESS, agent_cli, clean_env, source_text
+
+# local-review runs the same agents for reviews and merges and owns the gate. Loading it by path keeps local-review's
+# server.py from shadowing this tool's.
+CONNECTOR_GATE = Path(__file__).resolve().parent.parent / 'local-review' / 'connector_gate.py'
+
+
+def load_connector_gate():
+    spec = importlib.util.spec_from_file_location('connector_gate', CONNECTOR_GATE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+connector_gate = load_connector_gate()
 
 BAD_PRESSURE = ('critical',)
 BAD_THERMAL = ('serious', 'critical')
@@ -317,10 +333,14 @@ class Kickoff:
         run = f'{item_id}-{phase}-{uuid.uuid4().hex[:8]}'
         log_path, prompt_path = self.store.logs / f'{run}.log', self.store.logs / f'{run}.prompt'
         prompt_path.write_text(prompt)
-        with open(log_path, 'w') as output, open(prompt_path) as prompt_input:
-            process = subprocess.Popen(session_command(cli, session, resume), cwd=cwd,
-                                       stdin=prompt_input, stdout=output, stderr=subprocess.STDOUT, env=clean_env(),
-                                       start_new_session=True)
+        # The gate is the agent's parent for the whole run, so the PID recorded here survives its relaunches and a server
+        # restart, and stopping the run's process group stops both.
+        command = [sys.executable, str(CONNECTOR_GATE), '--log', str(log_path), '--prompt-file', str(prompt_path),
+                   '--seen', str(self.store.root / 'claude-connectors.json'), '--', *session_command(cli, session, resume)]
+        log_path.write_text('')
+        with open(log_path, 'a') as output:
+            process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                       env=clean_env(), start_new_session=True)
         self.processes[item_id] = process
         return process.pid, str(log_path)
 
@@ -503,6 +523,7 @@ class Kickoff:
     def finish(self, item):
         finished = item['kickoff'].get('log', '')
         result = final_result(finished)
+        gate = connector_gate.last_note(finished) or {}
         worktree = self.worktree_of(item['kickoff'].get('branch'))
 
         def change(item):
@@ -513,6 +534,8 @@ class Kickoff:
             kickoff.pop('pid', None)
             if worktree:
                 kickoff['worktree'] = worktree
+            if gate.get('unavailable') or gate.get('listMissing'):
+                log(item, 'claude.ai connectors unavailable', ', '.join(gate.get('unavailable') or []) or 'the connector list did not load')
             if item['state'] == 'replying':
                 # An answer only adds to the conversation; the item waits where it did.
                 item['state'] = waited_state(item)

@@ -148,7 +148,7 @@ Each of these cost real debugging time.
 
 - **Merging removes the code that's running.** The worktree that runs the server
   can be the one being merged. The server keeps its web assets in memory, and it
-  copies `server.py` and `agent.py` to a versioned runtime directory in the Git
+  copies `server.py`, `agent.py` and `connector_gate.py` to a versioned runtime directory in the Git
   common dir before it launches workers. Its own working directory can be gone
   too, and the Claude CLI refuses to start there even for `--help`, so its
   capability check and Desktop launch run in the review checkout.
@@ -303,6 +303,25 @@ Each of these cost real debugging time.
   pre-approves; the person's settings can still allow Edit or Bash, and even
   `git diff --output` writes files. The reviewer runs with `--restricted`,
   `--tools` limited to reading and no shell.
+- **A headless Claude starts before its claude.ai connectors.** `claude --print`
+  loads them in the background: one request fetches their list and gives up
+  after about 12 s, and each connector then gets 30 s to connect. During a
+  connector outage a delivered review ran its whole turn without Figma and
+  stopped as blocked. `connector_gate.py` starts the CLI with stream-json
+  input, which waits for its first message, and asks `mcp_status` until the
+  connectors settle. It reconnects the failed ones with `mcp_reconnect` and
+  relaunches the CLI, at most three times, when the list never arrived; a
+  killed launch that got no prompt leaves no transcript. It then allows the
+  connected connectors' tools with `apply_flag_settings`, since `--allowedTools`
+  and `dontAsk` deny them otherwise and `mcp__*` allows nothing, and only then
+  sends the prompt. If the list still never arrives, the prompt goes in anyway:
+  the agent reports what it couldn't reach, as a desktop session would. A merge
+  request withdrawn while the gate waits is stopped before a relaunch or the
+  prompt, since the wait can last minutes. Run as a script, the gate is the
+  agent's parent for the whole run, which the inbox uses to keep one PID. The agent's stdout still goes straight to its log, so
+  control answers are read back from there. An account that never had
+  connectors waits once for the list and isn't relaunched;
+  `claude-connectors.json` in the store remembers that it has some.
 - **The CLI on `PATH` can lag behind the one agents run.** A desktop app's
   bundled Codex accepted a model the `PATH` copy rejected. The reviewer uses the
   executable this repository's agents last recorded, before `PATH`.

@@ -406,6 +406,12 @@ class KickoffTests(unittest.TestCase):
         self.repo = make_repo(self.tmp.name)
         self.store = Store(Path(self.tmp.name) / 'store')
         self.kickoff = kickoff.Kickoff(self.store, self.repo, dict(KICKOFF_CONFIG))
+        cli_config = Path(self.tmp.name) / 'claude-config'
+        cli_config.mkdir()
+        environment = unittest.mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(cli_config)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.fast_gate()
         item = ready_item()
         item.update(createdAt=stamp(), history=[], fingerprint='manual:x')
         self.store.save(item)
@@ -413,6 +419,43 @@ class KickoffTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def fast_gate(self, list_wait=.3):
+        """The gate runs as its own process, so its timing is set by a wrapper script rather than a patch."""
+        script = Path(self.tmp.name) / f'fast-gate-{list_wait}.py'
+        script.write_text(f'import sys\nsys.path.insert(0, {str(Path(kickoff.connector_gate.__file__).parent)!r})\nimport connector_gate\n'
+                          f'connector_gate.LIST_WAIT, connector_gate.POLL, connector_gate.RELAUNCH_PAUSES = {list_wait}, .05, (0, 0)\n'
+                          'raise SystemExit(connector_gate.main())\n')
+        patcher = unittest.mock.patch.object(kickoff, 'CONNECTOR_GATE', script)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def connector_cli(self, lists):
+        """A fake claude whose nth launch reports the nth connector list and records its PID and the prompt it got."""
+        state = Path(self.tmp.name) / 'cli-state'
+        state.mkdir()
+        cli = Path(self.tmp.name) / 'claude'
+        cli.write_text('#!/usr/bin/env python3\nimport json, os, sys\nfrom pathlib import Path\n'
+                       f'state, lists = Path({str(state)!r}), {lists!r}\n'
+                       'launch = len(list(state.glob("launch-*")))\n(state / f"launch-{launch}").write_text(str(os.getpid()))\n'
+                       'servers = lists[min(launch, len(lists) - 1)]\n'
+                       'for line in sys.stdin:\n'
+                       '    event = json.loads(line)\n'
+                       '    if event["type"] == "control_request":\n'
+                       '        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": event["request_id"],'
+                       ' "response": {"mcpServers": servers}}}), flush=True)\n'
+                       '    elif event["type"] == "user":\n'
+                       '        (state / "prompt").write_text(event["message"]["content"])\n'
+                       '        print(json.dumps({"type": "result", "result": "Planned"}), flush=True)\n')
+        cli.chmod(0o755)
+        self.kickoff.config['cli'] = str(cli)
+        return state
+
+    def wait_for(self, path, timeout=20):
+        deadline = time.monotonic() + timeout
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        return path.exists()
 
     def test_claim_starts_an_item_once(self):
         self.kickoff.claim(self.id)
@@ -607,9 +650,17 @@ class KickoffTests(unittest.TestCase):
         self.kickoff.reconcile(self.store.items())
         self.assertEqual(self.store.get(self.id)['state'], 'failed')
 
-    def test_the_agent_reads_its_prompt_on_stdin(self):
+    def test_the_agent_gets_its_prompt_as_its_first_stream_json_message(self):
         script = Path(self.tmp.name) / 'fake-claude'
-        script.write_text('#!/bin/sh\nprintf \'{"type":"result","result":"%s"}\\n\' "$(cat)"\n')
+        script.write_text('#!/usr/bin/env python3\nimport json, sys\n'
+                          'assert sys.argv[-2:] == ["--input-format", "stream-json"]\n'
+                          'for line in sys.stdin:\n'
+                          '    event = json.loads(line)\n'
+                          '    if event["type"] == "control_request":\n'
+                          '        print(json.dumps({"type": "control_response", "response": {"subtype": "success",'
+                          ' "request_id": event["request_id"], "response": {"mcpServers": []}}}), flush=True)\n'
+                          '    else:\n'
+                          '        print(json.dumps({"type": "result", "result": event["message"]["content"]}), flush=True)\n')
         script.chmod(0o755)
         self.kickoff.config = {**self.kickoff.config, 'cli': str(script)}
         pid, log_path = self.kickoff.launch(self.id, str(self.repo), 'plan this', 'sid', resume=False, implement=False, phase='plan')
@@ -653,6 +704,47 @@ class KickoffTests(unittest.TestCase):
         self.assertEqual([entry['branch'] for entry in work], ['feature'])
         self.assertEqual(work[0]['paths'], ['Sources/New.swift'])
 
+
+    def test_a_relaunch_for_a_missing_connector_list_keeps_the_run_pid(self):
+        """The first agent never gets the connector list; the second does and alone receives the prompt. The item keeps
+        the gate's PID throughout, so no poll can read the killed first launch as the run ending."""
+        figma = [{'name': 'claude.ai Figma', 'status': 'connected', 'scope': 'claudeai'}]
+        state = self.connector_cli([[], figma])
+        (self.store.root / 'claude-connectors.json').write_text('{}')
+        self.kickoff.claim(self.id)
+        self.kickoff.prepare(self.id)
+        pid = self.store.get(self.id)['kickoff']['pid']
+        self.assertTrue(self.wait_for(state / 'prompt'))
+        self.kickoff.processes[self.id].wait(10)
+        self.assertEqual(self.store.get(self.id)['kickoff']['pid'], pid)
+        self.assertFalse(kickoff.alive(int((state / 'launch-0').read_text())))
+        self.assertIn('the task', (state / 'prompt').read_text())
+        self.assertEqual(kickoff.connector_gate.last_note(self.store.get(self.id)['kickoff']['log'])['connected'], ['claude.ai Figma'])
+
+    def test_stopping_a_run_that_waits_for_connectors_stops_its_agent(self):
+        self.fast_gate(list_wait=30)
+        state = self.connector_cli([[]])
+        self.kickoff.claim(self.id)
+        self.kickoff.prepare(self.id)
+        self.assertTrue(self.wait_for(state / 'launch-0'))
+        gate = self.kickoff.processes[self.id]
+        self.kickoff.stop(self.id)
+        gate.wait(10)
+        deadline = time.monotonic() + 10
+        while kickoff.alive(int((state / 'launch-0').read_text())) and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertFalse(kickoff.alive(int((state / 'launch-0').read_text())))
+        self.assertFalse((state / 'prompt').exists())
+
+    def test_unavailable_connectors_are_noted_when_the_run_finishes(self):
+        state = self.connector_cli([[{'name': 'claude.ai Google Drive', 'status': 'needs-auth', 'scope': 'claudeai'}]])
+        self.kickoff.claim(self.id)
+        self.kickoff.prepare(self.id)
+        self.kickoff.processes[self.id].wait(20)
+        self.assertTrue((state / 'prompt').exists())
+        self.kickoff.reconcile(self.store.items())
+        history = self.store.get(self.id)['history']
+        self.assertIn(('claude.ai connectors unavailable', 'claude.ai Google Drive'), [(entry['event'], entry['detail']) for entry in history])
 
     def launched_runs(self):
         launched = []

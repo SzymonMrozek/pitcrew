@@ -410,7 +410,10 @@ interaction, makes the changes and replies to each comment. It never merges.
 Codex uses `codex queue` so an open desktop chat keeps its existing writer.
 The launcher records the ancestor Codex executable, including the desktop app's
 bundled CLI, rather than assuming the executable on `PATH` is the same one.
-An explicit `CODEX_CLI_PATH` takes precedence. Before sending, delivery checks
+An explicit `CODEX_CLI_PATH` takes precedence.
+A Claude conversation, like every Claude agent the tool starts, gets the
+message only once its claude.ai connectors have loaded, so it can use Figma,
+Notion and the rest as a desktop session would; see `connector_gate.py`. Before sending, delivery checks
 that this saved executable supports `queue --thread --message`; unsupported
 CLIs leave actionable retry instructions instead of trying to resume a desktop
 chat with a second persistence writer. Resuming a stopped approval from the
