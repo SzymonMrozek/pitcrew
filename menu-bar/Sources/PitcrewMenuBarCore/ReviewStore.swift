@@ -98,7 +98,7 @@ public struct ReviewServer: Sendable, Equatable {
     public var reviewsRequest: URLRequest { apiRequest("api/reviews") }
 
     private func apiRequest(_ path: String) -> URLRequest {
-        var request = URLRequest(url: origin.appendingPathComponent(path), timeoutInterval: 3)
+        var request = URLRequest(url: origin.appendingPathComponent(path), timeoutInterval: serverRequestTimeout)
         request.setValue(token, forHTTPHeaderField: "X-Review-Token")
         request.cachePolicy = .reloadIgnoringLocalCacheData
         return request

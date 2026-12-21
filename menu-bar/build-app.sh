@@ -3,7 +3,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-version="0.5.0"
+version="0.5.1"
 app="$here/.build/Pitcrew.app"
 
 swift build --package-path "$here" -c release --product pitcrew-menu-bar >&2

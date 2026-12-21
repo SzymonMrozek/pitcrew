@@ -57,7 +57,7 @@ public struct InboxServer: Sendable, Equatable {
     }
 
     public var summaryRequest: URLRequest {
-        var request = URLRequest(url: origin.appendingPathComponent("api/summary"), timeoutInterval: 3)
+        var request = URLRequest(url: origin.appendingPathComponent("api/summary"), timeoutInterval: serverRequestTimeout)
         request.setValue(token, forHTTPHeaderField: "X-Inbox-Token")
         request.cachePolicy = .reloadIgnoringLocalCacheData
         return request

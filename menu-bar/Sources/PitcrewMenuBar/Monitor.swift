@@ -10,15 +10,19 @@ enum Tab: Hashable {
 }
 
 struct InboxState: Equatable {
-    var reading: InboxReading
+    var held: HeldReading<InboxReading>
     /// The server its store records, kept apart from the reading so the page opens while a summary fails.
     var server: InboxServer?
-    var updated: Date
+
+    var reading: InboxReading { held.reading }
+    var updated: Date { held.updated }
 }
 
 struct QueueState: Equatable {
-    var reading: QueueReading
-    var updated: Date
+    var held: HeldReading<QueueReading>
+
+    var reading: QueueReading { held.reading }
+    var updated: Date { held.updated }
 
     var queue: MergeQueue? {
         if case let .queue(queue, _) = reading { return queue }
@@ -32,8 +36,10 @@ struct QueueState: Equatable {
 }
 
 struct ReviewsState: Equatable {
-    var reading: ReviewsReading
-    var updated: Date
+    var held: HeldReading<ReviewsReading>
+
+    var reading: ReviewsReading { held.reading }
+    var updated: Date { held.updated }
 
     var reviews: [ActiveReviews.Review] {
         if case let .reviews(reviews, _) = reading { return reviews.reviews }
@@ -193,15 +199,16 @@ final class Monitor {
     }
 
     private func apply(_ queue: QueueReading, _ reading: ReviewsReading, to store: ReviewStore) {
-        if queues[store]?.reading == queue {
-            queues[store]?.updated = Date()
+        let now = Date()
+        if queues[store] == nil {
+            queues[store] = QueueState(held: HeldReading(queue, at: now))
         } else {
-            queues[store] = QueueState(reading: queue, updated: Date())
+            queues[store]?.held.apply(queue, at: now)
         }
-        if reviews[store]?.reading == reading {
-            reviews[store]?.updated = Date()
+        if reviews[store] == nil {
+            reviews[store] = ReviewsState(held: HeldReading(reading, at: now))
         } else {
-            reviews[store] = ReviewsState(reading: reading, updated: Date())
+            reviews[store]?.held.apply(reading, at: now)
         }
         if case let .reviews(active, _) = reading {
             notifier?.post(for: active.reviews, in: store)
@@ -217,10 +224,11 @@ final class Monitor {
                 group.addTask { (store, store.server(), await readInbox(of: store)) }
             }
             for await (store, server, reading) in group where inboxStores.contains(store) {
-                if inboxes[store]?.reading == reading, inboxes[store]?.server == server {
-                    inboxes[store]?.updated = Date()
+                if inboxes[store] == nil {
+                    inboxes[store] = InboxState(held: HeldReading(reading, at: Date()), server: server)
                 } else {
-                    inboxes[store] = InboxState(reading: reading, server: server, updated: Date())
+                    inboxes[store]?.held.apply(reading, at: Date())
+                    if inboxes[store]?.server != server { inboxes[store]?.server = server }
                 }
             }
         }
