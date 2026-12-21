@@ -442,6 +442,32 @@ and send again for the next round. The button stays disabled while the agent is
 mid-request (an interaction is recorded as begun but not finished), while it
 handles the previous review, and once a merge is requested.
 
+## Discard a branch
+
+**Discard…** drops work you don't want: it asks the conversation that wrote
+the change, the way **Send to agent** does, to stop its background commands,
+remove the worktree with its uncommitted files, delete the unmerged branch and
+remove the resources created for it, such as its simulator, through the
+repository's worktree tool so its removal hooks run. It never merges, and it
+leaves the target and every other branch and worktree alone. `[discard]
+instructions` in the configuration adds repository rules, such as the exact
+removal command.
+
+Nothing is sent by accident: the button opens a confirmation that names what
+goes, and its **Discard branch** button stays disabled until you type the
+branch name. The server checks the typed name again. The page shows the
+request like a sent review, and the saved review stays readable once the
+worktree is gone, which also drops it from the overview. A refusal shows in the
+dialog.
+
+Discard is unavailable for the same reasons as **Send to agent**; while a merge
+is requested, running or done, or a withdrawn one is still stopping; for the
+repository's main checkout and a review of a branch against itself; and from
+the saved review of an earlier worktree recreated at the same path. Codex and
+Antigravity confirm only that the request is queued, so **Approve & merge**
+stays unavailable until the worktree is gone. To take the request back, send
+the agent a note with **Send to agent**.
+
 ## Pause for a restart
 
 Before restarting the Mac, `--prepare-restart` asks every agent whose review
@@ -973,6 +999,7 @@ The tool reads `.config/local-review.toml` from the repository root.
 | `[[modules]]` | none | JavaScript regexes with `name`, `group` and `target` named groups |
 | `[simulator]` | `.worktree-simulator/simulator.env` | Metadata file and the keys holding the UDID and name |
 | `[merge]` | `wt merge {target} --no-commit --no-rebase` | `command`, extra agent `instructions`, `pickup-timeout`, `[[merge.checks]]` (`paths`, `command`) and `[merge.batch]` (`max`, `command`, `env`) |
+| `[discard]` | none | Extra `instructions` for the agent asked to discard its branch |
 | `[demos]` | dark, live status bar, no paths | `paths` whose changes should come with a demo recording, the recording `appearance`, `status-bar` and `text-size`, the `verify` command run before each recording and the app `log` predicate |
 | `[run]` | none | `destinations` and `command` for **Run…** |
 | `[module-graph]` | none | `manifests` path regexes and the `command` that prints the module graph for **Summary** |

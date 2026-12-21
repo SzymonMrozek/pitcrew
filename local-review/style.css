@@ -69,6 +69,22 @@ button:disabled {
 .primary:hover {
   background:#55555f
 }
+.danger {
+  border-color:#7d3a41;
+  color:#f0a3ab
+}
+.danger:hover {
+  border-color:#a9505a;
+  background:#3a2024
+}
+.dialog-error {color:#f0a3ab}
+.dialog-error[hidden] {display:none}
+form .danger:not(:disabled) {
+  background:#8e2f39;
+  border-color:#b4464f;
+  color:white;
+  font-weight:600
+}
 a {
   color:var(--accent)
 }

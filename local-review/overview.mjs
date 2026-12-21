@@ -42,7 +42,7 @@ export function reviewDetail(review, now = Date.now()) {
   const parts = {
     ready: [review.latest?.answersReview ? 'Answered your review' : iteration, review.latest?.finishedAt && `finished ${ago(review.latest.finishedAt, now)}`, review.branch],
     working: [since('Agent started', review.pending?.startedAt, 'Agent working'), review.branch],
-    answering: [since('Review sent', review.handoff?.sentAt, 'Review sent'), review.branch],
+    answering: review.handoff?.kind === 'discard' ? [since('Discard requested', review.handoff.sentAt, 'Discard requested'), review.branch] : [since('Review sent', review.handoff?.sentAt, 'Review sent'), review.branch],
     merging: ['Approved', review.branch],
     attention: [firstLine(review.merge?.status === 'blocked' ? review.merge.summary : review.handoff?.summary) || review.branch],
   }[review.state] || [iteration, comments, review.branch];

@@ -28,6 +28,7 @@ test('details say what each review waits for', () => {
   assert.equal(reviewDetail(review('ready', {latest: {id: 'x', answersReview: true, finishedAt: '2026-12-05T11:59:55Z'}}), now), 'Answered your review · finished just now · claude/ready');
   assert.equal(reviewDetail(review('working', {pending: {startedAt: '2026-12-05T09:30:00Z'}}), now), 'Agent started 2h 30m ago · claude/working');
   assert.equal(reviewDetail(review('answering'), now), 'Review sent · claude/answering');
+  assert.equal(reviewDetail(review('answering', {handoff: {kind: 'discard', sentAt: '2026-12-05T11:00:00Z'}}), now), 'Discard requested 1h ago · claude/answering');
   assert.equal(reviewDetail(review('merging'), now), 'Approved · claude/merging');
   assert.equal(reviewDetail(review('attention', {merge: {status: 'blocked', summary: '\n  Tests failed\nmore'}}), now), 'Tests failed');
   assert.equal(reviewDetail(review('attention', {handoff: {status: 'failed', summary: ''}}), now), 'claude/attention');

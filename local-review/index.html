@@ -29,6 +29,7 @@
 <button id="dev-menu" disabled>Trigger Dev Menu</button>
 <button id="run" hidden>Run…</button>
 <a id="conversation" class="button-link" hidden>Open conversation</a>
+<button id="discard" class="danger" hidden>Discard…</button>
 <button id="send-review" title="Send your new comments to the agent conversation that wrote this change">Send to agent</button>
 <span id="approve-blocker" role="status" hidden></span>
 <button id="approve" class="primary" aria-describedby="approve-blocker">Approve & merge</button>
@@ -217,6 +218,15 @@
 <label>Note for the agent <small>Optional. Sent with the comments.</small><textarea name="note" rows="4" maxlength="10000" placeholder="Anything that applies to the whole review…"></textarea></label>
 <p class="muted" id="send-agent-note"></p>
 <div class="dialog-footer"><button type="button" data-close>Cancel</button><button class="primary">Send to agent</button></div>
+</form>
+</dialog>
+<dialog id="discard-dialog" aria-labelledby="discard-heading">
+<form id="discard-form">
+<div class="dialog-heading"><h2 id="discard-heading">Discard this branch?</h2><button type="button" data-close aria-label="Close">×</button></div>
+<p id="discard-summary"></p>
+<label><span>Type <code id="discard-branch"></code> to confirm</span><input name="branch" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+<p id="discard-error" class="dialog-error" role="alert" hidden></p>
+<div class="dialog-footer"><button type="button" data-close>Cancel</button><button class="danger" disabled>Discard branch</button></div>
 </form>
 </dialog>
 <dialog id="markdown-dialog" aria-labelledby="markdown-name">

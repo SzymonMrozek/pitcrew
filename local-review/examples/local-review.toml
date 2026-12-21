@@ -85,6 +85,10 @@ instructions = "The Worktrunk pre-merge hook runs the affected tests; don't run 
 paths = ['^(App|Modules)/', '^Project\.swift$']
 command = ["mise", "run", "app:run:worktree"]
 
+[discard]
+# Appended to the request that asks the agent to drop its branch and remove its worktree and resources.
+instructions = "Remove it with wt remove --foreground --force --force-delete <branch> so the pre-remove hook deletes its simulator."
+
 # Changes on these paths alter what people see in the app, so the review asks for a demo recording
 # when none is attached. Tests, generated code and manifests never count.
 [demos]

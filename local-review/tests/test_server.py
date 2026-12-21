@@ -3887,6 +3887,90 @@ if '--output-last-message' in sys.argv:
         with self.assertRaisesRegex(ValueError, 'No originating agent conversation'):
             self.send_review()
 
+    def request_discard(self, branch):
+        with patch.object(m.Review, 'launch_review_worker', return_value=os.getpid()) as launch:
+            handoff = self.review.request_discard(branch)
+        launch.assert_called_once_with(Path(handoff['path']), handoff['id'])
+        return handoff
+
+    def discardable_review(self):
+        """Only a linked worktree can be discarded, never the main checkout the fixture reviews."""
+        worktree = self.root / 'discard-worktree'
+        self.git('worktree', 'add', '-q', '-b', 'discard-branch', str(worktree), 'main')
+        (worktree / 'Interactor.swift').write_text('let value = 9\n')
+        self.review = m.Review(worktree, 'main', auto_rank=False)
+        self.review.record_agent()
+        return worktree
+
+    def test_discard_asks_the_agent_to_remove_the_branch_only_once_its_name_is_typed(self):
+        self.assertEqual(self.review.discard_blocker(), "This is the repository's main checkout. Only a linked worktree can be discarded.")
+        self.discardable_review()
+        branch = self.review.branch
+        self.assertIsNone(self.review.discard_blocker())
+        for typed in (None, '', 'main', branch + 'x'):
+            with self.assertRaisesRegex(ValueError, f'Type the branch name, {branch}, to confirm'):
+                self.request_discard(typed)
+        self.assertIsNone(self.review.review_handoff(), 'A refused confirmation sends nothing')
+        self.review.config = {**self.review.config, 'discard': {'instructions': 'Run wt remove -D from the main checkout.'}}
+        handoff = self.request_discard(f' {branch} ')
+        self.assertEqual((handoff['kind'], handoff['status'], handoff['comments'], handoff['agent']['sessionId']),
+                         ('discard', 'running', [], 'original-codex-chat'))
+        for phrase in ('decided to discard it', f'remove the worktree at {self.review.repo}', f'delete the branch {branch}',
+                       'Do not merge', 'Leave main, every other branch and every other worktree untouched',
+                       'Repository instructions:\nRun wt remove -D from the main checkout.'):
+            self.assertIn(phrase, handoff['prompt'])
+        state = self.review.state()
+        self.assertEqual((state['handoff']['last']['kind'], state['discardBlocker']), ('discard', 'The agent is still handling the previous review.'))
+        self.assertEqual(state['handoff']['blocker'], 'The agent is still handling the previous review.', 'Send to agent waits for the discard too')
+        m.register_review(self.review)
+        [active] = m.active_reviews(self.review.store)
+        self.assertEqual((active['state'], active['handoff']['kind']), ('answering', 'discard'))
+        with patch('agent.subprocess.run', side_effect=lambda command, **kwargs: subprocess.CompletedProcess(command, 0)):
+            deliver_review(handoff['path'])
+        self.assertIn('Discard request queued in the original Codex conversation', self.review.review_handoff()['summary'])
+        self.assertEqual(self.review.state()['mergeBlocker'],
+                         'You asked the agent to discard this branch. Send it a note with Send to agent to change your mind.')
+        self.assertIsNone(self.review.handoff_blocker(), 'Send to agent stays open to take the request back')
+        with patch.object(m.Review, 'launch_review_worker', return_value=os.getpid()):
+            self.review.send_review('Never mind, keep the branch.')
+        self.assertNotIn('discard', self.review.state()['mergeBlocker'], 'A later note replaces the discard request')
+
+    def test_discard_blocker_names_every_reason_discard_is_unavailable(self):
+        worktree = self.discardable_review()
+        blocker = lambda merge_id=None: self.review.discard_blocker(merge_id)
+        self.assertIsNone(blocker())
+        self.assertEqual(blocker('a' * 24), 'This page shows a queued merge request. Discard from its live review.')
+        self.review.begin_iteration('turn-1', 'Change the value')
+        self.assertEqual(blocker(), 'The agent is still working on its current request. Send the review after it finishes its turn.')
+        with self.assertRaisesRegex(ValueError, 'still working'):
+            self.request_discard(self.review.branch)
+        self.review.finish_iteration('turn-1', 'Changed', 'feat(test): change value', 'Change the value.')
+        request_path = self.review.store / f'{self.review.session_id}-merge-request.json'
+        m.write_json(request_path, {'id': 'a' * 24, 'status': 'pending', 'requestedAt': '2026-12-01T10:00:00Z'})
+        self.assertEqual(blocker(), 'A merge is requested. Withdraw it from the merge queue before discarding the branch.')
+        m.write_json(request_path, {'id': 'a' * 24, 'status': 'cancelled', 'mergePid': os.getpid(), 'requestedAt': '2026-12-01T10:00:00Z'})
+        self.assertEqual(blocker(), "The withdrawn approval's merge attempt is still stopping. Discard once it ends.")
+        m.write_json(request_path, {'id': 'a' * 24, 'status': 'merged', 'requestedAt': '2026-12-01T10:00:00Z'})
+        self.assertEqual(blocker(), 'This branch is merging or already merged.')
+        request_path.unlink()
+        for status in ('running', 'merged'):
+            self.review.job = {'status': status, 'log': ''}
+            self.assertEqual(blocker(), 'This branch is merging or already merged.')
+        self.review.job = {'status': 'idle', 'log': ''}
+        for target in ('HEAD', 'refs/heads/discard-branch'):
+            self.review.target = target
+            self.assertRegex(blocker(), '^This review compares discard-branch with its own target')
+        self.review.target = 'main'
+        stale = self.review.session_id
+        self.git('worktree', 'remove', '--force', str(worktree))
+        self.git('worktree', 'add', '-q', str(worktree), 'discard-branch')
+        os.utime(self.root / '.git' / 'worktrees' / worktree.name / 'commondir', (time.time() + 60, time.time() + 60))
+        replacement = m.Review(worktree, 'main', auto_rank=False)
+        self.assertNotEqual(replacement.session_id, stale)
+        self.assertEqual(blocker(), 'This review belongs to an earlier worktree at this path. Discard from the review of the current one.')
+        subprocess.run(['git', 'checkout', '-q', '--detach'], cwd=worktree, check=True)
+        self.assertEqual(blocker(), 'Only the live worktree review can be sent to its agent.')
+
     def test_merge_blocker_names_every_reason_approve_is_unavailable(self):
         blocker = lambda: self.review.state()['mergeBlocker']
         self.assertIsNone(blocker())
