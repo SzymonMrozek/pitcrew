@@ -58,6 +58,8 @@ final class Monitor {
     private(set) var inboxes: [InboxStore: InboxState] = [:]
     /// Whether macOS keeps the app's notifications from showing as banners.
     private(set) var notificationsOff = false
+    /// The restart action running now; the menu shows it and allows one at a time.
+    private(set) var restartAction: RestartAction?
     var selection: Tab = .broker
 
     @ObservationIgnored private let client: BrokerClient
@@ -248,6 +250,29 @@ final class Monitor {
             UserDefaults.standard.set(mergedInboxes.map(\.path), forKey: inboxStoresKey)
             if case let .inbox(store) = selection, !mergedInboxes.contains(store) { selection = .broker }
         }
+    }
+
+    /// Reviews whose agent works now: the ones Prepare for restart asks to pause.
+    var workingReviews: [ActiveReviews.Review] {
+        stores.flatMap { reviews[$0]?.reviews ?? [] }.filter { $0.state == .working || $0.state == .answering }
+    }
+
+    /// Repositories whose review launcher is known, whether or not their server runs.
+    var restartableStores: [ReviewStore] { stores.filter { $0.restartLauncher() != nil } }
+
+    /// Runs the action in every repository whose launcher is known, then reads every source again.
+    func restart(_ action: RestartAction) async -> [(store: ReviewStore, result: Result<RestartReport, RestartRunner.Failure>)] {
+        guard restartAction == nil else { return [] }
+        restartAction = action
+        defer { restartAction = nil }
+        let launchers = stores.compactMap { store in store.restartLauncher().map { (store, $0) } }
+        var outcomes: [(store: ReviewStore, result: Result<RestartReport, RestartRunner.Failure>)] = []
+        for (store, launcher) in launchers {
+            outcomes.append((store, await RestartRunner.run(action, with: launcher)))
+        }
+        lastDiscovery = .distantPast
+        await refresh()
+        return outcomes
     }
 
     var brokerStatus: BrokerStatus? {

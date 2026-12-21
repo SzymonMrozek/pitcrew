@@ -58,6 +58,12 @@ struct MenuContent: View {
                 .disabled(queuePage == nil)
                 MenuRow(title: "Refresh", systemImage: "arrow.clockwise", shortcut: "⌘R") { monitor.refreshNow() }
                     .keyboardShortcut("r")
+                MenuRow(title: monitor.restartAction == .prepare ? "Preparing for restart…" : "Prepare for restart…",
+                        systemImage: "pause.circle") { RestartDialogs.prepare(monitor) }
+                    .disabled(monitor.restartAction != nil || monitor.restartableStores.isEmpty)
+                MenuRow(title: monitor.restartAction == .resume ? "Resuming after restart…" : "Resume after restart",
+                        systemImage: "play.circle") { RestartDialogs.resume(monitor) }
+                    .disabled(monitor.restartAction != nil || monitor.restartableStores.isEmpty)
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 5)

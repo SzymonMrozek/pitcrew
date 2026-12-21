@@ -36,9 +36,15 @@ the polling model.
 
 ## Invariants
 
-1. **Read only.** The app never holds a broker resource, starts a review
-   server or writes to a store. Opening a page and posting a notification are
-   its only actions.
+1. **Read only, except restart.** The app never holds a broker resource or
+   writes to a store. Opening a page and posting a notification are its only
+   actions besides the two restart rows, which run local-review's own
+   `--prepare-restart` and `--resume-after-restart` through the launcher the
+   server recorded (`restart` in `shared-server.json`), so local-review stays
+   the one place that messages agents and starts its server. They run in a
+   login, interactive shell: the launcher is shell text such as
+   `mise run review --`, and an app started by launchd lacks the `PATH` that
+   finds it.
 2. **The broker's own numbers, not the app's.** Busy cores are capacity minus
    the broker's measured idle cores; the brokered part is the sum of what the
    broker measured for its holders, capped at busy. The app doesn't sample the
