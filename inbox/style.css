@@ -34,6 +34,7 @@ button { font: inherit; color: var(--text); background: var(--panel); border: 1p
 button:hover { background: var(--hover); }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 500; }
 button.primary:hover { filter: brightness(1.08); }
+button:disabled, button:disabled:hover { opacity: .45; cursor: default; filter: none; }
 button.ghost { background: transparent; border-color: transparent; color: var(--muted); }
 button.ghost:hover { background: var(--hover); color: var(--text); }
 button.small { font-size: 12px; padding: 2px 8px; }
@@ -143,6 +144,7 @@ body.has-detail .app { grid-template-columns: 232px minmax(340px, 1fr) minmax(48
 .track .waiting { color: var(--warn); font-weight: 600; } .track .waiting .node { border-color: var(--warn); background: var(--warn); }
 .track .failed { color: var(--bad); font-weight: 600; } .track .failed .node { border-color: var(--bad); background: var(--bad); }
 .track .stopped { color: var(--muted); font-weight: 600; } .track .stopped .node { border-color: var(--muted); }
+.track .skipped { color: var(--faint); text-decoration: line-through; } .track .skipped::before { background: var(--good); } .track .skipped .node { border-style: dashed; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .inline-choice { display: inline-flex; gap: 4px; align-items: center; }
 .inline-choice.grow { flex: 1 1 260px; }
@@ -284,3 +286,32 @@ mark.anchor.sent { background: var(--mark-sent); border-bottom-color: var(--fain
 .band-bar span { display: block; width: 100%; background: var(--accent); }
 .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 50; background: var(--text); color: var(--panel); padding: 8px 14px; border-radius: 8px; box-shadow: var(--shadow); max-width: min(640px, 90vw); }
 .toast.error { background: var(--bad); color: #fff; }
+
+/* Conversation and attachments */
+.conversation .reply { padding: 10px 12px 12px; border-top: 1px solid var(--line); }
+.thread { display: grid; gap: 8px; padding: 12px; max-height: 560px; overflow: auto; }
+.turn { display: grid; gap: 6px; }
+.bubble { border: 1px solid var(--line); border-left: 3px solid var(--line-strong); border-radius: 6px; padding: 6px 10px; background: var(--raise); min-width: 0; }
+.bubble.ai { border-left-color: var(--ai); background: var(--ai-bg); }
+.bubble.ai.failed { border-left-color: var(--bad); }
+.bubble.you { border-left-color: var(--you); background: var(--you-bg); }
+.bubble.inbox { border-left-color: var(--source); background: var(--source-bg); }
+.bubble-head { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: default; }
+summary.bubble-head { cursor: pointer; }
+.bubble.ai .bubble-head .icon { color: var(--ai); }
+.bubble.you .bubble-head .icon { color: var(--you); }
+.bubble.inbox .bubble-head .icon { color: var(--source); }
+details.bubble > .pre { margin-top: 6px; max-height: 320px; overflow: auto; }
+.tools { padding-left: 13px; }
+.tools summary { cursor: pointer; }
+.tools ul { margin: 4px 0; padding-left: 18px; font-size: 12px; }
+.tools li { overflow-wrap: anywhere; }
+.attachments > .muted { padding: 0 12px 12px; }
+.attachment { border-top: 1px solid color-mix(in srgb, var(--ai) 18%, var(--line)); padding: 8px 12px; }
+.attachment:first-of-type { border-top: 0; }
+.attachment > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; flex-wrap: wrap; }
+.attachment > summary .icon { color: var(--ai); }
+.attachment > .markdown, .attachment > pre, .attachment > .attachment-image, .attachment > .button-link { margin-top: 8px; }
+.attachment > pre { max-height: 420px; }
+.attachment-image { display: block; max-width: 100%; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); }
+.button-link { display: inline-flex; padding: 4px 10px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--panel); color: var(--text); }

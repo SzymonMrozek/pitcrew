@@ -88,7 +88,7 @@ struct InboxCard: View {
         case "failed": "exclamationmark.circle.fill"
         case "covered": "checkmark.circle"
         case "in-review": "eye.circle"
-        case "planning", "implementing", "triaging": "ellipsis.circle.fill"
+        case "planning", "implementing", "replying", "triaging": "ellipsis.circle.fill"
         case "new": "circle.dashed"
         default: "circle"
         }
@@ -98,7 +98,7 @@ struct InboxCard: View {
         switch item.state {
         case "failed": .red
         case "plan-ready", "needs-you", "split": .accentColor
-        case "planning", "implementing", "triaging": .orange
+        case "planning", "implementing", "replying", "triaging": .orange
         default: .secondary
         }
     }
@@ -107,7 +107,7 @@ struct InboxCard: View {
     /// comes before the branch, which the row truncates.
     static func detail(of item: InboxSummary.Item, now: Date = Date()) -> String {
         var parts = [item.label]
-        if ["planning", "implementing", "triaging"].contains(item.state), let since = Timestamp.parse(item.since) {
+        if ["planning", "implementing", "replying", "triaging"].contains(item.state), let since = Timestamp.parse(item.since) {
             parts.append(Format.duration(now.timeIntervalSince(since)))
         }
         if let detail = item.detail, !detail.isEmpty { parts.append(detail) }

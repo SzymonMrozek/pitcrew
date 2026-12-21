@@ -1,11 +1,13 @@
 import {
-  VIEWS, actions, calibration, commentRecipient, comments, counts, diagramSource, gateSummary, highlightRanges, identifier,
-  listed, occurrenceAt, percent, refLink, shortRef, relative, resumeCommand, safeUrl, scoreBand, scoreParts, scoreValue, signalParts, sourceLabel, stages,
-  stateLabel, subtaskRows,
+  VIEWS, actions, attachmentSource, calibration, canMessage, commentRecipient, comments, counts, diagramSource, gateSummary, highlightRanges, identifier,
+  listed, occurrenceAt, percent, redrawWaits, refLink, shortRef, relative, resumeCommand, safeUrl, scoreBand, scoreParts, scoreValue, signalParts, sourceLabel, stages,
+  stateLabel, subtaskRows, turnLabel,
 } from './view.mjs';
 
 const token = location.hash.slice(1);
 const drafts = new Map();
+const sessions = new Map();
+const sending = new Set();
 const ui = { view: 'inbox', selected: null, snooze: false, dismiss: false };
 let state = null;
 let renderMarkdown = null;
@@ -43,6 +45,8 @@ function svg(tag, attributes = {}, ...children) {
 }
 
 const ICONS = {
+  send: 'M2 8 14 2l-3.5 12-3-5ZM7.5 9 14 2',
+  file: 'M4 1.5h5l3.5 3.5v9.5h-8.5ZM9 1.5V5h3.5',
   sentry: 'M8 1.5 1 14h4.2A6.8 6.8 0 0 0 8 8.2a4.6 4.6 0 0 1 2 5.8h4.8L8 1.5Z',
   superwhisper: 'M8 1.5a2.5 2.5 0 0 0-2.5 2.5v4a2.5 2.5 0 0 0 5 0V4A2.5 2.5 0 0 0 8 1.5ZM3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5',
   manual: 'M3 13.5 3.6 10.6 11 3.2l1.8 1.8-7.4 7.4ZM9.8 4.4l1.8 1.8',
@@ -65,7 +69,8 @@ function icon(name, extra = '') {
 
 // Status icons draw how far an item has come, like an issue tracker's: empty, partly filled, checked or crossed.
 function statusIcon(stateName) {
-  const fill = { triaging: 0.25, 'needs-you': 0.5, covered: 0.5, split: 0.5, 'plan-ready': 0.6, planning: 0.4, implementing: 0.7, 'in-review': 0.85 }[stateName];
+  const fill = { triaging: 0.25, 'needs-you': 0.5, covered: 0.5, split: 0.5, 'plan-ready': 0.6, planning: 0.4, implementing: 0.7, replying: 0.7,
+    'in-review': 0.85 }[stateName];
   const node = svg('svg', { class: `status s-${stateName}`, viewBox: '0 0 14 14', 'aria-hidden': 'true' });
   if (stateName === 'done') {
     node.append(svg('circle', { cx: 7, cy: 7, r: 6, class: 'solid' }), svg('path', { d: 'M4.2 7.2 6.2 9.2 9.9 5', class: 'mark' }));
@@ -126,6 +131,7 @@ async function act(id, action, body = {}, done = '') {
     ui.snooze = ui.dismiss = false;
     toast(done);
     await refresh(true, true);
+    if (state.items.find((item) => item.id === id)?.kickoff) loadSession(id);
   } catch (error) {
     toast(error.message, true);
   }
@@ -147,7 +153,7 @@ function sidebar() {
     h('div', { class: 'brand' }, h('span', { class: 'logo' }, icon('bolt')), h('div', {}, h('strong', {}, 'Inbox'), h('div', { class: 'muted small' }, state.repository))),
     h('button', { class: 'new-task', onclick: () => select('new') }, icon('plus'), 'New task'),
     h('nav', { class: 'views' }, [...VIEWS, { key: 'all', title: 'All' }].map((entry) => h('button', {
-      class: `view${ui.view === entry.key ? ' active' : ''}`, onclick: () => { ui.view = entry.key; render(); },
+      class: `view${ui.view === entry.key ? ' active' : ''}`, onclick: () => { ui.view = entry.key; render(true); },
     }, h('span', {}, entry.title), h('span', { class: 'count' }, total[entry.key] || '')))),
     h('div', { class: 'side-section' },
       h('div', { class: 'side-title' }, 'Sources', h('button', { class: 'ghost tiny-button push', title: 'Poll every source now; also retries meetings that failed',
@@ -218,8 +224,14 @@ function select(id) {
   }
   history.replaceState(null, '', `${location.pathname}${id ? `?item=${id}` : ''}#${token}`);
   shown.detail = '';
-  render();
+  // Picking a task is a deliberate move: a selection, a focused field or a comment box left on the last one must not
+  // hold it back.
+  if (composer.item) closeComposer();
+  getSelection()?.removeAllRanges();
+  document.getElementById('select-comment').hidden = true;
+  render(true);
   document.getElementById('detail').scrollTop = 0;
+  if (state?.items.find((entry) => entry.id === id)?.kickoff) loadSession(id);
 }
 
 function detail() {
@@ -241,6 +253,8 @@ function detail() {
     scoreSection(item),
     researchSection(item),
     item.kickoff && kickoffSections(item),
+    item.kickoff && attachmentsSection(item),
+    item.kickoff && conversationSection(item),
     activity(item),
   ];
 }
@@ -255,7 +269,7 @@ function track(item) {
   return h('ol', { class: 'track' }, stages(item).map((stage) => h('li', { class: stage.status }, h('span', { class: 'node' }), stage.title)));
 }
 
-const ACTION_LABELS = { start: 'Start: plan it', retriage: 'Research again', snooze: 'Snooze', dismiss: 'Dismiss', restore: 'Restore',
+const ACTION_LABELS = { start: 'Start: plan it', build: 'Start: implement', retriage: 'Research again', snooze: 'Snooze', dismiss: 'Dismiss', restore: 'Restore',
   approve: 'Approve plan and build', stop: 'Stop' };
 
 function actionBar(item) {
@@ -268,6 +282,7 @@ function actionBar(item) {
       dismiss: () => { ui.dismiss = !ui.dismiss; ui.snooze = false; shown.detail = ''; render(); },
       approve: () => act(item.id, 'approve', { note: drafts.get(`${item.id}:reply`) || '' }, 'Building'),
       start: () => act(item.id, 'start', {}, 'Starting a session to plan it'),
+      build: () => act(item.id, 'start', { implement: true }, 'Starting a session to implement it'),
     };
     return h('button', { class: primary ? 'primary' : '', onclick: handlers[action] || (() => act(item.id, action)) }, label);
   });
@@ -411,7 +426,9 @@ function subtasks(item, triage) {
     h('ol', {}, rows.map((row) => h('li', { class: 'subtask' },
       h('div', { class: 'subtask-head' }, h('strong', {}, row.title), h('span', { class: 'chip' }, `Size ${row.size}`),
         row.child ? h('span', { class: 'push' }, childLink(row.child))
-          : startable && h('button', { class: 'primary small push', onclick: () => act(item.id, 'start-subtask', { index: row.index, run: item.triageRun }, 'Starting a session to plan it') }, 'Start: plan it')),
+          : startable && h('span', { class: 'row push' },
+            h('button', { class: 'primary small', onclick: () => act(item.id, 'start-subtask', { index: row.index, run: item.triageRun }, 'Starting a session to plan it') }, 'Start: plan it'),
+            h('button', { class: 'small', onclick: () => act(item.id, 'start-subtask', { index: row.index, run: item.triageRun, implement: true }, 'Starting a session to implement it') }, 'Start: implement'))),
       h('p', {}, row.goal),
       row.separate && h('p', { class: 'muted small' }, 'On its own because ', row.separate),
       row.paths.length > 0 && h('div', { class: 'chips' }, row.paths.map(refChip))))),
@@ -439,7 +456,9 @@ function kickoffSections(item) {
   const kickoff = item.kickoff;
   const meta = [icon('ai'), 'claude · ', h('code', {}, kickoff.branch || '')];
   const resume = resumeCommand(item);
-  const plan = section(item, 'plan', {
+  // A start without a plan has no plan section: its error and its summary belong to the result.
+  const direct = kickoff.direct && !kickoff.plan;
+  const plan = !direct && section(item, 'plan', {
     kind: 'k-ai', label: kickoff.plan ? 'Agent plan' : 'Planning', meta,
     body: [
       kickoff.plan ? markdown(kickoff.plan) : ['planning', 'failed'].includes(item.state) && !kickoff.error && h('div', { class: 'working' }, h('span', { class: 'spinner' }), kickoff.phase || 'Planning…'),
@@ -454,9 +473,12 @@ function kickoffSections(item) {
           h('button', { class: 'primary', onclick: () => act(item.id, 'approve', { note: drafts.get(`${item.id}:reply`) || '' }, 'Building') }, 'Approve plan and build'))),
     ],
   });
-  const result = (kickoff.summary || item.state === 'implementing') && section(item, 'result', {
-    kind: 'k-ai', label: 'Agent result', meta,
-    body: kickoff.summary ? markdown(kickoff.summary) : h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Building, then running the repository\'s review…'),
+  const result = (kickoff.summary || item.state === 'implementing' || (direct && kickoff.error)) && section(item, 'result', {
+    kind: 'k-ai', label: 'Agent result', meta: [...meta, direct ? ' · started without a plan' : ''],
+    body: [
+      kickoff.summary ? markdown(kickoff.summary) : item.state === 'implementing' && h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Building, then running the repository\'s review…'),
+      direct && kickoff.error && h('p', { class: 'bad pre' }, kickoff.error),
+    ],
   });
   const where = (kickoff.worktree || resume) && h('div', { class: 'facts where' },
     kickoff.worktree && h('span', {}, 'Worktree ', h('code', {}, kickoff.worktree)),
@@ -469,6 +491,148 @@ function markdown(text) {
   if (renderMarkdown) node.innerHTML = renderMarkdown(text);
   else node.append(h('p', { class: 'pre' }, text));
   return node;
+}
+
+// Conversation and attachments: read from the session's own runs, polled while the task is open.
+
+async function loadSession(id) {
+  const known = sessions.get(id);
+  try {
+    const data = await api(`/api/items/${id}/session${known ? `?version=${known.version}` : ''}`);
+    if (data.unchanged) return;
+    sessions.set(id, data);
+    if (ui.selected !== id) return;
+    // Someone typing keeps their field, but the conversation they're answering still moves on above it.
+    if (busy()) {
+      refreshThread(id);
+      pending = true;
+    } else {
+      render();
+    }
+  } catch {
+    // The next poll tries again; the task's own panels don't depend on it.
+  }
+}
+
+function attachmentsSection(item) {
+  const data = sessions.get(item.id);
+  if (!data) return null;
+  return h('section', { class: 'card k-ai attachments' },
+    h('header', { class: 'card-head' }, h('span', { class: 'card-label' }, 'Attachments'),
+      h('span', { class: 'card-meta' }, icon('ai'), 'made by Claude, as they are now'),
+      h('span', { class: 'push' }, copyButton(data.folder, 'Copy folder path'))),
+    data.attachments.length === 0
+      ? h('p', { class: 'muted small' }, "Nothing yet. Documents Claude writes for you, such as an API contract, show up here, from the task's folder or from wherever it wrote them.")
+      : data.attachments.map((entry) => attachment(item, entry, data.attachments.length <= 2)));
+}
+
+function attachment(item, entry, open) {
+  const body = entry.kind === 'markdown' && entry.text !== null ? markdown(entry.text)
+    : entry.kind === 'text' && entry.text !== null ? h('pre', {}, entry.text)
+      : entry.kind === 'image' && !entry.missing ? attachmentImage(item.id, entry)
+        : !entry.missing ? attachmentLink(item.id, entry, entry.kind === 'pdf' ? 'Open PDF' : 'Download')
+          : h('p', { class: 'muted small' }, 'The file is gone and Claude never wrote it whole, so there is no copy.');
+  return h('details', { class: 'attachment', open },
+    h('summary', {}, icon('file'), h('strong', {}, entry.name),
+      h('span', { class: `chip${entry.missing ? ' warn-chip' : ''}` }, attachmentSource(entry)),
+      entry.updatedAt && h('span', { class: 'muted small' }, `updated ${relative(entry.updatedAt)} ago`),
+      h('span', { class: 'push' }, copyButton(entry.path, 'Copy path'))),
+    entry.truncated && h('p', { class: 'muted small' }, 'Only the start of this file is shown.'),
+    body);
+}
+
+// Attachment bytes need the token header, so the page fetches them and hands the browser a local copy.
+const blobs = new Map();
+function attachmentBlob(itemId, entry) {
+  const key = `${itemId}:${entry.key}:${entry.revision}`;
+  if (!blobs.has(key)) {
+    blobs.set(key, fetch(`/api/items/${itemId}/attachment/${entry.key}`, { headers: { 'X-Inbox-Token': token } })
+      .then((response) => (response.ok ? response.blob() : Promise.reject(new Error(`HTTP ${response.status}`))))
+      .then((blob) => URL.createObjectURL(blob))
+      .catch((error) => { blobs.delete(key); throw error; }));
+  }
+  return blobs.get(key);
+}
+
+function attachmentImage(itemId, entry) {
+  const image = h('img', { class: 'attachment-image', alt: entry.name });
+  attachmentBlob(itemId, entry).then((url) => { image.src = url; }).catch((error) => image.replaceWith(h('p', { class: 'bad small' }, error.message)));
+  return image;
+}
+
+function attachmentLink(itemId, entry, label) {
+  const anchor = h('a', { class: 'button-link', target: '_blank', rel: 'noopener', ...(entry.kind === 'pdf' ? {} : { download: entry.name }) }, label);
+  attachmentBlob(itemId, entry).then((url) => { anchor.href = url; }).catch((error) => anchor.replaceWith(h('p', { class: 'bad small' }, error.message)));
+  return anchor;
+}
+
+function conversationSection(item) {
+  const data = sessions.get(item.id);
+  const open = canMessage(item);
+  const working = ['planning', 'implementing', 'replying'].includes(item.state);
+  const key = `${item.id}:message`;
+  const send = async () => {
+    const text = (drafts.get(key) || '').trim();
+    if (!text) return toast('Write a message first', true);
+    if (sending.has(item.id)) return null;
+    // One send at a time, and only the message leaves the drafts: a plan reply or comment being written stays.
+    sending.add(item.id);
+    document.querySelectorAll(`[data-send="${item.id}"]`).forEach((button) => { button.disabled = true; });
+    try {
+      await api(`/api/items/${item.id}/message`, { text });
+      drafts.delete(key);
+      toast('Sent to Claude');
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      sending.delete(item.id);
+      await refresh(true, true);
+      loadSession(item.id);
+    }
+    return null;
+  };
+  const hint = open ? '⌘↩ sends · Claude reads it in this task\'s session, with its worktree and plan'
+    : working ? 'Claude is working. Write now; you can send once this run ends.'
+      : 'Messages open once the session has had a run.';
+  return h('section', { class: 'card k-plain conversation' },
+    h('header', { class: 'card-head' }, h('span', { class: 'card-label' }, 'Conversation with Claude'),
+      h('span', { class: 'card-meta' }, data ? `${data.conversation.length} run(s)` : '')),
+    h('div', { class: 'thread', 'data-thread': item.id }, threadNodes(item, data)),
+    h('div', { class: 'reply' },
+      draft(key, 'Message Claude: ask about the plan, the change or what it found', 3, {
+        class: 'you-input', onkeydown: (event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && open) send(); } }),
+      h('div', { class: 'row' }, h('span', { class: 'muted small' }, hint),
+        h('button', { class: 'primary push', 'data-send': item.id, disabled: !open || sending.has(item.id), onclick: send }, icon('send'), 'Send'))));
+}
+
+function threadNodes(item, data) {
+  if (!data) return h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Reading the conversation…');
+  if (data.conversation.length === 0) return h('p', { class: 'muted small' }, 'No run has started yet.');
+  return data.conversation.map((turn) => {
+    const who = turnLabel(turn);
+    const prompt = who.who === 'you' && turn.phase === 'message'
+      ? h('div', { class: 'bubble you' }, h('div', { class: 'bubble-head' }, icon('you'), h('strong', {}, who.label), h('span', { class: 'muted small' }, `${relative(turn.at)} ago`)),
+        h('div', { class: 'pre' }, turn.prompt))
+      : h('details', { class: `bubble ${who.who}` }, h('summary', { class: 'bubble-head' }, icon(who.who === 'you' ? 'you' : 'bolt'), h('strong', {}, who.label),
+        h('span', { class: 'muted small' }, `${relative(turn.at)} ago · show what it sent`)), h('div', { class: 'pre small' }, turn.prompt));
+    return h('div', { class: 'turn' }, prompt,
+      turn.entries.map((entry) => entry.kind === 'tools'
+        ? h('details', { class: 'tools' }, h('summary', { class: 'muted small' }, `${entry.calls.length} tool call(s): ${[...new Set(entry.calls.map((call) => call.name))].slice(0, 4).join(', ')}`),
+          h('ul', {}, entry.calls.map((call) => h('li', {}, h('code', {}, call.name), ' ', h('span', { class: 'muted' }, call.detail)))))
+        : h('div', { class: `bubble ai${entry.kind === 'error' ? ' failed' : ''}` }, h('div', { class: 'bubble-head' }, icon('ai'), h('strong', {}, 'Claude')), markdown(entry.text))),
+      turn.running && h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Claude is working…'),
+      !turn.running && !turn.ended && h('p', { class: 'muted small' }, 'This run stopped without a final answer.'));
+  });
+}
+
+function refreshThread(id) {
+  const thread = document.querySelector(`[data-thread="${id}"]`);
+  const item = state.items.find((entry) => entry.id === id);
+  if (!thread || !item) return;
+  const stick = thread.scrollTop + thread.clientHeight >= thread.scrollHeight - 24;
+  const top = thread.scrollTop;
+  thread.replaceChildren(...[threadNodes(item, sessions.get(id))].flat(Infinity).filter(Boolean));
+  thread.scrollTop = stick ? thread.scrollHeight : top;
 }
 
 // Diagrams
@@ -576,14 +740,17 @@ function highlight(root, list) {
   }
 }
 
-const composer = { item: null };
+const composer = { item: null, draft: null, text: null };
 
 function openComposer(itemId, key, quote, rect, occurrence = 0) {
   composer.item = itemId;
+  composer.draft = `${itemId}:composer:${key}:${occurrence}:${quote}`;
   const pop = document.getElementById('comment-pop');
-  const text = h('textarea', { rows: 3, placeholder: `Goes to ${commentRecipient(key)}`, class: 'you-input' });
+  const text = h('textarea', { rows: 3, placeholder: `Goes to ${commentRecipient(key)}`, class: 'you-input' }, drafts.get(composer.draft) || '');
+  composer.text = text;
   let saving = false;
   // The composer stays open with its text until the server has the comment, so a failed save loses nothing.
+  const draftKey = composer.draft;
   const save = async () => {
     if (saving || !text.value.trim()) return;
     saving = true;
@@ -591,7 +758,10 @@ function openComposer(itemId, key, quote, rect, occurrence = 0) {
     submit.textContent = 'Saving…';
     try {
       await api(`/api/items/${itemId}/comment`, { section: key, quote, occurrence, text: text.value });
-      closeComposer();
+      // The person may have moved on and opened another comment box meanwhile: only this box closes, and its draft goes.
+      text.value = '';
+      drafts.delete(draftKey);
+      if (composer.text === text) closeComposer();
       toast('Comment saved');
       await refresh(true, true);
     } catch (error) {
@@ -610,7 +780,7 @@ function openComposer(itemId, key, quote, rect, occurrence = 0) {
     h('div', { class: 'pop-head' }, icon('comment'), `Comment on the ${{ source: 'original task', research: 'research', score: 'score', plan: 'plan', result: 'result', general: 'task' }[key]}`),
     quote && h('div', { class: 'comment-quote' }, quote),
     text,
-    h('div', { class: 'row' }, h('span', { class: 'muted small' }, '⌘↩ saves'), h('button', { class: 'ghost push', onclick: closeComposer }, 'Cancel'), submit));
+    h('div', { class: 'row' }, h('span', { class: 'muted small' }, '⌘↩ saves'), h('button', { class: 'ghost push', onclick: () => { text.value = ''; closeComposer(); } }, 'Cancel'), submit));
   const box = rect || document.querySelector(`[data-section="${key}"]`)?.getBoundingClientRect();
   pop.hidden = false;
   const top = box ? Math.min(window.innerHeight - pop.offsetHeight - 12, box.bottom + 8) : 80;
@@ -622,9 +792,14 @@ function openComposer(itemId, key, quote, rect, occurrence = 0) {
   text.focus();
 }
 
+// A comment box closed before it was saved keeps its words for the next time the same box opens.
 function closeComposer() {
+  if (composer.draft) {
+    if (composer.text?.value.trim()) drafts.set(composer.draft, composer.text.value);
+    else drafts.delete(composer.draft);
+  }
   document.getElementById('comment-pop').hidden = true;
-  composer.item = null;
+  Object.assign(composer, { item: null, draft: null, text: null });
   if (pending) render();
 }
 
@@ -701,16 +876,19 @@ function calibrationPanel() {
 
 let pending = false;
 
-// A render would drop what the person is typing or selecting, so it waits until they're done.
-function busy() {
+function attention() {
   const active = document.activeElement;
   const typing = active && (active.tagName === 'TEXTAREA' || (active.tagName === 'INPUT' && active.type !== 'checkbox'));
-  return Boolean(typing || composer.item || selectionTarget());
+  return { typing, composing: composer.item, selecting: selectionTarget() };
 }
 
-function render() {
+function busy() {
+  return redrawWaits(false, attention());
+}
+
+function render(asked = false) {
   if (!state) return;
-  if (busy()) {
+  if (redrawWaits(asked, attention())) {
     pending = true;
     return;
   }
@@ -721,15 +899,21 @@ function render() {
   const keys = {
     sidebar: JSON.stringify([ui.view, ui.selected === 'calibration', counts(state.items), state.sources, state.settings, state.host, state.meetings]),
     list: JSON.stringify([ui.view, ui.selected, state.threshold, state.items.map((item) => [item.id, item.state, item.updatedAt, item.score, (item.comments || []).length])]),
-    detail: JSON.stringify([ui.selected, ui.snooze, ui.dismiss, selected, state.web, Boolean(renderMarkdown),
+    detail: JSON.stringify([ui.selected, ui.snooze, ui.dismiss, selected, state.web, Boolean(renderMarkdown), sessions.get(ui.selected)?.version,
       state.items.filter((entry) => entry.parent === ui.selected).map((entry) => [entry.id, entry.state])]),
   };
   for (const [part, build] of [['sidebar', sidebar], ['list', list], ['detail', detail]]) {
     if (shown[part] === keys[part]) continue;
     const node = document.getElementById(part);
     const scroll = node.scrollTop;
+    const thread = node.querySelector('[data-thread]');
+    const sameThread = thread && thread.dataset.thread === ui.selected;
+    const stick = !sameThread || thread.scrollTop + thread.clientHeight >= thread.scrollHeight - 24;
+    const threadTop = thread?.scrollTop;
     node.replaceChildren(...[build()].flat(Infinity).filter(Boolean));
     node.scrollTop = scroll;
+    const fresh = node.querySelector('[data-thread]');
+    if (fresh) fresh.scrollTop = stick ? fresh.scrollHeight : threadTop;
     shown[part] = keys[part];
   }
 }
@@ -743,7 +927,7 @@ async function refresh(force = false, now = false) {
     }
     state = data;
     if (now) shown = { sidebar: '', list: '', detail: '' };
-    render();
+    render(now);
   } catch (error) {
     toast(`Can't reach the inbox server: ${error.message}`, true);
   }
@@ -775,5 +959,8 @@ document.addEventListener('selectionchange', () => { if (pending && !busy()) ren
 
 ui.selected = new URLSearchParams(location.search).get('item');
 if (!token) toast('Open the address the server printed; it carries the access token after #.', true);
-refresh(true);
-setInterval(refresh, 3000);
+refresh(true).then(() => { if (ui.selected) select(ui.selected); });
+setInterval(() => {
+  refresh();
+  if (state?.items.find((entry) => entry.id === ui.selected)?.kickoff) loadSession(ui.selected);
+}, 3000);

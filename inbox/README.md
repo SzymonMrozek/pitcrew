@@ -65,6 +65,21 @@ build step and no dependency to install.
   what's in the way like any session would, and only plans. Approve, or reply and get a revised plan. Approval
   resumes the same session to implement, following the repository's own
   agent instructions, so the change reaches your usual review.
+- **Or skip the plan:** **Start: implement**, next to **Start: plan it** on an
+  item and on each subtask, opens the same session but implements straight
+  away, for work that doesn't need a plan. Automatic starts always plan.
+- **A conversation with the session:** the item shows every run of its session,
+  what the inbox or you sent and what Claude said, with its tool calls folded.
+  Once the session has had a run, write to it whenever no run is going: the
+  message resumes the session as typing into it would, and the item goes back
+  to where it waited when Claude answers.
+- **Attachments, as they are now:** documents the session makes for you, such
+  as an API contract or a design note, show on the item. They are the files in
+  the item's folder (`<store>/attachments/<item>/`, which the session's first
+  prompt names) and the Markdown, images, PDFs and similar files it wrote
+  outside every checkout of the repository. The page reads each from disk when
+  it changes, so an edit shows without a new run; a file deleted since shows the
+  copy the session wrote.
 
 ## Requirements
 

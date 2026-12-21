@@ -21,7 +21,7 @@ import kickoff  # noqa: E402
 import server  # noqa: E402
 import sources  # noqa: E402
 import triage  # noqa: E402
-from store import Store, item_id, write_json  # noqa: E402
+from store import Store, item_id, log, write_json  # noqa: E402
 
 
 def stamp(hours_ago=0):
@@ -497,6 +497,15 @@ class KickoffTests(unittest.TestCase):
         self.assertEqual(kickoff.final_result(first)['result'], 'first plan')
         self.assertIsNone(kickoff.final_result(second))
 
+    def test_a_start_whose_attachments_folder_cannot_be_made_fails_with_the_cause(self):
+        self.kickoff.claim(self.id)
+        with unittest.mock.patch.object(kickoff.session_view, 'attachments_folder',
+                                        return_value=unittest.mock.Mock(mkdir=unittest.mock.Mock(side_effect=PermissionError('read-only store')))):
+            self.kickoff.prepare(self.id)
+        item = self.store.get(self.id)
+        self.assertEqual(item['state'], 'failed')
+        self.assertIn('read-only store', item['kickoff']['error'])
+
     def test_an_unexpected_error_fails_the_start_instead_of_leaving_it_planning(self):
         self.kickoff.claim(self.id)
         with unittest.mock.patch.object(kickoff, 'main_checkout', lambda repo: {}['missing']):
@@ -643,6 +652,218 @@ class KickoffTests(unittest.TestCase):
         work = kickoff.open_work(self.repo, 'main')
         self.assertEqual([entry['branch'] for entry in work], ['feature'])
         self.assertEqual(work[0]['paths'], ['Sources/New.swift'])
+
+
+    def launched_runs(self):
+        launched = []
+
+        def launch(item_id, cwd, prompt, session, resume, implement, phase):
+            launched.append({'cwd': cwd, 'prompt': prompt, 'session': session, 'resume': resume, 'implement': implement, 'phase': phase})
+            log_path = self.store.logs / f'{item_id}-{phase}-{len(launched):08x}.log'
+            log_path.write_text('')
+            return 999999, str(log_path)
+        self.kickoff.launch = launch
+        return launched
+
+    def finish_run(self, result='Done', error=False, worktree=None):
+        if worktree:
+            git(self.repo, 'worktree', 'add', '-q', '-b', self.store.get(self.id)['kickoff']['branch'], str(worktree))
+        Path(self.store.get(self.id)['kickoff']['log']).write_text(json.dumps({'type': 'result', 'result': result, 'is_error': error}) + '\n')
+        self.kickoff.reconcile(self.store.items())
+        return self.store.get(self.id)
+
+    def test_a_start_without_a_plan_implements_in_one_run_and_waits_in_review(self):
+        launched = self.launched_runs()
+        self.kickoff.claim(self.id, implement=True)
+        self.assertEqual(self.store.get(self.id)['state'], 'implementing')
+        self.kickoff.prepare(self.id)
+        run = launched[0]
+        self.assertEqual((run['phase'], run['implement'], run['resume']), ('implement', True, False))
+        self.assertIn('skip a separate plan: implement the task now', run['prompt'])
+        self.assertIn(str(self.store.root / 'attachments' / self.id), run['prompt'])
+        self.assertTrue((self.store.root / 'attachments' / self.id).is_dir())
+        item = self.finish_run('Changed it', worktree=Path(self.tmp.name) / 'direct')
+        self.assertEqual((item['state'], item['kickoff']['summary']), ('in-review', 'Changed it'))
+        self.assertTrue(item['kickoff']['direct'])
+        self.assertIn('started without a plan', [entry['event'] for entry in item['history']])
+
+    def test_an_automatic_start_always_plans_first(self):
+        self.kickoff.claim(self.id, auto=True, implement=True)
+        item = self.store.get(self.id)
+        self.assertEqual(item['state'], 'planning')
+        self.assertNotIn('direct', item['kickoff'])
+
+    def test_the_plan_prompt_names_the_attachments_folder(self):
+        launched = self.launched_runs()
+        self.kickoff.claim(self.id)
+        self.kickoff.prepare(self.id)
+        self.assertIn(f"go in {self.store.root / 'attachments' / self.id}", launched[0]['prompt'])
+
+    def test_a_message_resumes_the_session_with_the_persons_words_and_the_plan_waits_as_it_was(self):
+        self.plan_ready()
+        launched = self.launched_runs()
+        self.store.edit(self.id, lambda item: item['kickoff'].update(log=str(self.store.logs / 'plan.log')))
+        self.kickoff.message(self.id, 'Why not cache it?')
+        run = launched[0]
+        self.assertEqual((run['prompt'], run['session'], run['resume'], run['phase']), ('Why not cache it?', 'sid', True, 'message'))
+        item = self.store.get(self.id)
+        self.assertEqual((item['state'], item['kickoff']['waiting']), ('replying', 'plan-ready'))
+        with self.assertRaisesRegex(ValueError, 'replying'):
+            self.kickoff.message(self.id, 'And another thing')
+        item = self.finish_run('Caching would hide the bug.')
+        self.assertEqual((item['state'], item['kickoff']['plan']), ('plan-ready', '## Steps\n1. Guard it'))
+        self.assertNotIn('waiting', item['kickoff'])
+        self.assertIn('Claude answered', [entry['event'] for entry in item['history']])
+
+    def test_a_message_needs_words_and_a_session_that_has_run(self):
+        self.plan_ready()
+        with self.assertRaisesRegex(ValueError, 'Write a message'):
+            self.kickoff.message(self.id, '')
+        with self.assertRaisesRegex(ValueError, 'no conversation'):
+            self.kickoff.message(self.id, 'Hi')
+        self.store.edit(self.id, lambda item: (item.update(state='implementing'), item['kickoff'].update(log='/logs/a.log')))
+        with self.assertRaisesRegex(ValueError, 'implementing'):
+            self.kickoff.message(self.id, 'Hi')
+
+    def test_a_failed_answer_leaves_the_item_where_it_waited(self):
+        self.plan_ready()
+        self.launched_runs()
+        self.store.edit(self.id, lambda item: (item.update(state='in-review'), item['kickoff'].update(log='/logs/a.log', summary='Built')))
+        self.kickoff.message(self.id, 'Add a test')
+        item = self.finish_run('Rate limited', error=True)
+        self.assertEqual(item['state'], 'in-review')
+        self.assertIn('answer failed', [entry['event'] for entry in item['history']])
+
+    def test_a_failed_item_stays_failed_with_its_error_after_an_answer(self):
+        self.launched_runs()
+        branch = self.kickoff.branch_for(self.store.get(self.id))
+        self.store.edit(self.id, lambda item: (item.update(state='failed', kickoff={
+            'branch': branch, 'session': 'sid', 'log': '/logs/a.log', 'cwd': str(self.repo), 'plan': 'Plan', 'error': 'Setup failed'}),
+            log(item, 'plan approved')))
+        self.kickoff.message(self.id, 'What went wrong?')
+        item = self.finish_run('The submodule clone needs credentials.', worktree=Path(self.tmp.name) / 'made-meanwhile')
+        self.assertEqual((item['state'], item['kickoff']['error']), ('failed', 'Setup failed'))
+
+    def test_stopping_an_answer_leaves_the_item_where_it_waited(self):
+        self.plan_ready()
+        self.launched_runs()
+        self.store.edit(self.id, lambda item: item['kickoff'].update(log='/logs/a.log'))
+        self.kickoff.message(self.id, 'Explain step 2')
+        self.kickoff.stop(self.id)
+        item = self.store.get(self.id)
+        self.assertEqual(item['state'], 'plan-ready')
+        self.assertNotIn('error', item['kickoff'])
+
+
+def stream(*events):
+    return ''.join(json.dumps(event) + '\n' for event in events)
+
+
+def said(*blocks, parent=None):
+    return {'type': 'assistant', 'parent_tool_use_id': parent, 'message': {'content': list(blocks)}}
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.repo = make_repo(self.tmp.name)
+        self.scratch = root / 'scratch'
+        self.scratch.mkdir()
+        self.store = Store(root / 'store')
+        self.item = {'id': 'a' * 12, 'state': 'plan-ready', 'kickoff': {'session': 'sid'}}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_log(self, phase, prompt, *events, started=0):
+        log = self.store.logs / f"{self.item['id']}-{phase}-{started:08x}.log"
+        log.with_suffix('.prompt').write_text(prompt)
+        os.utime(log.with_suffix('.prompt'), (1_700_000_000 + started, 1_700_000_000 + started))
+        log.write_text(stream(*events))
+        return log
+
+    def view(self):
+        return __import__('session').view(self.store, self.item, [str(self.repo)])
+
+    def test_the_conversation_is_each_run_with_what_was_sent_and_what_claude_said(self):
+        contract = self.scratch / 'contract.md'
+        self.run_log('plan', "You're starting work", said({'type': 'text', 'text': 'Reading the code.'}),
+                     said({'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'ls', 'description': 'List files'}}),
+                     said({'type': 'text', 'text': 'A subagent note'}, parent='tool-1'),
+                     said({'type': 'text', 'text': '## Goal\nFix it'}),
+                     {'type': 'result', 'result': '## Goal\nFix it', 'is_error': False}, started=1)
+        self.run_log('message', 'Draft the contract', said({'type': 'tool_use', 'name': 'Write', 'input': {'file_path': str(contract), 'content': '# v1'}}),
+                     {'type': 'result', 'result': 'Rate limited', 'is_error': True}, started=2)
+        turns = self.view()['conversation']
+        self.assertEqual([turn['phase'] for turn in turns], ['plan', 'message'])
+        self.assertEqual(turns[1]['prompt'], 'Draft the contract')
+        self.assertEqual([entry['kind'] for entry in turns[0]['entries']], ['text', 'tools', 'text'])
+        self.assertEqual(turns[0]['entries'][1]['calls'], [{'name': 'Bash', 'detail': 'List files'}])
+        self.assertNotIn('A subagent note', json.dumps(turns))
+        self.assertEqual(turns[1]['entries'][-1], {'kind': 'error', 'text': 'Rate limited'})
+        self.assertTrue(turns[1]['failed'])
+
+    def test_attachments_are_the_folder_and_documents_written_outside_every_checkout_as_they_are_now(self):
+        folder = self.store.root / 'attachments' / self.item['id']
+        folder.mkdir(parents=True)
+        (folder / 'design.md').write_text('# Design')
+        contract, gone, script = self.scratch / 'contract.md', self.scratch / 'old.md', self.scratch / 'tool.py'
+        hidden = Path(self.tmp.name) / '.claude' / 'memory.md'
+        writes = [(contract, '# v1'), (gone, '# Saved copy'), (script, 'print()'), (self.repo / 'README.md', '# Code'), (hidden, '# Memory')]
+        self.run_log('implement', 'Build it', *[said({'type': 'tool_use', 'name': 'Write', 'input': {'file_path': str(path), 'content': text}})
+                                                for path, text in writes], started=1)
+        contract.write_text('# v2, edited since')
+        attachments = {entry['name']: entry for entry in self.view()['attachments']}
+        self.assertEqual(sorted(attachments), ['contract.md', 'design.md', 'old.md'])
+        self.assertEqual((attachments['design.md']['source'], attachments['design.md']['text']), ('folder', '# Design'))
+        self.assertEqual((attachments['contract.md']['source'], attachments['contract.md']['text']), ('conversation', '# v2, edited since'))
+        self.assertEqual((attachments['old.md']['missing'], attachments['old.md']['text']), (True, '# Saved copy'))
+
+    def test_a_link_in_the_folder_is_never_an_attachment(self):
+        folder = self.store.root / 'attachments' / self.item['id']
+        folder.mkdir(parents=True)
+        secret = Path(self.tmp.name) / 'secret.md'
+        secret.write_text('# Not for the page')
+        (folder / 'link.md').symlink_to(secret)
+        (folder / 'real.md').write_text('# Real')
+        self.assertEqual([entry['name'] for entry in self.view()['attachments']], ['real.md'])
+
+    def test_an_edit_within_the_same_second_gets_a_new_revision(self):
+        image = self.scratch / 'flow.png'
+        image.write_bytes(b'aaaa')
+        os.utime(image, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+        self.run_log('implement', 'Build it', said({'type': 'tool_use', 'name': 'Write', 'input': {'file_path': str(image), 'content': ''}}))
+        first = self.view()['attachments'][0]['revision']
+        image.write_bytes(b'bbbb')
+        os.utime(image, ns=(1_700_000_000_000_000_500, 1_700_000_000_000_000_500))
+        self.assertNotEqual(self.view()['attachments'][0]['revision'], first)
+
+    def test_a_large_document_previews_only_its_start(self):
+        big = self.scratch / 'big.md'
+        big.write_text('x' * (__import__('session').TEXT_LIMIT + 10))
+        self.run_log('implement', 'Build it', said({'type': 'tool_use', 'name': 'Write', 'input': {'file_path': str(big), 'content': ''}}))
+        entry = self.view()['attachments'][0]
+        self.assertEqual((len(entry['text']), entry['truncated']), (__import__('session').TEXT_LIMIT, True))
+
+    def test_only_a_listed_attachment_can_be_read_and_only_by_its_key(self):
+        image = self.scratch / 'flow.png'
+        image.write_bytes(b'\x89PNG')
+        self.run_log('implement', 'Build it', said({'type': 'tool_use', 'name': 'Write', 'input': {'file_path': str(image), 'content': ''}}))
+        session = __import__('session')
+        entry = self.view()['attachments'][0]
+        self.assertEqual((entry['kind'], entry['text']), ('image', None))
+        self.assertEqual(session.attachment_file(self.store, self.item, entry['key'], [str(self.repo)])[:2], (b'\x89PNG', 'image/png'))
+        with self.assertRaises(KeyError):
+            session.attachment_file(self.store, self.item, 'ffffffffffffffff', [str(self.repo)])
+
+    def test_the_version_changes_only_when_the_conversation_or_a_file_does(self):
+        log = self.run_log('plan', 'Plan it', said({'type': 'text', 'text': 'Reading.'}))
+        first = self.view()['version']
+        self.assertEqual(self.view()['version'], first)
+        with open(log, 'a') as handle:
+            handle.write(stream(said({'type': 'text', 'text': 'Still reading.'})))
+        self.assertNotEqual(self.view()['version'], first)
 
 
 class InboxTests(unittest.TestCase):
@@ -965,6 +1186,25 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.call('/api/items', {'title': ''}), (400, {'error': 'Give the task a title'}))
         self.assertEqual(self.call('/api/items/zzz/dismiss', {})[0], 404)
         self.assertEqual(self.call('/api/items/' + 'a' * 12 + '/dismiss', {})[0], 404)
+
+    def test_a_started_items_session_and_attachments_need_the_token_and_a_listed_key(self):
+        inbox = server.Handler.inbox
+        status, created = self.call('/api/items', {'title': 'Contract', 'text': 'why'})
+        identifier = created['id']
+        self.assertEqual(self.call(f'/api/items/{identifier}/session')[0], 404)
+        document = Path(self.tmp.name) / 'notes.md'
+        document.write_text('# Contract')
+        log = inbox.store.logs / f'{identifier}-plan-00000001.log'
+        log.with_suffix('.prompt').write_text('Plan it')
+        log.write_text(stream(said({'type': 'tool_use', 'name': 'Write', 'input': {'file_path': str(document), 'content': '# Contract'}})))
+        inbox.store.edit(identifier, lambda item: item.update(state='plan-ready', kickoff={'session': 'sid', 'log': str(log)}))
+        self.assertEqual(self.call(f'/api/items/{identifier}/session', token='wrong')[0], 401)
+        status, data = self.call(f'/api/items/{identifier}/session')
+        self.assertEqual((status, data['attachments'][0]['text']), (200, '# Contract'))
+        self.assertEqual(self.call(f"/api/items/{identifier}/session?version={data['version']}")[1], {'version': data['version'], 'unchanged': True})
+        key = data['attachments'][0]['key']
+        self.assertEqual(self.call(f'/api/items/{identifier}/attachment/{key}')[0], 200)
+        self.assertEqual(self.call(f'/api/items/{identifier}/attachment/{document}')[0], 404)
 
     def test_summary_lists_what_needs_the_person_first_and_only_the_best_ready_items(self):
         store = server.Handler.inbox.store

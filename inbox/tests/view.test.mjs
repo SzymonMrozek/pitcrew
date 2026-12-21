@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  actions, calibration, diagramSource, gateSummary, highlightRanges, identifier, listed, occurrenceAt, refLink, relative, resumeCommand, safeUrl,
-  scoreParts, shortRef, stages, subtaskRows, viewOf,
+  actions, attachmentSource, calibration, canMessage, diagramSource, gateSummary, highlightRanges, identifier, listed, occurrenceAt, refLink, relative, resumeCommand, safeUrl,
+  redrawWaits, scoreParts, shortRef, stages, subtaskRows, turnLabel, viewOf,
 } from '../view.mjs';
 
 const triaged = (questions = []) => ({ status: 'finished', questions });
@@ -25,9 +25,10 @@ test('a view lists urgent groups first and higher scores first inside a group', 
 });
 
 test('plan replies and answers live in the page, so the action bar offers the decisions', () => {
-  assert.deepEqual(actions({ state: 'needs-you', triage: triaged(['Which?']) }), ['start', 'retriage', 'snooze', 'dismiss']);
+  assert.deepEqual(actions({ state: 'needs-you', triage: triaged(['Which?']) }), ['start', 'build', 'retriage', 'snooze', 'dismiss']);
   assert.deepEqual(actions({ state: 'plan-ready' }), ['approve', 'dismiss']);
-  assert.deepEqual(actions({ state: 'covered' }), ['dismiss', 'start', 'retriage']);
+  assert.deepEqual(actions({ state: 'covered' }), ['dismiss', 'start', 'build', 'retriage']);
+  assert.deepEqual(actions({ state: 'replying' }), ['stop']);
   assert.deepEqual(actions({ state: 'failed', triage: { status: 'failed' } }), ['retriage', 'dismiss']);
 });
 
@@ -130,11 +131,60 @@ test('a split item waits for the person to start its subtasks, each linked to th
   assert.deepEqual(actions({ state: 'split' }), ['retriage', 'snooze', 'dismiss']);
   const twoParts = { status: 'finished', questions: ['Which?'], subtasks: [{ title: 'One' }, { title: 'Two' }] };
   assert.deepEqual(actions({ state: 'needs-you', triage: twoParts }), ['retriage', 'snooze', 'dismiss']);
-  assert.deepEqual(actions({ state: 'ready', triage: { ...twoParts, subtasks: [{ title: 'One' }] } }), ['start', 'retriage', 'snooze', 'dismiss']);
+  assert.deepEqual(actions({ state: 'ready', triage: { ...twoParts, subtasks: [{ title: 'One' }] } }), ['start', 'build', 'retriage', 'snooze', 'dismiss']);
   assert.equal(identifier({ id: 'abcd1234ef56', source: 'subtask' }), 'SUB-ABCD');
   const parent = { id: 'p', triage: { subtasks: [{ title: 'Backup codes', item: 'c1' }, { title: 'Agents' }] } };
   const items = [parent, { id: 'c1', parent: 'p', state: 'planning' }, { id: 'old', parent: 'p', state: 'done' }, { id: 'x', state: 'ready' }];
   const { rows, earlier } = subtaskRows(parent, items);
   assert.deepEqual(rows.map((row) => [row.index, row.child && row.child.id]), [[0, 'c1'], [1, null]]);
   assert.deepEqual(earlier.map((item) => item.id), ['old']);
+});
+
+test('every start offers planning first or implementing straight away', () => {
+  for (const state of ['ready', 'needs-you', 'covered']) {
+    const shown = actions({ state, triage: triaged() });
+    assert.equal(shown.indexOf('build'), shown.indexOf('start') + 1, state);
+  }
+  assert.deepEqual(actions({ state: 'failed', triage: triaged() }).slice(0, 2), ['start', 'build']);
+});
+
+test('the session takes a message only between runs, once it has had one', () => {
+  const kickoff = { session: 'sid', log: '/logs/a.log' };
+  for (const state of ['plan-ready', 'in-review', 'failed']) assert.equal(canMessage({ state, kickoff }), true, state);
+  for (const state of ['planning', 'implementing', 'replying', 'ready', 'done']) assert.equal(canMessage({ state, kickoff }), false, state);
+  assert.equal(canMessage({ state: 'failed', kickoff: { session: 'sid' } }), false);
+  assert.equal(canMessage({ state: 'failed' }), false);
+});
+
+test('an answer stays on the step the item waited on', () => {
+  const current = (item) => stages(item).find((stage) => stage.status === 'current')?.title;
+  assert.equal(current({ state: 'replying', kickoff: { waiting: 'plan-ready', plan: 'x' } }), 'Plan');
+  assert.equal(current({ state: 'replying', kickoff: { waiting: 'in-review', plan: 'x' } }), 'Review');
+  assert.equal(current({ state: 'replying', kickoff: { waiting: 'failed', plan: 'x' } }), 'Build');
+  assert.equal(stages({ state: 'failed', kickoff: { direct: true } }).find((stage) => stage.status === 'failed').title, 'Build');
+  assert.deepEqual(stages({ state: 'in-review', kickoff: { direct: true } }).map((stage) => stage.status), ['done', 'done', 'skipped', 'done', 'waiting', 'todo']);
+});
+
+test('each run in the conversation says who sent it', () => {
+  assert.deepEqual(turnLabel({ phase: 'message', prompt: 'Why the cache?' }), { who: 'you', label: 'You' });
+  assert.equal(turnLabel({ phase: 'revise', prompt: 'Revise the plan.' }).label, 'You replied to the plan');
+  assert.equal(turnLabel({ phase: 'plan', prompt: 'The person replied to your plan: no' }).label, 'You replied to the plan');
+  assert.equal(turnLabel({ phase: 'implement', prompt: 'The person approved your plan. Implement it' }).label, 'You approved the plan');
+  assert.equal(turnLabel({ phase: 'implement', prompt: "You're starting work" }).who, 'inbox');
+  assert.equal(turnLabel({ phase: 'plan', prompt: "You're starting work" }).label, 'The inbox asked Claude to plan it');
+});
+
+test('an attachment says where it came from', () => {
+  assert.equal(attachmentSource({ source: 'folder' }), "In the task's folder");
+  assert.equal(attachmentSource({ source: 'conversation' }), 'Written during the conversation');
+  assert.match(attachmentSource({ source: 'conversation', missing: true }), /Deleted/);
+});
+
+test('a redraw the person asked for never waits, a background one waits while they type, select or comment', () => {
+  const idle = { typing: false, composing: null, selecting: null };
+  for (const held of [{ typing: true }, { composing: 'a1' }, { selecting: { quote: 'x' } }]) {
+    assert.equal(redrawWaits(true, { ...idle, ...held }), false);
+    assert.equal(redrawWaits(false, { ...idle, ...held }), true);
+  }
+  assert.equal(redrawWaits(false, idle), false);
 });

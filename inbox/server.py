@@ -95,7 +95,7 @@ def web_url(repo, configured=''):
 
 def researchable(item, only=None):
     """Research again only while no agent works on the item and no review waits on it; checked under the store lock."""
-    if (only and item.get('state') != only) or item.get('state') in ('triaging', 'planning', 'plan-ready', 'implementing', 'in-review'):
+    if (only and item.get('state') != only) or item.get('state') in ('triaging', 'planning', 'plan-ready', 'implementing', 'replying', 'in-review'):
         raise ValueError(f"Can't research an item that is {item.get('state')} again")
 
 
@@ -354,12 +354,14 @@ class Inbox:
 
     def act(self, item_id, action, body):
         if action == 'start':
-            self.kickoff.claim(item_id, auto=False)
+            self.kickoff.claim(item_id, auto=False, implement=body.get('implement') is True)
             threading.Thread(target=self.kickoff.prepare, args=(item_id,), daemon=True).start()
         elif action == 'start-subtask':
             child = self.split_off(item_id, body.get('index'), body.get('run'))
-            self.kickoff.claim(child, auto=False)
+            self.kickoff.claim(child, auto=False, implement=body.get('implement') is True)
             threading.Thread(target=self.kickoff.prepare, args=(child,), daemon=True).start()
+        elif action == 'message':
+            self.kickoff.message(item_id, str(body.get('text', '')).strip()[:8000])
         elif action == 'approve':
             self.kickoff.approve(item_id, str(body.get('note', ''))[:4000])
         elif action == 'reply':
@@ -408,7 +410,7 @@ class Inbox:
                 if item['state'] not in ('dismissed', 'snoozed', 'done', 'elsewhere', 'covered'):
                     raise ValueError(f"Can't restore an item that is {item['state']}")
                 item['state'] = (item.get('decision') or {}).get('previous') or ('ready' if item.get('triage', {}).get('status') == 'finished' else 'new')
-                if item['state'] in ('triaging', 'planning', 'implementing', 'plan-ready', 'in-review', 'snoozed', 'dismissed'):
+                if item['state'] in ('triaging', 'planning', 'implementing', 'replying', 'plan-ready', 'in-review', 'snoozed', 'dismissed'):
                     item['state'] = 'new'
                 item.pop('decision', None)
                 log(item, 'restored')
@@ -432,7 +434,7 @@ class Inbox:
 
 # What a glance at the inbox needs, in the page's own groups and order; `ready` lists only the best-scored few.
 SUMMARY_GROUPS = (('needs-you', ('plan-ready', 'needs-you', 'split', 'failed', 'covered')), ('review', ('in-review',)),
-                  ('working', ('triaging', 'new', 'planning', 'implementing')), ('ready', ('ready',)))
+                  ('working', ('triaging', 'new', 'planning', 'implementing', 'replying')), ('ready', ('ready',)))
 SUMMARY_READY_LIMIT = 5
 
 
@@ -457,7 +459,7 @@ def summary_detail(item, ids=frozenset()):
         return f'{left} subtask' + ('' if left == 1 else 's') + ' to start' if left else 'Every subtask started'
     if state == 'failed':
         return first_line(kickoff.get('error') or triage.get('error')) or 'Failed'
-    if state in ('planning', 'implementing', 'plan-ready', 'in-review'):
+    if state in ('planning', 'implementing', 'replying', 'plan-ready', 'in-review'):
         return kickoff.get('branch') or ''
     return ''
 
@@ -497,7 +499,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', f'{kind}; charset=utf-8')
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', 'no-store')
-        self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; "
+        self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; "
                                                     "base-uri 'none'; frame-ancestors 'none'")
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.end_headers()
@@ -531,6 +533,25 @@ class Handler(BaseHTTPRequestHandler):
             if query.get('revision', [''])[0] == str(self.inbox.store.revision):
                 return self.send(200, {'revision': self.inbox.store.revision, 'unchanged': True})
             return self.send(200, self.inbox.view())
+        parts = path.strip('/').split('/')
+        if len(parts) in (4, 5) and parts[:2] == ['api', 'items'] and parts[3] in ('session', 'attachment'):
+            try:
+                item = self.inbox.store.get(parts[2])
+                if item is None or not item.get('kickoff'):
+                    raise KeyError(parts[2])
+                if parts[3] == 'session' and len(parts) == 4:
+                    data = self.inbox.kickoff.session(item)
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    if query.get('version', [''])[0] == data['version']:
+                        return self.send(200, {'version': data['version'], 'unchanged': True})
+                    return self.send(200, data)
+                if parts[3] == 'attachment' and len(parts) == 5:
+                    content, media, _ = self.inbox.kickoff.attachment(item, parts[4])
+                    return self.send(200, content, media)
+            except KeyError:
+                return self.send(404, {'error': 'no such item or attachment'})
+            except (ValueError, OSError) as error:
+                return self.send(400, {'error': str(error)})
         if path == '/api/summary':
             inbox = self.inbox
             return self.send(200, summarize(inbox.store.items(), inbox.settings(), inbox.repo.name, inbox.store.record('sources')))

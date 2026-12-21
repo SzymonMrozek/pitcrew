@@ -3,19 +3,19 @@
 export const VIEWS = [
   { key: 'inbox', title: 'Needs you', states: ['needs-you', 'split', 'covered', 'plan-ready', 'failed'] },
   { key: 'ready', title: 'Ready', states: ['ready'] },
-  { key: 'active', title: 'In progress', states: ['new', 'triaging', 'planning', 'implementing'] },
+  { key: 'active', title: 'In progress', states: ['new', 'triaging', 'planning', 'implementing', 'replying'] },
   { key: 'review', title: 'In review', states: ['in-review'] },
   { key: 'closed', title: 'Closed', states: ['done', 'dismissed', 'snoozed', 'elsewhere'] },
 ];
 
 // The order groups appear in inside a list, most urgent first.
 const STATE_ORDER = ['plan-ready', 'needs-you', 'split', 'failed', 'covered', 'ready', 'triaging', 'new', 'planning', 'implementing',
-  'in-review', 'done', 'snoozed', 'elsewhere', 'dismissed'];
+  'replying', 'in-review', 'done', 'snoozed', 'elsewhere', 'dismissed'];
 
 const STATE_LABELS = {
   new: 'Waiting for research', triaging: 'Researching', 'needs-you': 'Has questions', covered: 'Nothing left to do', split: 'Split into subtasks', ready: 'Ready',
   elsewhere: 'Not for this repository', planning: 'Planning', 'plan-ready': 'Plan ready', implementing: 'Building',
-  'in-review': 'In review', done: 'Done', dismissed: 'Dismissed', snoozed: 'Snoozed', failed: 'Failed',
+  replying: 'Claude is answering',  'in-review': 'In review', done: 'Done', dismissed: 'Dismissed', snoozed: 'Snoozed', failed: 'Failed',
 };
 
 const SOURCE_LABELS = { sentry: 'Sentry', superwhisper: 'Meeting', manual: 'Manual', subtask: 'Subtask' };
@@ -86,7 +86,9 @@ export function counts(items) {
 export function actions(item) {
   const triaged = item.triage && item.triage.status === 'finished';
   const split = ((item.triage && item.triage.subtasks) || []).length > 1;
-  return split ? itemActions(item, triaged).filter((action) => action !== 'start') : itemActions(item, triaged);
+  const shown = split ? itemActions(item, triaged).filter((action) => action !== 'start') : itemActions(item, triaged);
+  // Every start offers both ways: plan first, or skip the plan for work that doesn't need one.
+  return shown.flatMap((action) => (action === 'start' ? ['start', 'build'] : [action]));
 }
 
 function itemActions(item, triaged) {
@@ -97,7 +99,7 @@ function itemActions(item, triaged) {
     case 'ready': return ['start', 'retriage', 'snooze', 'dismiss'];
     case 'failed': return [...(triaged ? ['start'] : []), 'retriage', 'dismiss'];
     case 'plan-ready': return ['approve', 'dismiss'];
-    case 'planning': case 'implementing': return ['stop'];
+    case 'planning': case 'implementing': case 'replying': return ['stop'];
     case 'new': case 'triaging': return ['dismiss'];
     case 'elsewhere': return ['restore', 'dismiss'];
     case 'dismissed': case 'snoozed': case 'done': return ['restore'];
@@ -111,13 +113,18 @@ const STAGE_OF = { new: 1, triaging: 1, 'needs-you': 1, covered: 1, split: 1, re
   implementing: 3, 'in-review': 4, done: 5 };
 
 export function stages(item) {
-  const failedAt = item.state === 'failed' ? (item.kickoff ? (item.kickoff.plan ? 3 : 2) : 1) : null;
+  const kickoff = item.kickoff || {};
+  const failedAt = item.state === 'failed' ? (item.kickoff ? (kickoff.plan || kickoff.direct ? 3 : 2) : 1) : null;
   const closed = ['dismissed', 'snoozed'].includes(item.state);
-  const reached = failedAt ?? STAGE_OF[item.state] ?? (closed ? (item.kickoff ? 2 : 1) : 1);
+  // An answer to a message stays at the step the item waited on when the person wrote.
+  const replyingAt = item.state === 'replying' ? (STAGE_OF[kickoff.waiting] ?? (kickoff.plan ? 3 : 2)) : null;
+  const reached = failedAt ?? replyingAt ?? STAGE_OF[item.state] ?? (closed ? (item.kickoff ? 2 : 1) : 1);
   const waiting = ['needs-you', 'covered', 'split', 'ready', 'plan-ready', 'in-review'].includes(item.state);
+  const skipped = kickoff.direct && !kickoff.plan ? STAGES.indexOf('Plan') : -1;
   return STAGES.map((title, index) => ({
     title,
-    status: index < reached || item.state === 'done' ? 'done'
+    status: index === skipped && (index < reached || item.state === 'done') ? 'skipped'
+      : index < reached || item.state === 'done' ? 'done'
       : index === reached ? (failedAt !== null ? 'failed' : closed ? 'stopped' : waiting ? 'waiting' : 'current') : 'todo',
   }));
 }
@@ -264,4 +271,33 @@ export function subtaskRows(item, items) {
   const linked = new Set(rows.map((row) => row.child && row.child.id));
   const earlier = items.filter((entry) => entry.parent === item.id && !linked.has(entry.id));
   return { rows, earlier };
+}
+
+// The person can message an item's session once it has had a run, whenever no run is going.
+export function canMessage(item) {
+  const kickoff = item.kickoff || {};
+  return ['plan-ready', 'in-review', 'failed'].includes(item.state) && Boolean(kickoff.session && kickoff.log);
+}
+
+// Who sent a run's prompt, in the person's terms: their own message, their reply or approval, or the inbox's brief.
+export function turnLabel(turn) {
+  const prompt = String(turn.prompt || '');
+  if (turn.phase === 'message') return { who: 'you', label: 'You' };
+  if (turn.phase === 'revise' || prompt.startsWith('The person replied to your plan') || prompt.startsWith('Their comments on the plan')) {
+    return { who: 'you', label: 'You replied to the plan' };
+  }
+  if (prompt.startsWith('The person approved your plan')) return { who: 'you', label: 'You approved the plan' };
+  if (turn.phase === 'implement') return { who: 'inbox', label: 'The inbox asked Claude to implement it, without a plan' };
+  return { who: 'inbox', label: 'The inbox asked Claude to plan it' };
+}
+
+export function attachmentSource(entry) {
+  if (entry.missing) return 'Deleted since; the copy Claude wrote';
+  return entry.source === 'folder' ? "In the task's folder" : 'Written during the conversation';
+}
+
+// A background redraw would drop what the person is typing or selecting, so it waits until they're done. A redraw the
+// person asked for, by picking a task, a list or an action, goes ahead: waiting would leave their click with no effect.
+export function redrawWaits(asked, { typing, composing, selecting }) {
+  return !asked && Boolean(typing || composing || selecting);
 }
