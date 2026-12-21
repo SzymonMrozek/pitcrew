@@ -59,11 +59,12 @@ two-meter icon in the menu bar, and a card per source behind a switcher.
 
 Everything refreshes every two seconds while the menu is open. While it is
 closed the icon's meters refresh every five seconds, and the counts and
-notifications every fifteen, which spares the review server most of that
-work; opening the menu reads everything at once. Every card has the
-same height and scrolls when its content is taller, and the tabs and the rows
-below the card are always there, so the menu keeps its size as lists change and
-when switching tabs.
+notifications every fifteen, which spares the review server most of that work;
+opening the menu reads everything at once. A server that fails to answer keeps
+its card's last list, with its age, until a failure arrives fifteen seconds
+after the first. Every card has the same height and scrolls when its content is
+taller, and the tabs and the rows below the card are always there, so the menu
+keeps its size as lists change and when switching tabs.
 
 ## Install
 

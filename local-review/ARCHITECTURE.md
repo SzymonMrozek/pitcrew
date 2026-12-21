@@ -312,3 +312,9 @@ Each of these cost real debugging time.
   the repository queue reservation until the approval finishes or is withdrawn.
   Only that saved conversation may reuse its reservation for execution; legacy
   workers still pass their reservation through the worker PID environment.
+- **Every poll read the whole store.** `/api/queue` and `/api/reviews` read
+  every queued request and every saved review, over a thousand JSON files in a
+  repository with hundreds of reviews, and the menu bar asks every two seconds.
+  On a loaded machine those reads took up to 8 s. `read_polled_json` keeps each
+  parsed file with its inode, size and modification time and opens only the
+  files that changed, so a poll costs a `stat` per file.
