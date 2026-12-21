@@ -1,6 +1,7 @@
 """Starting work. A gate decides whether a ready item may start without the person. A start opens an agent session in the
 repository's main checkout, as the person would open one; the agent sets up its own worktree the way the repository's
-instructions say and writes a plan, and only the person's approval lets it implement. Nothing here merges."""
+instructions say and writes a plan, and only the person's approval lets it implement. The person may instead start an
+item straight into implementing, and may message its session whenever no run is going. Nothing here merges."""
 from datetime import datetime
 import json
 import os
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import uuid
 
+import session as session_view
 from store import (ACTIVE_KICKOFF, FIRST_PLAN_SECTIONS, PLAN_SECTIONS, claim_comments, comment_notes, log, now, parse_time,
                    release_comments, slug, take_comments)
 from triage import CLAUDE_ACCESS, agent_cli, clean_env, source_text
@@ -148,19 +150,40 @@ def brief(item):
             + (f'\nThe person answered:{answers}' if answers else ''))
 
 
-def plan_prompt(item, branch, comments=()):
+def attachments_note(folder):
+    return (f'Documents you make for the person rather than for the build, such as an API contract, a design note or a '
+            f'diagram, go in {folder} as Markdown, images or PDFs. Keep each one current there as the work changes: the '
+            f'inbox shows that folder on the task.')
+
+
+def plan_prompt(item, branch, comments=(), folder=''):
     notes = comment_notes(comments)
     notes = f'\n\nThe person also commented; take these into account:{notes}' if notes else ''
     return f"""You're starting work on an inbox task in this repository. Set up a worktree for it the way the repository's
 instructions say, on branch {branch}; if a worktree for that branch already exists, use it. If setting it up fails, fix
 what's in the way as you would in any session, and say so in your plan. This turn is otherwise for planning only: read
 the code and the repository's instructions, then write the plan. Don't change any other file and don't start the
-repository's review or validation workflow yet; the person reads your plan first.
+repository's review or validation workflow yet; the person reads your plan first. {attachments_note(folder)}
 
 {brief(item)}{notes}
 
 End your reply with the plan in Markdown, with these sections: Goal, Approach, Steps, Files, Tests, Risks, and Open
 questions (only real blockers; write "None" when there are none)."""
+
+
+def build_prompt(item, branch, comments=(), folder=''):
+    """A start without a plan: the person chose to skip reading one, so the agent goes from the brief to the change."""
+    notes = comment_notes(comments)
+    notes = f'\n\nThe person also commented; take these into account:{notes}' if notes else ''
+    return f"""You're starting work on an inbox task in this repository. Set up a worktree for it the way the repository's
+instructions say, on branch {branch}; if a worktree for that branch already exists, use it. If setting it up fails, fix
+what's in the way as you would in any session. The person chose to skip a separate plan: implement the task now in that
+worktree, following the repository's instructions from the start, including its review, validation and demo steps.
+Never merge. {attachments_note(folder)}
+
+{brief(item)}{notes}
+
+Finish with a short summary of what you changed and anything still open."""
 
 
 def implement_prompt(branch, note, comments=()):
@@ -211,6 +234,15 @@ def alive(pid):
     return True
 
 
+MESSAGE_STATES = ('plan-ready', 'in-review', 'failed')
+
+
+def waited_state(item):
+    """Where an item goes back to after answering a message. An answer only talks: a failed item stays failed with its
+    error, since a question about it or an answer that failed doesn't make the work ready for review."""
+    return (item.get('kickoff') or {}).pop('waiting', None) or 'failed'
+
+
 def reply_text(prompt):
     return getattr(prompt, 'text', None)
 
@@ -253,6 +285,23 @@ class Kickoff:
     def branch_for(self, item):
         return self.fields(item)['branch']
 
+    def attachments_folder(self, item_id):
+        folder = session_view.attachments_folder(self.store, item_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def checkouts(self):
+        try:
+            return [str(main_checkout(self.repo))] + [entry['path'] for entry in worktrees(self.repo)]
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return [str(self.repo)]
+
+    def session(self, item):
+        return session_view.view(self.store, item, self.checkouts())
+
+    def attachment(self, item, key):
+        return session_view.attachment_file(self.store, item, key, self.checkouts())
+
     def worktree_of(self, branch):
         if not branch:
             return None
@@ -275,8 +324,9 @@ class Kickoff:
         self.processes[item_id] = process
         return process.pid, str(log_path)
 
-    def claim(self, item_id, auto=False):
-        """Marks the item first, so a second click or the next gate pass can't start it twice; prepare does the slow part."""
+    def claim(self, item_id, auto=False, implement=False):
+        """Marks the item first, so a second click or the next gate pass can't start it twice; prepare does the slow part.
+        An automatic start always plans; only the person can start an item straight into implementing."""
         if self.config.get('agent', 'claude') != 'claude':
             raise ValueError('Kickoff supports the claude agent only')
 
@@ -295,35 +345,39 @@ class Kickoff:
             existing = self.worktree_of(branch)
             if existing and (item.get('kickoff') or {}).get('branch') != branch:
                 raise ValueError(f'{branch} already has a worktree at {existing} that this item did not start')
-            item['state'] = 'planning'
+            direct = implement and not auto
+            item['state'] = 'implementing' if direct else 'planning'
             item['kickoff'] = {'branch': branch, 'auto': auto, 'startedAt': now(), 'phase': 'starting', 'session': str(uuid.uuid4()),
-                               'replies': []}
-            log(item, 'started automatically' if auto else 'started', branch)
+                               'replies': [], **({'direct': True} if direct else {})}
+            log(item, 'started automatically' if auto else 'started without a plan' if direct else 'started', branch)
 
         return self.store.edit(item_id, claim)
 
     def prepare(self, item_id):
         item = self.store.get(item_id)
         session = item['kickoff']['session']
+        direct = bool(item['kickoff'].get('direct'))
 
         def start(item):
             # Launching under the store lock means a Stop either finds the PID or finds no launch to make.
-            if item.get('state') != 'planning' or item['kickoff'].get('session') != session:
+            if item.get('state') != ('implementing' if direct else 'planning') or item['kickoff'].get('session') != session:
                 raise Cancelled
-            comments = take_comments(item, FIRST_PLAN_SECTIONS, 'planning agent', 'launching')
-            pid, log_path = self.launch(item_id, cwd, plan_prompt(item, item['kickoff']['branch'], comments), session,
-                                        resume=False, implement=False, phase='plan')
+            comments = take_comments(item, FIRST_PLAN_SECTIONS, 'implementing agent' if direct else 'planning agent', 'launching')
+            prompt = (build_prompt if direct else plan_prompt)(item, item['kickoff']['branch'], comments, folder)
+            pid, log_path = self.launch(item_id, cwd, prompt, session, resume=False, implement=direct,
+                                        phase='implement' if direct else 'plan')
             claim_comments(item, 'launching', log_path)
-            item['kickoff'].update(cwd=cwd, pid=pid, log=log_path, phase='planning')
+            item['kickoff'].update(cwd=cwd, pid=pid, log=log_path, phase=item['state'])
         try:
             cwd = str(main_checkout(self.repo))
+            folder = self.attachments_folder(item_id)
             self.store.edit(item_id, start)
         except Cancelled:
             pass
         except Exception as error:  # noqa: BLE001 - a start that dies silently would leave the item planning forever
             self.fail(item_id, f'{type(error).__name__}: {error}', session=session)
 
-    def resume(self, item_id, prompt, implement):
+    def resume(self, item_id, prompt, implement, phase=None):
         """prompt builds the message from the plan comments this run takes, which are marked sent only if it launches."""
         def claim(item):
             if item.get('state') != 'plan-ready':
@@ -335,7 +389,7 @@ class Kickoff:
             prompt_text = prompt(comments)
             # Sessions started before runs began in the main checkout live in their worktree.
             pid, log_path = self.launch(item_id, kickoff.get('cwd') or kickoff['worktree'], prompt_text, kickoff['session'], resume=True,
-                                        implement=implement, phase='implement' if implement else 'plan')
+                                        implement=implement, phase=phase or ('implement' if implement else 'plan'))
             claim_comments(item, 'launching', log_path)
             item['state'] = 'implementing' if implement else 'planning'
             kickoff.update(phase=item['state'], pid=pid, log=log_path)
@@ -349,9 +403,28 @@ class Kickoff:
     def reply(self, item_id, text):
         builder = lambda comments: revise_prompt(text, comments)  # noqa: E731
         builder.text = text
-        self.resume(item_id, builder, implement=False)
+        self.resume(item_id, builder, implement=False, phase='revise')
         self.store.edit(item_id, lambda item: (item['kickoff']['replies'].append({'at': now(), 'text': text[:4000]}) if text else None,
                                                log(item, 'replied to plan', text or 'with comments')))
+
+    def message(self, item_id, text):
+        """Resumes the item's session with the person's own words, as typing into it would. Only while no run is going:
+        the agent CLI takes one prompt per run. The item goes back to where it waited when the answer ends."""
+        if not text:
+            raise ValueError('Write a message first')
+
+        def claim(item):
+            kickoff = item.get('kickoff') or {}
+            if item.get('state') not in MESSAGE_STATES:
+                raise ValueError(f"Claude can't take a message while the item is {item.get('state')}")
+            if not kickoff.get('session') or not kickoff.get('log'):
+                raise ValueError('This item has no conversation to continue yet')
+            pid, log_path = self.launch(item_id, kickoff.get('cwd') or kickoff['worktree'], text, kickoff['session'], resume=True,
+                                        implement=False, phase='message')
+            kickoff.update(waiting=item['state'], phase='replying', pid=pid, log=log_path)
+            item['state'] = 'replying'
+            log(item, 'messaged Claude', text)
+        self.store.edit(item_id, claim)
 
     def stop(self, item_id):
         def change(item):
@@ -363,6 +436,12 @@ class Kickoff:
                     except OSError:
                         pass
                 release_comments(item, (item.get('kickoff') or {}).get('log'))
+            if item.get('state') == 'replying':
+                # Stopping an answer leaves the work where it was: the plan or the change it was about still waits.
+                item['kickoff'].pop('pid', None)
+                item['state'] = waited_state(item)
+                log(item, 'answer stopped')
+                return
             mark_failed(item, 'Stopped by the person')
         self.store.edit(item_id, change)
 
@@ -434,7 +513,13 @@ class Kickoff:
             kickoff.pop('pid', None)
             if worktree:
                 kickoff['worktree'] = worktree
-            if not result or result.get('is_error'):
+            if item['state'] == 'replying':
+                # An answer only adds to the conversation; the item waits where it did.
+                item['state'] = waited_state(item)
+                kickoff['phase'] = item['state']
+                log(item, 'Claude answered' if result and not result.get('is_error') else 'answer failed',
+                    '' if result and not result.get('is_error') else (result or {}).get('result') or 'The agent stopped without a result')
+            elif not result or result.get('is_error'):
                 release_comments(item, kickoff.get('log'))
                 item['state'] = 'failed'
                 kickoff['error'] = (result or {}).get('result') or 'The agent stopped without a result; see its log'

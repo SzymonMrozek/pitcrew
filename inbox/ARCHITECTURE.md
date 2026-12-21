@@ -20,6 +20,7 @@ One local server per repository, with three stages and a page:
 | Sources | Pollers on intervals | Only the inbox store |
 | Triage | One fresh agent session per item, full access | Only the inbox store, by its prompt |
 | Kickoff | One agent session per item, in the main checkout | The worktree it sets up; plans change nothing else |
+| Messages | The same session, resumed with the person's words | What the person asks for |
 
 | State | Where it lives | Why there |
 | --- | --- | --- |
@@ -68,10 +69,12 @@ Keep these, whatever your stack.
    it. The agent launches under the same lock, after checking the attempt is
    still current, so a Stop either finds its PID or prevents the launch. A
    branch belongs to one item.
-8. **The person approves the plan.** Every start, manual or automatic, first
-   runs a planning session told to write a plan and change nothing. Implementing is a resume of
-   that same session after the person approves, so the plan and the code come
-   from one conversation, and the person can always continue it themselves.
+8. **The person approves the plan, or skips it themselves.** An automatic start
+   first runs a planning session told to write a plan and change nothing, and so
+   does the person's **Start: plan it**. Implementing is a resume of that same
+   session after the person approves, so the plan and the code come from one
+   conversation, and the person can always continue it themselves. Only the
+   person can start an item straight into implementing; the gate never does.
 9. **Nothing merges and nothing opens a browser.** The implementing agent
    follows the repository's own instructions, which decide how the change is
    reviewed. The inbox notices a landed change when its worktree is gone and
@@ -103,6 +106,21 @@ Keep these, whatever your stack.
     with no worktree on that branch fails instead of waiting for approval or
     review, since both are about that worktree. A result applies only while
     its run is still the item's current one, so a Stop wins over it.
+
+14. **The person talks to the session, not to a copy of it.** A message resumes
+    the item's own session with the person's words, only between runs, since
+    the agent CLI takes one prompt per run. The item waits as `replying` and
+    then goes back to where it waited: an answer adds to the conversation and
+    never replaces a plan or a result, and a failed item stays failed with its
+    error. The conversation shown is read from each
+    run's own prompt and log, never from the agent CLI's private files.
+15. **Attachments are the files, not a record of them.** The page shows the
+    files in the item's folder and the documents the session wrote outside every
+    checkout, read from disk on each change, so an edited contract shows as it
+    is now. Code the session changes in a checkout belongs to the review and
+    hidden folders (the agent's memory) stay out, and so does a link in the
+    item's folder, which could point anywhere. The page fetches a file by a key
+    the server lists, never by a path it sends.
 
 ## Incidental choices
 
@@ -166,6 +184,13 @@ Replace these freely:
 - **Pages poll while someone types.** The page redraws only when the server's
   revision changes, never while a text field has focus, and keeps drafts and
   open cards across redraws.
+- **A click must not wait like a poll does.** The same guard once held back
+  the person's own clicks: with a comment box open, a field focused or text
+  selected, picking another task moved the address but not the page until a
+  reload. Redraws the person asks for go ahead, and picking a task closes an
+  open comment box, keeping its words for the next time it opens.
+- **A conversation grows while someone types a reply.** Only the thread is
+  redrawn then, since it holds no field, so the message box keeps its focus.
 - **The page holds the API token.** It travels in the URL fragment and a
   header, never a query string. The server accepts only its own host name,
   which stops DNS rebinding, and renders every source text as text.

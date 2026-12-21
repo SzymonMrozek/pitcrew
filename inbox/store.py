@@ -10,10 +10,11 @@ import threading
 HISTORY_LIMIT = 100
 
 # Where an item waits. Triage moves new items to needs-you, covered, ready, split or elsewhere; kickoff takes ready ones
-# further. A split item stays put: each of its subtasks becomes an item of its own when the person starts it.
+# further. A split item stays put: each of its subtasks becomes an item of its own when the person starts it. An item is
+# replying while its session answers a message from the person, and goes back to where it waited when the answer ends.
 STATES = ('new', 'triaging', 'needs-you', 'covered', 'ready', 'split', 'elsewhere', 'planning', 'plan-ready', 'implementing', 'in-review',
-          'done', 'dismissed', 'snoozed', 'failed')
-ACTIVE_KICKOFF = ('planning', 'implementing')
+          'replying', 'done', 'dismissed', 'snoozed', 'failed')
+ACTIVE_KICKOFF = ('planning', 'implementing', 'replying')
 CLOSED = ('done', 'dismissed')
 
 

@@ -40,6 +40,11 @@ struct InboxTests {
                          "Building · 12m · claude/inbox-trades", "Ready · 84%"])
     }
 
+    @Test func namesAnItemWhoseSessionAnswersAMessage() throws {
+        let item = try JSONDecoder().decode(InboxSummary.Item.self, from: Data(#"{"id": "b", "title": "T", "state": "replying"}"#.utf8))
+        #expect(item.label == "Claude is answering")
+    }
+
     @Test func opensTheInboxPageOnOneItemWithItsToken() throws {
         let server = try #require(InboxServer(url: "http://127.0.0.1:8741/#secret"))
         #expect(server.page.absoluteString == "http://127.0.0.1:8741/#secret")

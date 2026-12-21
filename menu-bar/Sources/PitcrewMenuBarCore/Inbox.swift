@@ -87,6 +87,7 @@ public struct InboxSummary: Decodable, Sendable, Equatable {
             case "triaging": "Researching"
             case "planning": "Planning"
             case "implementing": "Building"
+            case "replying": "Claude is answering"
             case "ready": "Ready"
             default: state
             }
