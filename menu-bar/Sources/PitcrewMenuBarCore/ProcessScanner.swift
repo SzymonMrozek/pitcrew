@@ -24,11 +24,16 @@ public enum ProcessScanner {
     public static func inboxStores() -> [InboxStore] {
         var stores = Set<InboxStore>()
         for pid in allProcessIDs() {
-            guard let arguments = arguments(of: pid), let directory = workingDirectory(pid: pid),
-                  let root = inboxRepository(arguments, workingDirectory: directory) else { continue }
+            guard let root = inboxRepository(of: pid) else { continue }
             stores.formUnion(InboxStore.stores(forRepository: root))
         }
         return stores.sorted { $0.path < $1.path }
+    }
+
+    /// The repository a running process serves an inbox for, if it is an inbox server.
+    static func inboxRepository(of pid: pid_t) -> String? {
+        guard let arguments = arguments(of: pid), let directory = workingDirectory(pid: pid) else { return nil }
+        return inboxRepository(arguments, workingDirectory: directory)
     }
 
     public static func inboxRepository(_ arguments: [String], workingDirectory: String) -> String? {

@@ -101,7 +101,7 @@ final class Monitor {
             let saved = UserDefaults.standard.stringArray(forKey: storesKey) ?? []
             self.stores = saved.map(ReviewStore.init(path:)).filter(\.exists)
             let savedInboxes = UserDefaults.standard.stringArray(forKey: inboxStoresKey) ?? []
-            self.inboxStores = savedInboxes.map(InboxStore.init(path:)).filter(\.exists)
+            self.inboxStores = InboxStore.listed(savedInboxes.map(InboxStore.init(path:)))
         }
     }
 
@@ -245,7 +245,7 @@ final class Monitor {
     }
 
     /// Review stores from running review servers; inbox stores from running inbox servers and from the Git common
-    /// directories that hold a review store, so an inbox whose server stopped stays listed, saying so.
+    /// directories that hold a review store, so an inbox there whose server stopped stays listed, saying so.
     private func discover() async {
         let known = stores
         let (found, foundInboxes) = await Task.detached(priority: .utility) {
@@ -261,7 +261,7 @@ final class Monitor {
             UserDefaults.standard.set(merged.map(\.path), forKey: storesKey)
             if case let .queue(store) = selection, !merged.contains(store) { selection = .broker }
         }
-        let mergedInboxes = Array(Set(inboxStores + foundInboxes)).filter(\.exists).sorted { $0.path < $1.path }
+        let mergedInboxes = InboxStore.listed(inboxStores + foundInboxes)
         if mergedInboxes != inboxStores {
             inboxStores = mergedInboxes
             inboxes = inboxes.filter { mergedInboxes.contains($0.key) }

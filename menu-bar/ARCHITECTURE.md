@@ -65,7 +65,9 @@ the polling model.
    `<store>/shared-server.log`, and falls back to resolving `--repo`.
    An inbox server is found by its working directory and `--repo`, and its
    store by the `server.json` that names the inbox, never by the store's name,
-   which each repository configures.
+   which each repository configures. A stopped inbox keeps its tab only next to
+   a review store: a killed server leaves its `server.json` behind, so a demo's
+   inbox would otherwise stay listed for good.
 
 ## Incidental choices
 
