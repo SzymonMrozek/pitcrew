@@ -99,6 +99,11 @@ It prints a URL on `127.0.0.1`; open it yourself. The port and the token in
 the URL persist in the store, so the link keeps working after a restart. Only
 one server runs per store; a second `serve` prints the running one's URL.
 
+The server restarts itself within seconds of its own code changing, such as
+after a submodule update, so the page and the server never stay on different
+versions. It waits for research under way, and keeps running the old code if
+the new code doesn't start.
+
 ```bash
 python3 path/to/inbox/server.py --repo . url        # the running server's page
 python3 path/to/inbox/server.py --repo . add "Retry failed uploads" --text "From the support thread"

@@ -3,6 +3,8 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -74,6 +76,12 @@ class StoreTests(unittest.TestCase):
         items = self.store.items()
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]['signal']['events'], 150)
+
+    def test_a_reopened_store_never_repeats_a_revision_a_page_has_seen(self):
+        for _ in range(3):
+            self.store.edit_record('settings', lambda record: record.update(auto=True))
+        time.sleep(0.01)
+        self.assertGreater(Store(self.store.root).revision, self.store.revision)
 
     def test_unchanged_signal_writes_nothing(self):
         source = sources.SentrySource({'org': 'o', 'project': 'p'})
@@ -667,6 +675,29 @@ class KickoffTests(unittest.TestCase):
         self.kickoff.processes[self.id].wait(10)
         self.assertEqual(kickoff.final_result(log_path)['result'], 'plan this')
 
+    def test_a_finished_run_of_a_server_that_restarted_in_place_is_not_taken_for_running(self):
+        with subprocess.Popen(['sleep', '30']) as process:
+            item = {'id': self.id, 'kickoff': {'pid': process.pid}}
+            self.assertTrue(self.kickoff.running(item))
+            process.kill()
+            deadline = time.time() + 5
+            while self.kickoff.running(item) and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(self.kickoff.running(item))
+
+    def test_an_inherited_run_is_waited_for_after_its_item_was_stopped(self):
+        with subprocess.Popen(['sleep', '30'], start_new_session=True) as process:
+            self.store.edit(self.id, lambda item: item.update(state='planning', kickoff={'pid': process.pid, 'branch': 'b'}))
+            self.kickoff.inherit(self.store.items())
+            self.kickoff.stop(self.id)
+            deadline = time.time() + 5
+            while self.kickoff.inherited and time.time() < deadline:
+                self.kickoff.reconcile(self.store.items())
+                time.sleep(0.02)
+            self.assertEqual(self.kickoff.inherited, set())
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(process.pid, os.WNOHANG)
+
     def test_a_run_without_a_result_fails(self):
         self.store.edit(self.id, lambda item: item.update(state='planning', kickoff={'pid': 999999, 'log': '/nonexistent'}))
         self.kickoff.reconcile(self.store.items())
@@ -1203,6 +1234,144 @@ class InboxTests(unittest.TestCase):
         meeting = self.inbox.store.record('meetings')['meetings']['7']
         self.assertEqual(meeting['status'], 'extracted')
         self.assertEqual([item['title'] for item in self.inbox.store.items()], ['Add retry to login'])
+
+
+class UpdaterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        repo = make_repo(self.tmp.name)
+        self.inbox = server.Inbox(repo, server.load_config(repo), store=Store(Path(self.tmp.name) / 'store'))
+        self.disk, self.error, self.trials, self.restarts = 'old', '', 0, 0
+        self.updater = server.Updater(self.inbox, 'old', self.trial, self.restart, fingerprint=lambda: self.disk)
+
+    def trial(self):
+        self.trials += 1
+        return self.error
+
+    def restart(self):
+        self.restarts += 1
+
+    def check(self, times=1):
+        for _ in range(times):
+            self.updater.check()
+        return self.restarts
+
+    def test_unchanged_code_never_restarts(self):
+        self.assertEqual(self.check(3), 0)
+        self.assertEqual(self.trials, 0)
+
+    def test_changed_code_restarts_once_two_checks_read_the_same(self):
+        self.disk = None
+        self.assertEqual(self.check(2), 0)
+        self.disk = 'half'
+        self.assertEqual(self.check(), 0)
+        self.disk = 'new'
+        self.assertEqual(self.check(), 0)
+        self.assertEqual(self.check(), 1)
+
+    def test_code_that_does_not_start_leaves_the_server_running_and_is_tried_again_later(self):
+        self.disk, self.error = 'new', 'SyntaxError'
+        with unittest.mock.patch('builtins.print') as printed:
+            self.assertEqual(self.check(4), 0)
+            self.assertEqual((self.trials, printed.call_count, self.inbox.updating), (1, 1, False))
+            self.updater.retry_at = 0
+            self.check()
+            self.assertEqual((self.trials, printed.call_count), (2, 1))
+        self.updater.retry_at, self.error = 0, ''
+        self.assertEqual(self.check(), 1)
+
+    def test_code_that_changes_after_its_trial_does_not_restart(self):
+        self.disk = 'new'
+        self.check()
+        reads = iter(['new', 'newer'])
+        self.updater.fingerprint = lambda: next(reads)
+        self.assertEqual(self.check(), 0)
+        self.updater.fingerprint = lambda: 'newer'
+        self.assertEqual(self.check(2), 1)
+        self.assertEqual(self.trials, 2)
+
+    def test_a_restart_waits_for_a_start_without_a_pid(self):
+        identifier = sources.manual_item(self.inbox.store, 'Fix login', '')['id']
+        self.disk = 'new'
+        self.inbox.store.edit(identifier, lambda item: item.update(state='planning', kickoff={'phase': 'starting'}))
+        self.assertEqual(self.check(2), 0)
+        self.inbox.store.edit(identifier, lambda item: item.update(kickoff={'pid': 1}))
+        self.assertEqual(self.check(), 1)
+
+    def test_a_restart_waits_for_research_even_when_its_item_was_dismissed_and_takes_no_new_research(self):
+        identifier = sources.manual_item(self.inbox.store, 'Fix login', '')['id']
+        started, release, ran = threading.Event(), threading.Event(), []
+
+        def research(item_id):
+            ran.append(item_id)
+            started.set()
+            release.wait(5)
+        with unittest.mock.patch.object(self.inbox, 'triage', research):
+            threading.Thread(target=self.inbox.triage_worker, daemon=True).start()
+            self.assertTrue(started.wait(5))
+            self.inbox.act(identifier, 'dismiss', {})
+            self.disk = 'new'
+            self.assertEqual(self.check(2), 0)
+            sources.manual_item(self.inbox.store, 'Another', '')
+            release.set()
+            deadline = time.time() + 5
+            while self.inbox.researching and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(self.check(), 1)
+            self.assertEqual(ran, [identifier])
+
+    def test_a_restart_waits_for_a_poll_the_person_asked_for(self):
+        self.disk = 'new'
+        self.inbox.poll_requests.add('sentry')
+        self.assertEqual(self.check(2), 0)
+        self.inbox.poll_requests.clear()
+        self.assertEqual(self.check(), 1)
+
+    def test_the_startup_check_leaves_the_running_servers_items_alone_and_finds_a_failing_start(self):
+        identifier = sources.manual_item(self.inbox.store, 'Fix login', '')['id']
+        self.inbox.store.edit(identifier, lambda item: item.update(state='triaging'))
+        self.assertEqual(server.check_startup(self.inbox.repo, self.inbox.config), 0)
+        self.assertEqual(self.inbox.store.get(identifier)['state'], 'triaging')
+        with unittest.mock.patch.object(server.Inbox, 'recover', side_effect=ValueError('bad')), self.assertRaises(ValueError):
+            server.check_startup(self.inbox.repo, self.inbox.config)
+
+    def test_the_process_replaces_itself_when_its_code_changes_and_keeps_its_link(self):
+        root = Path(self.tmp.name)
+        tool = root / 'tools' / 'inbox'
+        shutil.copytree(server.TOOL, tool, ignore=shutil.ignore_patterns('tests', '__pycache__'))
+        shutil.copytree(server.TOOL.parent / 'local-review', tool.parent / 'local-review',
+                        ignore=lambda folder, names: [name for name in names if name != 'connector_gate.py'])
+        code = tool / 'server.py'
+        code.write_text(code.read_text().replace('UPDATE_INTERVAL = 5\n', 'UPDATE_INTERVAL = 0.2\n'))
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            port = free.getsockname()[1]
+        config = root / 'inbox.toml'
+        config.write_text(f'port = {port}\n')
+        record_path = server.store_path(self.inbox.repo, 'inbox') / 'server.json'
+        process = subprocess.Popen([sys.executable, str(code), '--repo', str(self.inbox.repo), '--config', str(config), 'serve'],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        # Ends the reads below when an expected line never comes.
+        limit = threading.Timer(60, process.kill)
+        limit.start()
+        self.addCleanup(limit.cancel)
+        link = process.stdout.readline()
+        self.assertIn(f':{port}/#', link)
+        first = json.loads(record_path.read_text())
+        with code.open('a') as source:
+            source.write('\n# A later version.\n')
+        self.assertEqual(process.stdout.readline(), 'The inbox code changed; restarting\n')
+        self.assertEqual(process.stdout.readline(), link)
+        second = json.loads(record_path.read_text())
+        self.assertEqual((second['pid'], second['token']), (process.pid, first['token']))
+        deadline = time.time() + 10
+        while not server.healthy(port) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(server.healthy(port))
 
 
 class ConfigTests(unittest.TestCase):

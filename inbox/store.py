@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 
 HISTORY_LIMIT = 100
 
@@ -101,7 +102,8 @@ class Store:
         self.items_dir = self.root / 'items'
         self.logs = self.root / 'logs'
         self.lock = threading.RLock()
-        self.revision = 0
+        # Counts on from the clock: a page still open from before a restart must never find its old number reached again.
+        self.revision = time.time_ns() // 1_000_000
         self.items_dir.mkdir(parents=True, exist_ok=True)
         self.logs.mkdir(parents=True, exist_ok=True)
         # The store holds the page token and meeting transcripts: only its owner may enter it, whatever the umask.
