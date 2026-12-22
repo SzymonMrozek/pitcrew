@@ -4,6 +4,7 @@ the clear ones as planned work in their own worktree. Python standard library on
 import argparse
 import copy
 import fcntl
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -13,6 +14,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -21,15 +23,31 @@ import urllib.parse
 import urllib.request
 import uuid
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+TOOL = Path(__file__).resolve().parent
+
+
+def source_fingerprint():
+    """The server's code as it is on disk, or None while a checkout is replacing it."""
+    digest = hashlib.sha256()
+    try:
+        for path in (*sorted(TOOL.glob('*.py')), TOOL.parent / 'local-review' / 'connector_gate.py'):
+            digest.update(path.name.encode() + b'\0' + path.read_bytes() + b'\0')
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+# Read before the modules below load, so a change that lands while they do still counts as one.
+LOADED = source_fingerprint()
+
+sys.path.insert(0, str(TOOL))
 from kickoff import Kickoff, broker_status, gate, git, open_work  # noqa: E402
 from sources import SentrySource, SuperwhisperSource, manual_item  # noqa: E402
-from store import (CLOSED, COMMENT_SECTIONS, RESEARCH_SECTIONS, Store, item_id as store_id, log, now, parse_time, read_json,  # noqa: E402
+from store import (ACTIVE_KICKOFF, CLOSED, COMMENT_SECTIONS, RESEARCH_SECTIONS, Store, item_id as store_id, log, now, parse_time, read_json,  # noqa: E402
                    release_comments, take_comments, write_json)  # noqa: E402
 from triage import (EXTRACT_SCHEMA, TRIAGE_SCHEMA, extract_prompt, run_structured, score, source_text, stop_research,  # noqa: E402
                     triage_prompt, triaged_state, validate_triage)
 
-TOOL = Path(__file__).resolve().parent
 ASSETS = {'/': ('index.html', 'text/html'), '/app.mjs': ('app.mjs', 'text/javascript'),
           '/view.mjs': ('view.mjs', 'text/javascript'), '/style.css': ('style.css', 'text/css'),
           '/markdown.mjs': ('markdown.mjs', 'text/javascript'),
@@ -53,6 +71,8 @@ KICKOFF_INTERVAL = 15
 WORK_CACHE_SECONDS = 60
 MEETING_ATTEMPTS = 3
 MEETING_RETRY_SECONDS = 600
+UPDATE_INTERVAL = 5
+UPDATE_RETRY_SECONDS = 60
 
 
 def merge_config(defaults, values, where='inbox'):
@@ -121,6 +141,8 @@ class Inbox:
         self.kickoff = Kickoff(self.store, self.repo, config['kickoff'], config['target'])
         self.gates, self.host, self.work, self.work_at = {}, None, [], 0
         self.wake = threading.Event()
+        self.acting = threading.Lock()
+        self.updating = self.researching = self.polling = False
         self.poll_requests = set()
         self.web = web_url(self.repo, config['web'])
 
@@ -130,6 +152,7 @@ class Inbox:
 
     def recover(self):
         """Triage and extraction only read, so ones a stopped server left half done simply run again."""
+        self.kickoff.inherit(self.store.items())
         for item in self.store.items():
             if item['state'] == 'triaging':
                 self.store.edit(item['id'], lambda i: (i.update(state='new'), log(i, 'triage restarted')))
@@ -284,14 +307,24 @@ class Inbox:
 
     def triage_worker(self):
         while True:
-            kind, key = self.next_job()
-            if kind == 'extract':
-                self.extract(key)
-            elif kind == 'triage':
-                self.triage(key)
+            # Taken under the lock a restart holds, so a job either starts before the restart looks or not at all.
+            with self.store.lock:
+                kind, key = (None, None) if self.updating else self.next_job()
+                self.researching = kind is not None
+            if kind:
+                try:
+                    (self.extract if kind == 'extract' else self.triage)(key)
+                finally:
+                    self.researching = False
             else:
                 self.wake.wait(3)
                 self.wake.clear()
+
+    def busy(self):
+        """Work a restart would lose or pay for twice: research under way, even for an item dismissed meanwhile, a poll the
+        person asked for, or a start whose agent has no PID yet."""
+        return (self.researching or self.polling or bool(self.poll_requests)
+                or any(item['state'] in ACTIVE_KICKOFF and not (item.get('kickoff') or {}).get('pid') for item in self.store.items()))
 
     # Kickoff
 
@@ -341,7 +374,11 @@ class Inbox:
         last_kickoff = 0
         while True:
             try:
-                self.poll_sources()
+                self.polling = True
+                try:
+                    self.poll_sources()
+                finally:
+                    self.polling = False
                 if time.time() - last_kickoff >= KICKOFF_INTERVAL or self.poll_requests:
                     last_kickoff = time.time()
                     self.kickoff_tick()
@@ -567,32 +604,36 @@ class Handler(BaseHTTPRequestHandler):
             if length > 1_000_000:
                 raise ValueError('Request too large')
             body = json.loads(self.rfile.read(length) or b'{}')
-            parts = urllib.parse.urlsplit(self.path).path.strip('/').split('/')
-            if parts == ['api', 'items']:
-                title = str(body.get('title', '')).strip()
-                if not title:
-                    raise ValueError('Give the task a title')
-                item = manual_item(self.inbox.store, title, str(body.get('text', '')))
-                self.inbox.wake.set()
-                return self.send(200, {'id': item['id']})
-            if len(parts) == 4 and parts[:2] == ['api', 'items']:
-                self.inbox.store.path(parts[2])
-                self.inbox.act(parts[2], parts[3], body)
-                return self.send(200, {'ok': True})
-            if parts == ['api', 'poll']:
-                names = [body['source']] if body.get('source') else list(self.inbox.sources)
-                self.inbox.poll_requests.update(name for name in names if name in self.inbox.sources)
-                if 'superwhisper' in names and 'superwhisper' in self.inbox.sources:
-                    self.inbox.retry_meetings()
-                return self.send(200, {'ok': True})
-            if parts == ['api', 'settings']:
-                self.inbox.store.edit_record('settings', lambda record: record.update(auto=bool(body.get('auto'))))
-                return self.send(200, {'ok': True})
-            self.send(404, {'error': 'not found'})
+            with self.inbox.acting:
+                self.post(body)
         except KeyError:
             self.send(404, {'error': 'no such item'})
         except (ValueError, TypeError) as error:
             self.send(400, {'error': str(error)})
+
+    def post(self, body):
+        parts = urllib.parse.urlsplit(self.path).path.strip('/').split('/')
+        if parts == ['api', 'items']:
+            title = str(body.get('title', '')).strip()
+            if not title:
+                raise ValueError('Give the task a title')
+            item = manual_item(self.inbox.store, title, str(body.get('text', '')))
+            self.inbox.wake.set()
+            return self.send(200, {'id': item['id']})
+        if len(parts) == 4 and parts[:2] == ['api', 'items']:
+            self.inbox.store.path(parts[2])
+            self.inbox.act(parts[2], parts[3], body)
+            return self.send(200, {'ok': True})
+        if parts == ['api', 'poll']:
+            names = [body['source']] if body.get('source') else list(self.inbox.sources)
+            self.inbox.poll_requests.update(name for name in names if name in self.inbox.sources)
+            if 'superwhisper' in names and 'superwhisper' in self.inbox.sources:
+                self.inbox.retry_meetings()
+            return self.send(200, {'ok': True})
+        if parts == ['api', 'settings']:
+            self.inbox.store.edit_record('settings', lambda record: record.update(auto=bool(body.get('auto'))))
+            return self.send(200, {'ok': True})
+        return self.send(404, {'error': 'not found'})
 
 
 def server_record(store):
@@ -607,7 +648,79 @@ def healthy(port):
         return False
 
 
-def serve(repo, config):
+class Updater:
+    """Restarts the server when its own code changes. The page's files are read from disk on every load, so a server left
+    on the code it started with would answer a newer page it doesn't understand."""
+
+    def __init__(self, inbox, loaded, start_error, restart, fingerprint=source_fingerprint):
+        self.inbox, self.loaded, self.start_error = inbox, loaded, start_error
+        self.restart, self.fingerprint = restart, fingerprint
+        self.seen, self.verified, self.refused, self.retry_at = loaded, None, None, 0
+
+    def ready(self):
+        """New code counts once two passes read the same files and that code starts: a half-done checkout or a broken edit
+        must not take down a working server."""
+        current, previous = self.fingerprint(), self.seen
+        self.seen = current
+        if current is None or current == self.loaded or current != previous:
+            return False
+        if current == self.verified:
+            return True
+        if current == self.refused and time.time() < self.retry_at:
+            return False
+        error = self.start_error()
+        if error:
+            if current != self.refused:
+                print(f'The inbox code changed but does not start, so this server stays on the old one: {error}', flush=True)
+            self.refused, self.retry_at = current, time.time() + UPDATE_RETRY_SECONDS
+            return False
+        self.verified = current
+        return True
+
+    def check(self):
+        self.inbox.updating = self.ready()
+        if not self.inbox.updating:
+            return
+        # Holding both locks through the restart means no click goes unanswered and no launch goes unrecorded.
+        with self.inbox.acting, self.inbox.store.lock:
+            if not self.inbox.busy() and self.fingerprint() == self.verified:
+                self.restart()
+
+    def run(self):
+        while True:
+            time.sleep(UPDATE_INTERVAL)
+            try:
+                self.check()
+            except Exception:  # noqa: BLE001 - a failed check must not end the ones after it
+                traceback.print_exc()
+
+
+def start_error(repo, config_path):
+    """Why the code on disk can't replace this server, or '' when it can."""
+    command = [sys.executable, str(TOOL / 'server.py'), '--repo', str(repo), *(['--config', str(config_path)] if config_path else []), 'check']
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f'{type(error).__name__}: {error}'
+    return (result.stderr.strip().splitlines() or [f'exit status {result.returncode}'])[-1][:500] if result.returncode else ''
+
+
+def check_startup(repo, config):
+    """Takes a start as far as it goes without the port, on an empty store, so the running server's items stay untouched."""
+    with tempfile.TemporaryDirectory() as folder:
+        inbox = Inbox(repo, config, store=Store(folder))
+        inbox.recover()
+        json.dumps(inbox.view())
+    return 0
+
+
+def restart_in_place():
+    """The same process runs the new code, so whatever started the server still owns it. Its port and lock close on exec."""
+    print('The inbox code changed; restarting', flush=True)
+    os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+
+
+def serve(repo, config, config_path=None):
     inbox = Inbox(repo, config)
     lock = open(inbox.store.root / 'server.lock', 'w')
     try:
@@ -632,7 +745,8 @@ def serve(repo, config):
         raise SystemExit(128 + number)
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    for target in (inbox.scheduler, inbox.triage_worker):
+    updater = Updater(inbox, LOADED, lambda: start_error(repo, config_path), restart_in_place)
+    for target in (inbox.scheduler, inbox.triage_worker, updater.run):
         threading.Thread(target=target, daemon=True).start()
     print(url, flush=True)
     httpd.serve_forever()
@@ -652,6 +766,7 @@ def main(argv=None):
     parser.add_argument('--config', help='settings file (default: <repo>/.config/inbox.toml)')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('serve', help='run the server and its pollers in the foreground')
+    commands.add_parser('check', help='check that this version starts, without touching the store or a running server')
     commands.add_parser('url', help="print the running server's page address")
     add = commands.add_parser('add', help='add a task by hand')
     add.add_argument('title')
@@ -662,7 +777,9 @@ def main(argv=None):
     repo = Path(args.repo).resolve()
     config = load_config(repo, args.config)
     if args.command == 'serve':
-        return serve(repo, config)
+        return serve(repo, config, args.config)
+    if args.command == 'check':
+        return check_startup(repo, config)
     record = read_json(store_path(repo, config['name']) / 'server.json', {})
     if not record or not healthy(record.get('port')):
         print('The inbox server is not running; start it with: server.py serve', file=sys.stderr)

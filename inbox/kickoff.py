@@ -250,6 +250,14 @@ def alive(pid):
     return True
 
 
+def reaped(pid):
+    """A server that restarted in place is still the parent of its runs, and a finished child looks alive until it's waited for."""
+    try:
+        return os.waitpid(int(pid), os.WNOHANG)[0] != 0
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 MESSAGE_STATES = ('plan-ready', 'in-review', 'failed')
 
 
@@ -293,6 +301,7 @@ class Kickoff:
     def __init__(self, store, repo, config, target='main'):
         self.store, self.repo, self.config, self.target = store, Path(repo), config, target
         self.processes = {}
+        self.inherited = set()
 
     def fields(self, item, branch=None):
         values = {'slug': slug(item['title'], 32), 'id': item['id'], 'short': item['id'][:6]}
@@ -480,10 +489,16 @@ class Kickoff:
             self.processes.pop(item['id'], None)
             return False
         # A run outlives a restarted server; its PID is all that's left to check.
-        return alive(item['kickoff'].get('pid'))
+        return not reaped(item['kickoff'].get('pid')) and alive(item['kickoff'].get('pid'))
+
+    def inherit(self, items):
+        """The runs an earlier server left. After a restart in place they are this process's children, to be waited for even
+        when the person stops or dismisses their item."""
+        self.inherited = {pid for item in items if (pid := (item.get('kickoff') or {}).get('pid'))}
 
     def reconcile(self, items):
         """Moves finished runs on: a plan waits for the person, an implementation waits in review, landed work is done."""
+        self.inherited = {pid for pid in self.inherited if not reaped(pid) and alive(pid)}
         branches = None
         for item in items:
             kickoff = item.get('kickoff') or {}

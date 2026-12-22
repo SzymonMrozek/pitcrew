@@ -7,6 +7,7 @@ import {
 const token = location.hash.slice(1);
 const drafts = new Map();
 const sessions = new Map();
+const sessionErrors = new Map();
 const sending = new Set();
 const ui = { view: 'inbox', selected: null, snooze: false, dismiss: false };
 let state = null;
@@ -497,9 +498,14 @@ function markdown(text) {
 
 async function loadSession(id) {
   const known = sessions.get(id);
+  const failed = sessionErrors.get(id);
   try {
     const data = await api(`/api/items/${id}/session${known ? `?version=${known.version}` : ''}`);
-    if (data.unchanged) return;
+    sessionErrors.delete(id);
+    if (data.unchanged) {
+      if (failed && ui.selected === id) refreshThread(id);
+      return;
+    }
     sessions.set(id, data);
     if (ui.selected !== id) return;
     // Someone typing keeps their field, but the conversation they're answering still moves on above it.
@@ -509,8 +515,10 @@ async function loadSession(id) {
     } else {
       render();
     }
-  } catch {
-    // The next poll tries again; the task's own panels don't depend on it.
+  } catch (error) {
+    // The next poll tries again. What was read before stays, with why it may be out of date.
+    sessionErrors.set(id, error.message);
+    if (failed !== error.message && ui.selected === id) refreshThread(id);
   }
 }
 
@@ -606,9 +614,12 @@ function conversationSection(item) {
 }
 
 function threadNodes(item, data) {
+  const error = sessionErrors.get(item.id);
+  const notice = error && h('p', { class: 'bad small' }, `Can't read the conversation: ${error}. Trying again every few seconds.`);
+  if (!data && notice) return notice;
   if (!data) return h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Reading the conversation…');
-  if (data.conversation.length === 0) return h('p', { class: 'muted small' }, 'No run has started yet.');
-  return data.conversation.map((turn) => {
+  if (data.conversation.length === 0) return [h('p', { class: 'muted small' }, 'No run has started yet.'), notice];
+  return [data.conversation.map((turn) => {
     const who = turnLabel(turn);
     const prompt = who.who === 'you' && turn.phase === 'message'
       ? h('div', { class: 'bubble you' }, h('div', { class: 'bubble-head' }, icon('you'), h('strong', {}, who.label), h('span', { class: 'muted small' }, `${relative(turn.at)} ago`)),
@@ -620,9 +631,9 @@ function threadNodes(item, data) {
         ? h('details', { class: 'tools' }, h('summary', { class: 'muted small' }, `${entry.calls.length} tool call(s): ${[...new Set(entry.calls.map((call) => call.name))].slice(0, 4).join(', ')}`),
           h('ul', {}, entry.calls.map((call) => h('li', {}, h('code', {}, call.name), ' ', h('span', { class: 'muted' }, call.detail)))))
         : h('div', { class: `bubble ai${entry.kind === 'error' ? ' failed' : ''}` }, h('div', { class: 'bubble-head' }, icon('ai'), h('strong', {}, 'Claude')), markdown(entry.text))),
-      turn.running && h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Claude is working…'),
+      turn.running && !notice && h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Claude is working…'),
       !turn.running && !turn.ended && h('p', { class: 'muted small' }, 'This run stopped without a final answer.'));
-  });
+  }), notice];
 }
 
 function refreshThread(id) {

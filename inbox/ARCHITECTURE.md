@@ -158,6 +158,20 @@ Replace these freely:
   own sessions with file-backed logs. A restarted server checks their PIDs and
   reads the final `result` event from the log; research and extraction left
   half done simply run again, since they only read.
+- **The page updates before the server does.** Assets are read from disk on
+  each load, so after an update a server left running for days answered a new
+  page with "Unknown action", and its conversation never loaded. The server
+  now compares its code with the disk every five seconds and restarts by
+  replacing its own process, so its terminal, port and link stay. It restarts
+  only on code that two checks read the same and that `check` starts on an
+  empty store, takes no new research meanwhile, waits for polls the person
+  asked for, and holds the store and click locks, so no launch is lost
+  between its PID and the item. Research counts as under way until its agent
+  ends, whatever became of its item.
+- **A restarted server is still its agents' parent.** Replacing the process
+  keeps its children, and a finished child nobody waits for looks alive
+  forever. Runs found in the store at a start are waited for by PID, even once
+  their item is stopped or dismissed.
 - **Stopping the server mustn't strand research.** An agent CLI killed with
   its parent's thread keeps running and spending tokens on an answer nobody
   reads. Research runs in its own process group, and the server ends those
