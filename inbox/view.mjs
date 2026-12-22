@@ -83,6 +83,11 @@ export function counts(items) {
   return Object.fromEntries([...VIEWS.map((entry) => [entry.key, items.filter((item) => viewOf(item) === entry.key).length]), ['all', items.length]]);
 }
 
+// The page's own address for a task. The token stays in the fragment, so the link opens without asking for anything.
+export function itemLink(origin, id, token) {
+  return `${origin}/?item=${encodeURIComponent(id)}#${token}`;
+}
+
 export function actions(item) {
   const triaged = item.triage && item.triage.status === 'finished';
   const split = ((item.triage && item.triage.subtasks) || []).length > 1;

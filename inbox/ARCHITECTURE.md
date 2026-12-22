@@ -158,10 +158,12 @@ Replace these freely:
   own sessions with file-backed logs. A restarted server checks their PIDs and
   reads the final `result` event from the log; research and extraction left
   half done simply run again, since they only read.
-- **The page updates before the server does.** Assets are read from disk on
-  each load, so after an update a server left running for days answered a new
-  page with "Unknown action", and its conversation never loaded. The server
-  now compares its code with the disk every five seconds and restarts by
+- **The page updates before the server does.** Assets used to be read from
+  disk on each load, so after an update a server left running for days
+  answered a new page with "Unknown action", its conversation never loaded,
+  and a start asked to implement was planned, since the old server ignored
+  the option. The server now keeps the page's files in memory from its start,
+  compares its code and page with the disk every five seconds and restarts by
   replacing its own process, so its terminal, port and link stay. It restarts
   only on code that two checks read the same and that `check` starts on an
   empty store, takes no new research meanwhile, waits for polls the person

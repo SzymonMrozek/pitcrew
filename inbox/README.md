@@ -99,9 +99,12 @@ It prints a URL on `127.0.0.1`; open it yourself. The port and the token in
 the URL persist in the store, so the link keeps working after a restart. Only
 one server runs per store; a second `serve` prints the running one's URL.
 
-The server restarts itself within seconds of its own code changing, such as
-after a submodule update, so the page and the server never stay on different
-versions. It waits for research under way, and keeps running the old code if
+**Copy link**, at the top of a task, copies an address that opens the page on
+that task. It carries the token, and works only on this computer.
+
+The server restarts itself within seconds of its own code or page changing,
+such as after a submodule update, and serves the page it started with until
+then, so the page and the server are always the same version. It waits for research under way, and keeps running the old code if
 the new code doesn't start.
 
 ```bash

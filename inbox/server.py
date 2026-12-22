@@ -24,13 +24,19 @@ import urllib.request
 import uuid
 
 TOOL = Path(__file__).resolve().parent
+ASSETS = {'/': ('index.html', 'text/html'), '/app.mjs': ('app.mjs', 'text/javascript'),
+          '/view.mjs': ('view.mjs', 'text/javascript'), '/style.css': ('style.css', 'text/css'),
+          '/markdown.mjs': ('markdown.mjs', 'text/javascript'),
+          # Shared with local-review, which vendors both with their licenses.
+          '/vendor/marked.mjs': ('../local-review/vendor/marked.mjs', 'text/javascript'),
+          '/vendor/mermaid.min.js': ('../local-review/vendor/mermaid.min.js', 'text/javascript')}
 
 
 def source_fingerprint():
-    """The server's code as it is on disk, or None while a checkout is replacing it."""
+    """The code of the server and its page as it is on disk, or None while a checkout is replacing it."""
     digest = hashlib.sha256()
     try:
-        for path in (*sorted(TOOL.glob('*.py')), TOOL.parent / 'local-review' / 'connector_gate.py'):
+        for path in (*sorted(TOOL.glob('*.py')), TOOL.parent / 'local-review' / 'connector_gate.py', *(TOOL / name for name, _ in ASSETS.values())):
             digest.update(path.name.encode() + b'\0' + path.read_bytes() + b'\0')
     except OSError:
         return None
@@ -39,6 +45,9 @@ def source_fingerprint():
 
 # Read before the modules below load, so a change that lands while they do still counts as one.
 LOADED = source_fingerprint()
+# The page this server was written with. Read from disk on each load instead, a newer page could send an option this server
+# drops without a word: a start asked to implement was planned that way.
+PAGE = {route: ((TOOL / name).read_bytes(), kind) for route, (name, kind) in ASSETS.items()}
 
 sys.path.insert(0, str(TOOL))
 from kickoff import Kickoff, broker_status, gate, git, open_work  # noqa: E402
@@ -48,12 +57,6 @@ from store import (ACTIVE_KICKOFF, CLOSED, COMMENT_SECTIONS, RESEARCH_SECTIONS, 
 from triage import (EXTRACT_SCHEMA, TRIAGE_SCHEMA, extract_prompt, run_structured, score, source_text, stop_research,  # noqa: E402
                     triage_prompt, triaged_state, validate_triage)
 
-ASSETS = {'/': ('index.html', 'text/html'), '/app.mjs': ('app.mjs', 'text/javascript'),
-          '/view.mjs': ('view.mjs', 'text/javascript'), '/style.css': ('style.css', 'text/css'),
-          '/markdown.mjs': ('markdown.mjs', 'text/javascript'),
-          # Shared with local-review, which vendors both with their licenses.
-          '/vendor/marked.mjs': ('../local-review/vendor/marked.mjs', 'text/javascript'),
-          '/vendor/mermaid.min.js': ('../local-review/vendor/mermaid.min.js', 'text/javascript')}
 DEFAULTS = {
     'name': 'inbox', 'port': 8740, 'target': 'main', 'web': '',
     'triage': {'agent': 'claude', 'cli': '', 'model': '', 'timeout': 900},
@@ -555,12 +558,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return self.send(403, {'error': 'forbidden'})
         path = urllib.parse.urlsplit(self.path).path
-        if path in ASSETS:
-            name, kind = ASSETS[path]
-            try:
-                return self.send(200, (TOOL / name).read_bytes(), kind)
-            except OSError:
-                return self.send(404, {'error': f'{name} is missing from this checkout'})
+        if path in PAGE:
+            return self.send(200, *PAGE[path])
         if path == '/api/health':
             return self.send(200, {'ok': True})
         if not self.authorized():
@@ -649,8 +648,7 @@ def healthy(port):
 
 
 class Updater:
-    """Restarts the server when its own code changes. The page's files are read from disk on every load, so a server left
-    on the code it started with would answer a newer page it doesn't understand."""
+    """Restarts the server when its own code or its page's changes, so an update reaches a server left running for days."""
 
     def __init__(self, inbox, loaded, start_error, restart, fingerprint=source_fingerprint):
         self.inbox, self.loaded, self.start_error = inbox, loaded, start_error
