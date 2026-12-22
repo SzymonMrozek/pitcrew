@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  actions, attachmentSource, calibration, canMessage, diagramSource, gateSummary, highlightRanges, identifier, listed, occurrenceAt, refLink, relative, resumeCommand, safeUrl,
+  actions, attachmentSource, calibration, canMessage, diagramSource, gateSummary, highlightRanges, identifier, itemLink, listed, occurrenceAt, refLink, relative, resumeCommand, safeUrl,
   redrawWaits, scoreParts, shortRef, stages, subtaskRows, turnLabel, viewOf,
 } from '../view.mjs';
 
@@ -30,6 +30,13 @@ test('plan replies and answers live in the page, so the action bar offers the de
   assert.deepEqual(actions({ state: 'covered' }), ['dismiss', 'start', 'build', 'retriage']);
   assert.deepEqual(actions({ state: 'replying' }), ['stop']);
   assert.deepEqual(actions({ state: 'failed', triage: { status: 'failed' } }), ['retriage', 'dismiss']);
+});
+
+test('a copied link opens the page on its task with the token in the fragment', () => {
+  const link = new URL(itemLink('http://127.0.0.1:8741', 'abcdef123456', 'to-ken_1'));
+  assert.equal(link.searchParams.get('item'), 'abcdef123456');
+  assert.equal(link.hash, '#to-ken_1');
+  assert.equal(link.search.includes('to-ken_1'), false);
 });
 
 test('identifiers come from the source', () => {

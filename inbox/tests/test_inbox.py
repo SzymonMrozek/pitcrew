@@ -1336,12 +1336,12 @@ class UpdaterTests(unittest.TestCase):
         with unittest.mock.patch.object(server.Inbox, 'recover', side_effect=ValueError('bad')), self.assertRaises(ValueError):
             server.check_startup(self.inbox.repo, self.inbox.config)
 
-    def test_the_process_replaces_itself_when_its_code_changes_and_keeps_its_link(self):
+    def test_the_process_replaces_itself_when_its_code_or_page_changes_and_keeps_its_link(self):
         root = Path(self.tmp.name)
         tool = root / 'tools' / 'inbox'
         shutil.copytree(server.TOOL, tool, ignore=shutil.ignore_patterns('tests', '__pycache__'))
         shutil.copytree(server.TOOL.parent / 'local-review', tool.parent / 'local-review',
-                        ignore=lambda folder, names: [name for name in names if name != 'connector_gate.py'])
+                        ignore=lambda folder, names: [name for name in names if name not in ('connector_gate.py', 'vendor', 'marked.mjs', 'mermaid.min.js')])
         code = tool / 'server.py'
         code.write_text(code.read_text().replace('UPDATE_INTERVAL = 5\n', 'UPDATE_INTERVAL = 0.2\n'))
         with socket.socket() as free:
@@ -1372,6 +1372,14 @@ class UpdaterTests(unittest.TestCase):
         while not server.healthy(port) and time.time() < deadline:
             time.sleep(0.05)
         self.assertTrue(server.healthy(port))
+        with (tool / 'view.mjs').open('a') as source:
+            source.write('// A later page.\n')
+        self.assertEqual(process.stdout.readline(), 'The inbox code changed; restarting\n')
+        self.assertEqual(process.stdout.readline(), link)
+        while not server.healthy(port) and time.time() < deadline:
+            time.sleep(0.05)
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/view.mjs', timeout=5) as response:
+            self.assertTrue(response.read().endswith(b'// A later page.\n'))
 
 
 class ConfigTests(unittest.TestCase):
@@ -1423,6 +1431,12 @@ class HttpTests(unittest.TestCase):
         except urllib.error.HTTPError as error:
             with error:
                 return error.code, json.loads(error.read() or b'{}')
+
+    def test_the_page_is_the_one_the_server_started_with_whatever_is_on_disk(self):
+        with unittest.mock.patch.object(server, 'TOOL', Path(self.tmp.name)):
+            for route in server.ASSETS:
+                with urllib.request.urlopen(f'http://127.0.0.1:{self.port}{route}', timeout=5) as response:
+                    self.assertEqual(response.read(), server.PAGE[route][0])
 
     def test_api_needs_the_token(self):
         self.assertEqual(self.call('/api/state', token='wrong')[0], 401)

@@ -1,5 +1,5 @@
 import {
-  VIEWS, actions, attachmentSource, calibration, canMessage, commentRecipient, comments, counts, diagramSource, gateSummary, highlightRanges, identifier,
+  VIEWS, actions, attachmentSource, calibration, canMessage, commentRecipient, comments, counts, diagramSource, gateSummary, highlightRanges, identifier, itemLink,
   listed, occurrenceAt, percent, redrawWaits, refLink, shortRef, relative, resumeCommand, safeUrl, scoreBand, scoreParts, scoreValue, signalParts, sourceLabel, stages,
   stateLabel, subtaskRows, turnLabel,
 } from './view.mjs';
@@ -98,8 +98,17 @@ function refChip(ref) {
   return link(href, [h('code', {}, shortRef(ref)), href && icon('external', 'tiny')], { class: 'ref', title: ref });
 }
 
-function copyButton(text, label = 'Copy') {
-  return h('button', { class: 'ghost small', title: text, onclick: () => navigator.clipboard.writeText(text).then(() => toast('Copied')) }, icon('copy'), label);
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Copied');
+  } catch {
+    toast('Nothing was copied: the browser refused access to the clipboard', true);
+  }
+}
+
+function copyButton(text, label = 'Copy', title = text) {
+  return h('button', { class: 'ghost small', title, onclick: () => copyText(text) }, icon('copy'), label);
 }
 
 // Server
@@ -245,7 +254,8 @@ function detail() {
   return [
     h('div', { class: 'detail-top' },
       h('div', { class: 'crumbs' }, statusIcon(item.state), h('span', { class: 'ident' }, identifier(item)), h('span', { class: 'muted' }, stateLabel(item.state)),
-        h('button', { class: 'ghost close push', title: 'Close (esc)', onclick: () => select(null) }, icon('cross'))),
+        h('span', { class: 'push' }, copyButton(itemLink(location.origin, item.id, token), 'Copy link', `Copy a link to ${identifier(item)}`)),
+        h('button', { class: 'ghost close', title: 'Close (esc)', onclick: () => select(null) }, icon('cross'))),
       h('h2', { class: 'detail-title' }, item.title),
       track(item),
       actionBar(item),
