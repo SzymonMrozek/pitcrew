@@ -35,6 +35,23 @@ public struct InboxStore: Sendable, Hashable, Identifiable {
     public static func stores(forRepository root: String) -> [InboxStore] {
         ReviewStore.gitCommonDirectory(of: root).map(stores(inCommonDirectory:)) ?? []
     }
+
+    /// The inboxes among `candidates` worth a tab: those whose server runs, and stopped ones next to a review store.
+    /// Any other stopped inbox is most likely a leftover, such as a demo's, and is found again when its server starts.
+    public static func listed(_ candidates: [InboxStore]) -> [InboxStore] {
+        Set(candidates).filter { $0.exists && ($0.isNextToReviewStore || $0.isServed) }.sorted { $0.path < $1.path }
+    }
+
+    private var commonDirectory: String { URL(fileURLWithPath: path).deletingLastPathComponent().path }
+
+    private var isNextToReviewStore: Bool { !ReviewStore.stores(inCommonDirectory: commonDirectory).isEmpty }
+
+    /// Whether the recorded process is an inbox server of this repository, not another one that got its ID later.
+    private var isServed: Bool {
+        guard let pid = record?["pid"] as? Int, let root = ProcessScanner.inboxRepository(of: pid_t(pid)),
+              let served = ReviewStore.gitCommonDirectory(of: root) else { return false }
+        return URL(fileURLWithPath: served).standardizedFileURL == URL(fileURLWithPath: commonDirectory).standardizedFileURL
+    }
 }
 
 /// A running inbox server, addressed by the URL it printed: `http://127.0.0.1:<port>/#<token>`.

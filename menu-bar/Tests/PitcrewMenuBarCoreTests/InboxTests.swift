@@ -76,6 +76,39 @@ struct InboxTests {
         #expect(stores.first?.server() == nil)
     }
 
+    @Test func listsAStoppedInboxOnlyNextToAReviewStore() throws {
+        let root = NSTemporaryDirectory() + "pmb-inbox-listed-\(getpid())-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        func write(_ record: String, to file: String) throws {
+            let url = URL(fileURLWithPath: root + "/" + file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(record.utf8).write(to: url)
+        }
+        func inbox(_ path: String, pid: pid_t) throws -> InboxStore {
+            try write(#"{"tool": "inbox", "url": "http://127.0.0.1:9/#tok", "pid": \#(pid)}"#, to: path + "/server.json")
+            return InboxStore(path: root + "/" + path)
+        }
+        try FileManager.default.createDirectory(atPath: root + "/demo/.git", withIntermediateDirectories: true)
+        let server = Process(), input = Pipe()
+        server.executableURL = URL(fileURLWithPath: "/bin/sh")
+        server.arguments = ["-c", "read _", "inbox/server.py", "serve"]
+        server.currentDirectoryURL = URL(fileURLWithPath: root + "/demo")
+        server.standardInput = input
+        try server.run()
+        defer { server.terminate() }
+
+        try write("{}", to: "app/.git/review/shared-server.json")
+        let reviewed = try inbox("app/.git/inbox", pid: 999_999)
+        let running = try inbox("demo/.git/inbox", pid: server.processIdentifier)
+        let leftover = try inbox("demo/.git/inbox-old", pid: 999_999)
+        let reusedID = try inbox("other/.git/inbox", pid: getpid())
+        let otherServersID = try inbox("other/.git/inbox-old", pid: server.processIdentifier)
+        let removed = InboxStore(path: root + "/app/.git/removed")
+
+        let listed = InboxStore.listed([leftover, running, removed, reusedID, otherServersID, reviewed, running])
+        #expect(listed == [reviewed, running])
+    }
+
     @MainActor
     @Test func opensTheSelectedInboxWhileItsSummaryFails() async throws {
         let root = NSTemporaryDirectory() + "pmb-inbox-open-\(getpid())-\(UUID().uuidString)"

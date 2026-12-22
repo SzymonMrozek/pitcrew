@@ -33,8 +33,12 @@ public struct ReviewStore: Sendable, Hashable, Codable, Identifiable {
 
     /// Stores under a repository's Git common directory, found from any of its checkouts.
     public static func stores(forRepository root: String) -> [ReviewStore] {
-        guard let common = gitCommonDirectory(of: root),
-              let names = try? FileManager.default.contentsOfDirectory(atPath: common) else { return [] }
+        gitCommonDirectory(of: root).map(stores(inCommonDirectory:)) ?? []
+    }
+
+    /// Review stores under a Git common directory: each child that holds a `shared-server.json`.
+    public static func stores(inCommonDirectory common: String) -> [ReviewStore] {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: common) else { return [] }
         return names.sorted().map { ReviewStore(path: common + "/" + $0) }.filter(\.exists)
     }
 

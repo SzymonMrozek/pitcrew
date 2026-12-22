@@ -93,9 +93,10 @@ open --env RESOURCE_BROKER_SOCKET=/path/to/broker.sock ~/Applications/Pitcrew.ap
 
 Nothing to configure. Every 30 seconds the app looks for running shared review
 servers (`server.py --serve`) and inbox servers (`inbox/server.py serve`) and
-remembers each repository's stores, so a repository whose server stopped stays
-listed, saying so, until its store is removed. An inbox is also found next to
-a review store, in the same Git common directory.
+remembers each repository's stores, so a repository whose review server stopped
+stays listed, saying so, until its store is removed. An inbox is also found next
+to a review store, in the same Git common directory, and stays listed there the
+same way. Any other inbox is listed only while its server runs.
 
 ## Screenshots without opening the menu
 
