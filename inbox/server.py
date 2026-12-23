@@ -63,6 +63,7 @@ DEFAULTS = {
     'triage': {'agent': 'claude', 'cli': '', 'model': '', 'timeout': 900},
     'kickoff': {'auto': False, 'threshold': 0.8, 'branch': 'inbox/{slug}-{short}',
                 'agent': 'claude', 'cli': '', 'max-running': 2, 'max-per-day': 4, 'max-worktrees': 8, 'min-idle-cores': 2.0,
+                'require-connectors': [],
                 'broker': '~/Library/Application Support/pitcrew/resource-broker/resource-broker'},
     'sources': {
         'sentry': {'url': 'https://sentry.io', 'org': '', 'project': '', 'query': 'is:unresolved', 'period': '14d',
@@ -100,6 +101,9 @@ def load_config(repo, path=None):
         if name not in DEFAULTS['sources']:
             raise ValueError(f'Unknown source {name}; inbox knows {", ".join(DEFAULTS["sources"])}')
         config['sources'][name] = merge_config(DEFAULTS['sources'][name], settings, f'sources.{name}')
+    required = config['kickoff']['require-connectors']
+    if not isinstance(required, list) or not all(isinstance(name, str) and name.strip() for name in required):
+        raise ValueError('kickoff.require-connectors needs a list of server names')
     if 'sentry' in config['sources'] and not (config['sources']['sentry']['org'] and config['sources']['sentry']['project']):
         raise ValueError('sources.sentry needs org and project')
     return config
@@ -428,6 +432,8 @@ class Inbox:
             self.store.edit(item_id, remove)
         elif action == 'stop':
             self.kickoff.stop(item_id)
+        elif action == 'connectors':
+            self.kickoff.connectors(item_id, body.get('answer'), body.get('run'))
         elif action == 'answer':
             answers = [{'question': str(a.get('question', ''))[:1000], 'answer': str(a.get('answer', '')).strip()[:4000], 'at': now()}
                        for a in body.get('answers', []) if isinstance(a, dict) and str(a.get('answer', '')).strip()]
@@ -501,9 +507,16 @@ def summary_detail(item, ids=frozenset()):
         return f'{left} subtask' + ('' if left == 1 else 's') + ' to start' if left else 'Every subtask started'
     if state == 'failed':
         return first_line(kickoff.get('error') or triage.get('error')) or 'Failed'
+    if held(item):
+        return 'Waiting for ' + ', '.join(entry['name'] for entry in kickoff['waitingFor'].get('missing', []))
     if state in ('planning', 'implementing', 'replying', 'plan-ready', 'in-review'):
         return kickoff.get('branch') or ''
     return ''
+
+
+def held(item):
+    """A run waiting for its connectors may need a sign-in only the person can do, so it counts as needing them."""
+    return item.get('state') in ACTIVE_KICKOFF and bool((item.get('kickoff') or {}).get('waitingFor'))
 
 
 def summarize(items, settings, repository, sources=None):
@@ -512,10 +525,10 @@ def summarize(items, settings, repository, sources=None):
     ids = frozenset(item['id'] for item in items)
     groups = []
     for key, states in SUMMARY_GROUPS:
-        members = [item for item in items if item.get('state') in states]
+        members = [item for item in items if (key == 'needs-you' if held(item) else item.get('state') in states)]
         # The page's order: by state, then best score (none last), then most recently updated.
         members.sort(key=lambda item: str(item.get('updatedAt') or ''), reverse=True)
-        members.sort(key=lambda item: (order[item['state']], -score_value(item)))
+        members.sort(key=lambda item: (order.get(item['state'], len(order)), -score_value(item)))
         shown = members[:SUMMARY_READY_LIMIT] if key == 'ready' else members
         groups.append({'key': key, 'count': len(members), 'items': [{
             'id': item['id'], 'title': item.get('title') or '', 'state': item['state'], 'source': item.get('source'),

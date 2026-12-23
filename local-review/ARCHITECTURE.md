@@ -315,7 +315,9 @@ Each of these cost real debugging time.
   connected connectors' tools with `apply_flag_settings`, since `--allowedTools`
   and `dontAsk` deny them otherwise and `mcp__*` allows nothing, and only then
   sends the prompt. If the list still never arrives, the prompt goes in anyway:
-  the agent reports what it couldn't reach, as a desktop session would. A merge
+  the agent reports what it couldn't reach, as a desktop session would. The
+  inbox passes `--hold` instead, which keeps the prompt until the person says
+  otherwise; review and merge deliveries have no page to ask on. A merge
   request withdrawn while the gate waits is stopped before a relaunch or the
   prompt, since the wait can last minutes. Run as a script, the gate is the
   agent's parent for the whole run, which the inbox uses to keep one PID. The agent's stdout still goes straight to its log, so

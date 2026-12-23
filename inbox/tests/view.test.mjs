@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  counts,
+  VIEWS,
   actions, attachmentSource, calibration, canMessage, diagramSource, gateSummary, highlightRanges, identifier, itemLink, listed, occurrenceAt, refLink, relative, resumeCommand, safeUrl,
-  redrawWaits, scoreParts, shortRef, stages, subtaskRows, turnLabel, viewOf,
+  redrawWaits, scoreParts, shortRef, stages, subtaskRows, turnLabel, viewOf, waitingFor,
 } from '../view.mjs';
 
 const triaged = (questions = []) => ({ status: 'finished', questions });
@@ -194,4 +196,19 @@ test('a redraw the person asked for never waits, a background one waits while th
     assert.equal(redrawWaits(false, { ...idle, ...held }), true);
   }
   assert.equal(redrawWaits(false, idle), false);
+});
+
+test('a held run says what it waits for only while it is active', () => {
+  const waiting = { missing: [{ name: 'Figma', reason: 'needs you to sign in' }], nextCheck: 1798020000 };
+  const shown = waitingFor({ state: 'planning', kickoff: { waitingFor: waiting } });
+  assert.deepEqual(shown.missing, waiting.missing);
+  assert.equal(shown.checking, false);
+  assert.match(shown.next, /^at /);
+  assert.equal(waitingFor({ state: 'failed', kickoff: { waitingFor: waiting } }), null);
+  assert.equal(waitingFor({ state: 'planning', kickoff: {} }), null);
+  const needsYou = VIEWS.find((view) => view.title === 'Needs you').key;
+  const item = { id: 'a', state: 'planning', kickoff: { waitingFor: waiting } };
+  assert.deepEqual([listed([item], needsYou).length, listed([item], 'active').length, counts([item])[needsYou]], [1, 0, 1]);
+  item.kickoff = {};
+  assert.deepEqual([listed([item], needsYou).length, listed([item], 'active').length], [0, 1]);
 });

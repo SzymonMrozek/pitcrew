@@ -207,6 +207,11 @@ Replace these freely:
   records the gate's PID, which stays the same through relaunches, so a poll
   never reads a killed launch as the run ending. The gate outlives a server
   restart, and stopping the run's process group stops the gate and its agent.
+  With `--hold` the gate never gives up on its own: a list that failed for
+  five minutes once started five runs without Figma, three of them building.
+  It writes what it waits for beside the log and reads the person's answer
+  there, so holding survives a server restart too. The CLI's own connector
+  debug log supplies the reason.
   Kickoff loads the module by path only to read the gate's note from the log,
   so local-review's `server.py` can't shadow this one.
 - **Pages poll while someone types.** The page redraws only when the server's

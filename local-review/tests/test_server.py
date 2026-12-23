@@ -5747,6 +5747,74 @@ class ConnectorGateTests(unittest.TestCase):
         self.assertEqual(connector_gate.last_note(self.log)['connected'], ['claude.ai Figma'])
         self.assertIn('"Done: From a file."', self.log.read_text())
 
+    def held_gate(self, launches, answer=None, required=('Figma',), pauses=(.1,)):
+        """Runs a held gate; `answer` is given once, the first time it says what it waits for."""
+        seen, asked = [], []
+        real = connector_gate.write_whole
+
+        def write(path, text):
+            real(path, text)
+            if str(path).endswith('.waiting'):
+                seen.append(json.loads(text))
+                if answer and not asked:
+                    asked.append(answer)
+                    connector_gate.answer_hold(self.log, answer)
+        env = {**self.env, 'FAKE_CLAUDE_SCENARIO': json.dumps({'launches': launches})}
+        with patch.object(connector_gate, 'HOLD_PAUSES', pauses), patch.object(connector_gate, 'write_whole', side_effect=write):
+            returncode = connector_gate.run_to_end([str(self.cli), '--print'], cwd=str(self.root), env=env, prompt='Fix it.',
+                                                   log_path=self.log, seen_path=self.seen, required=required, hold=True)
+        self.assertEqual(returncode, 0)
+        self.assertIsNone(connector_gate.held(self.log), 'A run that got its prompt waits for nothing')
+        return connector_gate.last_note(self.log), seen
+
+    def test_a_held_run_keeps_its_prompt_until_the_required_server_connects(self):
+        notion, figma = connector('claude.ai Notion', 'connected'), connector('claude.ai Figma', 'connected')
+        report, seen = self.held_gate([[[notion]], [[notion]], [[notion, figma]]])
+        self.assertEqual(seen[0]['missing'], [{'name': 'Figma', 'reason': 'not set up in Claude Code'}])
+        self.assertEqual((report['launches'], report['connected']), (3, ['claude.ai Notion', 'claude.ai Figma']))
+        self.assertNotIn('startedWithout', report)
+        self.assertEqual((self.state / 'prompt.txt').read_text(), 'Fix it.')
+
+    def test_a_server_the_person_added_meets_the_requirement_without_the_connector_list(self):
+        figma = {'name': 'figma', 'status': 'connected', 'scope': 'user'}
+        report, seen = self.held_gate([[[{**figma, 'status': 'pending'}], [figma]]])
+        self.assertEqual(seen, [])
+        self.assertEqual(report['launches'], 1)
+        self.assertEqual(json.loads((self.state / 'settings-0.json').read_text()), {'permissions': {'allow': ['mcp__figma']}})
+
+    def test_a_replacement_launch_starts_without_the_servers_of_the_one_before(self):
+        env = {**self.env, 'FAKE_CLAUDE_SCENARIO': json.dumps({'launches': [[[]]]})}
+        gate = connector_gate.Gate([str(self.cli)], cwd=str(self.root), env=env, log_path=self.log, required=('Figma',), hold=True)
+        gate.servers = [{'name': 'figma', 'status': 'connected', 'scope': 'user'}]
+        self.assertEqual(gate.missing([]), [])
+        process = gate.spawn()
+        self.addCleanup(gate.stop, process)
+        self.assertEqual([entry['name'] for entry in gate.missing([])], ['Figma'])
+
+    def test_start_anyway_sends_the_prompt_and_records_what_was_missing(self):
+        report, seen = self.held_gate([[[connector('claude.ai Figma', 'needs-auth')]]], answer='start', pauses=(30,))
+        self.assertEqual(seen[0]['missing'], [{'name': 'Figma', 'reason': 'needs you to sign in'}])
+        self.assertEqual((report['launches'], report['startedWithout']), (1, seen[0]['missing']))
+
+    def test_retry_checks_again_without_waiting_for_the_next_check(self):
+        figma = connector('claude.ai Figma', 'connected')
+        report, seen = self.held_gate([[[connector('claude.ai Notion', 'connected')]], [[figma]]], answer='retry', pauses=(30,))
+        self.assertEqual([bool(entry.get('checking')) for entry in seen], [False, True])
+        self.assertEqual(report['launches'], 2)
+
+    def test_without_a_required_server_a_held_run_waits_for_the_connector_list(self):
+        self.seen.write_text('{}')
+        report, seen = self.held_gate([[[]], [[]], [[]], [[connector('claude.ai Notion', 'connected')]]], required=())
+        self.assertEqual(seen[0]['missing'][0]['name'], 'claude.ai connectors')
+        self.assertEqual((report['launches'], report['listMissing']), (4, False))
+
+    def test_the_connector_list_failure_is_told_in_the_cli_s_words(self):
+        gate = connector_gate.Gate(['claude'], cwd=str(self.root), env=self.env, log_path=self.log, hold=True)
+        self.assertEqual(gate.command[1:4], ['--debug=claudeai-mcp', '--debug-file', f'{self.log}.connectors'])
+        gate.debug_path.write_text('2026 [DEBUG] [claudeai-mcp] Transient fetch error (ECONNREFUSED), retrying in 500ms (attempt 1/3)\n'
+                                   '2026 [DEBUG] [claudeai-mcp] Fetch failed (ECONNREFUSED) after 3 attempt(s)\n')
+        self.assertEqual(gate.list_failure(), 'the claude.ai connector list did not load: Fetch failed (ECONNREFUSED) after 3 attempt(s)')
+
     def test_tool_rule_matches_the_cli_tool_prefix(self):
         self.assertEqual(connector_gate.tool_rule('claude.ai Claude Docs'), 'mcp__claude_ai_Claude_Docs')
         self.assertEqual(connector_gate.tool_rule('claude.ai Google Drive (2)'), 'mcp__claude_ai_Google_Drive__2_')

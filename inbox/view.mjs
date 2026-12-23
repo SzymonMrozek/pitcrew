@@ -20,7 +20,9 @@ const STATE_LABELS = {
 
 const SOURCE_LABELS = { sentry: 'Sentry', superwhisper: 'Meeting', manual: 'Manual', subtask: 'Subtask' };
 
+// A held run may need a sign-in only the person can do, so it waits with the other items that need them.
 export function viewOf(item) {
+  if (waitingFor(item)) return VIEWS[0].key;
   return (VIEWS.find((entry) => entry.states.includes(item.state)) || VIEWS[0]).key;
 }
 
@@ -305,4 +307,12 @@ export function attachmentSource(entry) {
 // person asked for, by picking a task, a list or an action, goes ahead: waiting would leave their click with no effect.
 export function redrawWaits(asked, { typing, composing, selecting }) {
   return !asked && Boolean(typing || composing || selecting);
+}
+
+// What an active run is held for, or null when it isn't. The next check is a time of day, so an unchanged page stays true.
+export function waitingFor(item) {
+  const waiting = item.kickoff?.waitingFor;
+  if (!waiting || !['planning', 'implementing', 'replying'].includes(item.state)) return null;
+  const next = waiting.nextCheck ? `at ${new Date(waiting.nextCheck * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'soon';
+  return { missing: waiting.missing || [], checking: Boolean(waiting.checking), next };
 }
