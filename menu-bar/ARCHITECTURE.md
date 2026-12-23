@@ -36,12 +36,15 @@ the polling model.
 
 ## Invariants
 
-1. **Read only, except restart.** The app never holds a broker resource or
+1. **Read only, except restarts.** The app never holds a broker resource or
    writes to a store. Opening a page and posting a notification are its only
    actions besides the two restart rows, which run local-review's own
    `--prepare-restart` and `--resume-after-restart` through the launcher the
    server recorded (`restart` in `shared-server.json`), so local-review stays
-   the one place that messages agents and starts its server. They run in a
+   the one place that messages agents and starts its server. Resuming, and
+   opening the app, also run the launcher each stopped inbox's server recorded
+   (`restart` in `server.json`); whether it is stopped is read from the process
+   itself, since after a restart another one can have its PID. They run in a
    login, interactive shell: the launcher is shell text such as
    `mise run review --`, and an app started by launchd lacks the `PATH` that
    finds it.

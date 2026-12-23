@@ -63,7 +63,7 @@ struct MenuContent: View {
                     .disabled(monitor.restartAction != nil || monitor.restartableStores.isEmpty)
                 MenuRow(title: monitor.restartAction == .resume ? "Resuming after restart…" : "Resume after restart",
                         systemImage: "play.circle") { RestartDialogs.resume(monitor) }
-                    .disabled(monitor.restartAction != nil || monitor.restartableStores.isEmpty)
+                    .disabled(monitor.restartAction != nil || !monitor.canResume)
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
@@ -117,7 +117,8 @@ struct MenuContent: View {
                                        state: monitor.reviews[store])
             })
         case let .inbox(store):
-            InboxCard(title: monitor.tabTitle(of: store), state: monitor.inboxes[store])
+            InboxCard(title: monitor.tabTitle(of: store), state: monitor.inboxes[store],
+                      startFailure: monitor.inboxStartFailures[store])
         case let .queue(store):
             QueueCard(title: monitor.stores.count > 1 ? "Merge queue · \(monitor.title(of: store))" : "Merge queue",
                       state: monitor.queues[store])

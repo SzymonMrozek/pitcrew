@@ -35,9 +35,10 @@ enum RestartDialogs {
         }
     }
 
-    private static func report(_ outcomes: [(store: ReviewStore, result: Result<RestartReport, RestartRunner.Failure>)],
-                               action: RestartAction) {
-        guard !outcomes.isEmpty else { return }
+    private static func report(_ result: (reviews: [(store: ReviewStore, result: Result<RestartReport, RestartRunner.Failure>)],
+                                          inboxes: [InboxStart]), action: RestartAction) {
+        let (outcomes, inboxes) = result
+        guard !outcomes.isEmpty || !inboxes.isEmpty else { return }
         var lines: [String] = []
         var failed = false
         for (store, result) in outcomes {
@@ -64,6 +65,16 @@ enum RestartDialogs {
                 }
             }
         }
+        for (store, result) in inboxes {
+            let name = inboxes.count > 1 ? "\(store.repositoryName): " : ""
+            switch result {
+            case let .failure(failure):
+                failed = true
+                lines.append(name + failure.message)
+            case .success:
+                lines.append(name + "The inbox server runs again.")
+            }
+        }
         lines.append(action == .prepare
             ? "\nChoose Prepare for restart again to see which agents have read the notice."
             : "\nChoose Resume after restart again to retry the ones that failed.")
@@ -73,7 +84,7 @@ enum RestartDialogs {
         case (.prepare, false): "Agents asked to pause"
         case (.prepare, true): "Some agents could not be asked to pause"
         case (.resume, false): "Agents asked to continue"
-        case (.resume, true): "Some agents could not be asked to continue"
+        case (.resume, true): "Not everything could be resumed"
         }
         alert.informativeText = lines.joined(separator: "\n")
         show(alert)

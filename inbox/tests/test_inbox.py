@@ -1236,6 +1236,80 @@ class InboxTests(unittest.TestCase):
         self.assertEqual([item['title'] for item in self.inbox.store.items()], ['Add retry to login'])
 
 
+class StartTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = make_repo(Path(self.tmp.name).resolve())
+        self.record = self.repo / '.git' / 'inbox' / 'server.json'
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            self.port = free.getsockname()[1]
+        self.config = self.repo / '.config' / 'inbox.toml'
+        self.config.parent.mkdir()
+        self.config.write_text(f'port = {self.port}\n')
+        self.pids = set()
+
+    def tearDown(self):
+        for pid in self.pids:
+            try:
+                os.kill(pid, 15)
+            except ProcessLookupError:
+                pass
+        self.tmp.cleanup()
+
+    def start(self, *options):
+        result = subprocess.run([sys.executable, str(TOOL / 'server.py'), '--repo', str(self.repo), *options, 'start'],
+                                capture_output=True, text=True, timeout=90)
+        if self.record.exists():
+            self.pids.add(json.loads(self.record.read_text())['pid'])
+        return result
+
+    def test_start_leaves_one_server_running_after_it_returns(self):
+        first = self.start()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        record = json.loads(self.record.read_text())
+        self.assertEqual(first.stdout.strip(), record['url'])
+        self.assertTrue(server.healthy(self.port))
+        self.assertNotIn(record['token'], (self.record.parent / 'server.log').read_text())
+        self.assertEqual(os.getsid(record['pid']), record['pid'])
+        again = self.start()
+        self.assertEqual((again.returncode, again.stdout.strip()), (0, record['url']))
+        self.assertEqual(json.loads(self.record.read_text())['pid'], record['pid'])
+
+    def test_start_waits_for_the_other_server_it_found_to_answer(self):
+        self.record.parent.mkdir()
+        write_json(self.record, {'port': self.port, 'pid': os.getpid(), 'url': 'other'})
+        exited = SimpleNamespace(pid=1, poll=lambda: 0)
+        with unittest.mock.patch.object(server.subprocess, 'Popen', return_value=exited), \
+                unittest.mock.patch.object(server, 'store_path', return_value=self.record.parent), \
+                unittest.mock.patch.object(server, 'healthy', side_effect=[False, False, True]) as healthy:
+            self.assertEqual(server.start(self.repo, {'name': 'inbox'}), 0)
+            self.assertEqual(healthy.call_count, 3)
+            healthy.side_effect = lambda port: False
+            self.assertEqual(server.start(self.repo, {'name': 'inbox'}, timeout=0.3), 1)
+
+    def test_start_says_why_the_server_exited(self):
+        with socket.socket() as taken:
+            taken.bind(('127.0.0.1', self.port))
+            taken.listen()
+            result = self.start()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Address already in use', result.stderr)
+
+    def test_the_record_says_how_to_start_the_server_again_from_the_main_checkout(self):
+        store = SimpleNamespace(root=self.repo / '.git' / 'inbox')
+        self.assertEqual(server.restart_record(store, self.repo, {'launcher': 'make inbox'}), {'cwd': str(self.repo), 'launcher': 'make inbox'})
+        default = server.restart_record(store, self.repo, server.load_config(self.repo))
+        self.assertTrue(default['launcher'].endswith('inbox/server.py start'), default)
+        self.assertIn(f'--config {self.config}', server.restart_record(store, self.repo, {'launcher': ''}, self.config)['launcher'])
+        worktree = Path(self.tmp.name).resolve() / 'worktree'
+        in_worktree = lambda: server.restart_record(store, worktree, {'launcher': ''}, tool=worktree / 'inbox')['launcher']  # noqa: E731
+        self.assertIn(str(worktree / 'inbox/server.py'), in_worktree())
+        (self.repo / 'inbox').mkdir()
+        (self.repo / 'inbox/server.py').touch()
+        self.assertIn(str(self.repo / 'inbox/server.py'), in_worktree())
+
+
 class UpdaterTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

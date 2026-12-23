@@ -53,9 +53,18 @@ two-meter icon in the menu bar, and a card per source behind a switcher.
   [local-review](../local-review#pause-for-a-restart) `--prepare-restart`, and
   lists what each was told and the approvals still merging.
   **Resume after restart** runs `--resume-after-restart`: it starts each
-  repository's review server and asks the paused agents to continue. Both run
+  repository's review server, asks the paused agents to continue and starts
+  every inbox server that stopped. Both run
   the launcher the review server recorded, in your login shell from the
   repository's main checkout, so they work while no server runs.
+
+- **Inbox at launch.** When the app opens, it starts each listed
+  [inbox](../inbox) whose server isn't running, through the launcher that
+  server recorded, so with **Launch at login** on the inbox comes back after a
+  restart by itself. If it can't, the Inbox card says why. An inbox you stop
+  while the app runs stays stopped until the app opens again or you choose
+  **Resume after restart**. An inbox server older than 0.6.0 recorded no
+  launcher; start a newer one once.
 
 Everything refreshes every two seconds while the menu is open. While it is
 closed the icon's meters refresh every five seconds, and the counts and

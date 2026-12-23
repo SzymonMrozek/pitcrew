@@ -26,6 +26,9 @@ public struct InboxStore: Sendable, Hashable, Identifiable {
         return InboxServer(url: url)
     }
 
+    /// How to start the store's server again, as the last one recorded it, whether or not it still runs.
+    public func startLauncher() -> RestartLauncher? { RestartLauncher(record: record) }
+
     /// Inbox stores under a Git common directory: each child whose `server.json` names the inbox.
     public static func stores(inCommonDirectory common: String) -> [InboxStore] {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: common) else { return [] }
@@ -47,7 +50,7 @@ public struct InboxStore: Sendable, Hashable, Identifiable {
     private var isNextToReviewStore: Bool { !ReviewStore.stores(inCommonDirectory: commonDirectory).isEmpty }
 
     /// Whether the recorded process is an inbox server of this repository, not another one that got its ID later.
-    private var isServed: Bool {
+    public var isServed: Bool {
         guard let pid = record?["pid"] as? Int, let root = ProcessScanner.inboxRepository(of: pid_t(pid)),
               let served = ReviewStore.gitCommonDirectory(of: root) else { return false }
         return URL(fileURLWithPath: served).standardizedFileURL == URL(fileURLWithPath: commonDirectory).standardizedFileURL
