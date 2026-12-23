@@ -60,6 +60,13 @@ build step and no dependency to install.
   left to do, a free slot, the daily limit, fewer open worktrees than the limit,
   room on the host (from [resource-broker](../resource-broker)) and no open
   worktree touching the same files. The page lists each check for each item.
+- **Waits for its connectors:** a started session gets its prompt only once
+  your claude.ai connectors have loaded. When one named in
+  `kickoff.require-connectors` is missing, or the whole list is, the item says
+  what it waits for and why, and checks again every few minutes. **Retry now**
+  checks at once; **Start anyway** goes on without them. A server you add with
+  `claude mcp add --scope user` counts as well as the claude.ai connector of
+  that name. Research runs don't wait.
 - **You approve the plan:** a started item gets an agent session in the main
   checkout, on a branch the inbox names. It sets up its own worktree, fixing
   what's in the way like any session would, and only plans. Approve, or reply and get a revised plan. Approval
@@ -157,6 +164,7 @@ See [examples/inbox.toml](examples/inbox.toml).
 | `kickoff.threshold` | `0.8` | Lowest score that may start on its own |
 | `kickoff.branch` | `inbox/{slug}-{short}` | Branch the agent puts its worktree on; `{slug}`, `{id}` and `{short}` (the ID's first 6 characters) are filled in. Keep `{short}` or `{id}`: two items with similar titles would otherwise share a branch |
 | `kickoff.max-running`, `.max-per-day`, `.max-worktrees` | `2`, `4`, `8` | Limits for automatic starts |
+| `kickoff.require-connectors` | `[]` | Servers a started session can't do without, such as `["Figma"]`; with none, it waits only for the connector list |
 | `kickoff.min-idle-cores` | `2.0` | Idle cores resource-broker must report |
 | `kickoff.broker` | the LaunchAgent's client | resource-broker client path |
 

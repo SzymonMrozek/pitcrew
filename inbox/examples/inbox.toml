@@ -23,3 +23,5 @@ branch = "inbox/{slug}-{short}"
 max-running = 2
 max-per-day = 4
 max-worktrees = 8
+# Servers a started session waits for, by connector name.
+require-connectors = []

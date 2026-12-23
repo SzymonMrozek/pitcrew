@@ -345,7 +345,8 @@ class Kickoff:
         # The gate is the agent's parent for the whole run, so the PID recorded here survives its relaunches and a server
         # restart, and stopping the run's process group stops both.
         command = [sys.executable, str(CONNECTOR_GATE), '--log', str(log_path), '--prompt-file', str(prompt_path),
-                   '--seen', str(self.store.root / 'claude-connectors.json'), '--', *session_command(cli, session, resume)]
+                   '--seen', str(self.store.root / 'claude-connectors.json'), '--hold',
+                   *(part for name in self.config.get('require-connectors', []) for part in ('--require', name)), '--', *session_command(cli, session, resume)]
         log_path.write_text('')
         with open(log_path, 'a') as output:
             process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
@@ -457,6 +458,7 @@ class Kickoff:
 
     def stop(self, item_id):
         def change(item):
+            (item.get('kickoff') or {}).pop('waitingFor', None)
             pid = (item.get('kickoff') or {}).get('pid')
             if item.get('state') in ACTIVE_KICKOFF:
                 if alive(pid):
@@ -491,6 +493,41 @@ class Kickoff:
         # A run outlives a restarted server; its PID is all that's left to check.
         return not reaped(item['kickoff'].get('pid')) and alive(item['kickoff'].get('pid'))
 
+    def connectors(self, item_id, answer, run):
+        """The person's answer to the run they saw held, named by its log: check now, or go on without the connectors."""
+        def change(item):
+            kickoff = item.get('kickoff') or {}
+            if item.get('state') not in ACTIVE_KICKOFF or kickoff.get('log') != run or not connector_gate.held(run):
+                raise ValueError("This run isn't waiting for connectors any more")
+            connector_gate.answer_hold(kickoff['log'], answer)
+            if answer == 'start':
+                kickoff.pop('waitingFor', None)
+                log(item, 'started without connectors')
+            else:
+                kickoff['waitingFor'] = {**(kickoff.get('waitingFor') or {}), 'checking': True}
+        self.store.edit(item_id, change)
+
+    def note_hold(self, item):
+        """Keeps the item's copy of what its run waits for, which is what the page shows."""
+        finished = item['kickoff'].get('log')
+        if connector_gate.hold_files(finished)[1].exists():
+            return  # The gate hasn't read the person's answer yet, so what it says it waits for is out of date.
+        waiting = connector_gate.held(finished)
+        if waiting == item['kickoff'].get('waitingFor'):
+            return
+
+        def change(item):
+            kickoff = item['kickoff']
+            if item.get('state') not in ACTIVE_KICKOFF or kickoff.get('log') != finished:
+                return
+            if waiting and waiting.get('missing') != (kickoff.get('waitingFor') or {}).get('missing'):
+                log(item, 'waiting for connectors', '; '.join(f"{entry['name']}: {entry['reason']}" for entry in waiting.get('missing', [])))
+            if waiting:
+                kickoff['waitingFor'] = waiting
+            else:
+                kickoff.pop('waitingFor', None)
+        self.store.edit(item['id'], change)
+
     def inherit(self, items):
         """The runs an earlier server left. After a restart in place they are this process's children, to be waited for even
         when the person stops or dismisses their item."""
@@ -504,6 +541,8 @@ class Kickoff:
             kickoff = item.get('kickoff') or {}
             if item.get('state') in ACTIVE_KICKOFF and kickoff.get('pid') and not self.running(item):
                 self.finish(item)
+            elif item.get('state') in ACTIVE_KICKOFF and kickoff.get('pid'):
+                self.note_hold(item)
             elif item.get('state') in ACTIVE_KICKOFF and not kickoff.get('pid') and self.stale(kickoff):
                 self.fail(item['id'], 'The agent never started; the server may have stopped while starting it')
             elif item.get('state') == 'in-review':
@@ -547,6 +586,7 @@ class Kickoff:
             if item.get('state') not in ACTIVE_KICKOFF or kickoff.get('log') != finished:
                 return
             kickoff.pop('pid', None)
+            kickoff.pop('waitingFor', None)
             if worktree:
                 kickoff['worktree'] = worktree
             if gate.get('unavailable') or gate.get('listMissing'):

@@ -767,6 +767,64 @@ class KickoffTests(unittest.TestCase):
         self.assertFalse(kickoff.alive(int((state / 'launch-0').read_text())))
         self.assertFalse((state / 'prompt').exists())
 
+    def held_run(self):
+        self.kickoff.config['require-connectors'] = ['Figma']
+        state = self.connector_cli([[{'name': 'claude.ai Figma', 'status': 'needs-auth', 'scope': 'claudeai'}]])
+        self.kickoff.claim(self.id)
+        self.kickoff.prepare(self.id)
+        log_path = self.store.get(self.id)['kickoff']['log']
+        self.assertTrue(self.wait_for(kickoff.connector_gate.hold_files(log_path)[0]))
+        self.kickoff.reconcile(self.store.items())
+        return state
+
+    def test_a_run_without_a_required_connector_waits_and_says_why(self):
+        state = self.held_run()
+        item = self.store.get(self.id)
+        process = self.kickoff.processes[self.id]
+        self.kickoff.stop(self.id)
+        process.wait(10)
+        self.assertEqual(item['state'], 'planning')
+        self.assertEqual(item['kickoff']['waitingFor']['missing'], [{'name': 'Figma', 'reason': 'needs you to sign in'}])
+        self.assertIn(('waiting for connectors', 'Figma: needs you to sign in'), [(e['event'], e.get('detail')) for e in item['history']])
+        groups = {group['key']: group for group in server.summarize([item], {}, 'repo')['groups']}
+        self.assertEqual([entry['detail'] for entry in groups['needs-you']['items']], ['Waiting for Figma'])
+        self.assertEqual(groups['working']['count'], 0)
+        self.assertFalse((state / 'prompt').exists())
+
+    def test_start_anyway_runs_the_held_agent(self):
+        state = self.held_run()
+        run = self.store.get(self.id)['kickoff']['log']
+        with self.assertRaisesRegex(ValueError, "isn't waiting"):
+            self.kickoff.connectors(self.id, 'start', 'an-earlier-run.log')
+        self.assertFalse(kickoff.connector_gate.hold_files(run)[1].exists())
+        self.kickoff.connectors(self.id, 'start', run)
+        self.assertTrue(self.wait_for(state / 'prompt'))
+        self.kickoff.processes[self.id].wait(10)
+        self.kickoff.reconcile(self.store.items())
+        self.assertNotIn('waitingFor', self.store.get(self.id)['kickoff'])
+        with self.assertRaisesRegex(ValueError, "isn't waiting"):
+            self.kickoff.connectors(self.id, 'retry', run)
+
+    def test_history_records_each_new_reason_a_run_is_held_for(self):
+        log_path = str(self.store.logs / f'{self.id}-plan-1.log')
+        self.store.edit(self.id, lambda item: item.update(state='planning', kickoff={'log': log_path, 'pid': os.getpid()}))
+        waiting = kickoff.connector_gate.hold_files(log_path)[0]
+        for reason, check in (('list failed', 1), ('list failed', 2), ('needs you to sign in', 3)):
+            waiting.write_text(json.dumps({'missing': [{'name': 'Figma', 'reason': reason}], 'since': 0, 'nextCheck': check}))
+            self.kickoff.reconcile(self.store.items())
+        self.assertEqual([entry['detail'] for entry in self.store.get(self.id)['history'] if entry['event'] == 'waiting for connectors'],
+                         ['Figma: list failed', 'Figma: needs you to sign in'])
+
+    def test_stopping_a_held_run_clears_what_it_waits_for(self):
+        state = self.held_run()
+        process = self.kickoff.processes[self.id]
+        self.kickoff.stop(self.id)
+        process.wait(10)
+        item = self.store.get(self.id)
+        self.assertEqual(item['state'], 'failed')
+        self.assertNotIn('waitingFor', item['kickoff'])
+        self.assertFalse((state / 'prompt').exists())
+
     def test_unavailable_connectors_are_noted_when_the_run_finishes(self):
         state = self.connector_cli([[{'name': 'claude.ai Google Drive', 'status': 'needs-auth', 'scope': 'claudeai'}]])
         self.kickoff.claim(self.id)

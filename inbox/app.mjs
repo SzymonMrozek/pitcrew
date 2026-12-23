@@ -1,7 +1,7 @@
 import {
   VIEWS, actions, attachmentSource, calibration, canMessage, commentRecipient, comments, counts, diagramSource, gateSummary, highlightRanges, identifier, itemLink,
   listed, occurrenceAt, percent, redrawWaits, refLink, shortRef, relative, resumeCommand, safeUrl, scoreBand, scoreParts, scoreValue, signalParts, sourceLabel, stages,
-  stateLabel, subtaskRows, turnLabel,
+  stateLabel, subtaskRows, turnLabel, viewOf, waitingFor,
 } from './view.mjs';
 
 const token = location.hash.slice(1);
@@ -137,7 +137,7 @@ function toast(message, error = false) {
 async function act(id, action, body = {}, done = '') {
   try {
     await api(`/api/items/${id}/${action}`, body);
-    for (const key of [...drafts.keys()]) if (key.startsWith(`${id}:`)) drafts.delete(key);
+    if (action !== 'connectors') for (const key of [...drafts.keys()]) if (key.startsWith(`${id}:`)) drafts.delete(key);
     ui.snooze = ui.dismiss = false;
     toast(done);
     await refresh(true, true);
@@ -230,7 +230,7 @@ function select(id) {
   ui.snooze = ui.dismiss = false;
   if (id && !['new', 'calibration'].includes(id)) {
     const item = state.items.find((entry) => entry.id === id);
-    if (item && ui.view !== 'all' && !VIEWS.find((entry) => entry.key === ui.view).states.includes(item.state)) ui.view = 'all';
+    if (item && ui.view !== 'all' && viewOf(item) !== ui.view) ui.view = 'all';
   }
   history.replaceState(null, '', `${location.pathname}${id ? `?item=${id}` : ''}#${token}`);
   shown.detail = '';
@@ -463,16 +463,30 @@ function questions(item, triage) {
       'Send answers and research again'));
 }
 
+function connectorHold(item) {
+  const waiting = waitingFor(item);
+  if (!waiting) return null;
+  const answer = (value, done) => () => act(item.id, 'connectors', { answer: value, run: item.kickoff.log }, done);
+  return h('section', { class: 'card k-you connector-hold' },
+    h('header', { class: 'card-head' }, h('span', { class: 'card-label' }, 'Waiting for connectors'),
+      h('span', { class: 'card-meta' }, waiting.checking ? 'checking now…' : `next check ${waiting.next}`)),
+    h('div', { class: 'section-body' }, h('p', {}, 'Claude has not read this task yet. It starts by itself once these connect.'),
+    h('ul', {}, waiting.missing.map((entry) => h('li', {}, h('strong', {}, entry.name), ' ', h('span', { class: 'muted' }, entry.reason)))),
+    h('div', { class: 'row' },
+      h('button', { class: 'primary', disabled: waiting.checking, onclick: answer('retry', 'Checking the connectors') }, 'Retry now'),
+      h('button', { onclick: answer('start', 'Starting without them') }, 'Start anyway'))));
+}
+
 function kickoffSections(item) {
   const kickoff = item.kickoff;
   const meta = [icon('ai'), 'claude · ', h('code', {}, kickoff.branch || '')];
   const resume = resumeCommand(item);
   // A start without a plan has no plan section: its error and its summary belong to the result.
   const direct = kickoff.direct && !kickoff.plan;
-  const plan = !direct && section(item, 'plan', {
+  const plan = !direct && !(waitingFor(item) && !kickoff.plan) && section(item, 'plan', {
     kind: 'k-ai', label: kickoff.plan ? 'Agent plan' : 'Planning', meta,
     body: [
-      kickoff.plan ? markdown(kickoff.plan) : ['planning', 'failed'].includes(item.state) && !kickoff.error && h('div', { class: 'working' }, h('span', { class: 'spinner' }), kickoff.phase || 'Planning…'),
+      kickoff.plan ? markdown(kickoff.plan) : ['planning', 'failed'].includes(item.state) && !kickoff.error && !waitingFor(item) && h('div', { class: 'working' }, h('span', { class: 'spinner' }), kickoff.phase || 'Planning…'),
       kickoff.error && h('p', { class: 'bad pre' }, kickoff.error),
       (kickoff.replies || []).length > 0 && h('div', { class: 'block replies' }, h('h4', {}, 'Your replies'),
         kickoff.replies.map((reply) => h('div', { class: 'comment' }, h('div', { class: 'comment-head' }, icon('you'), h('strong', {}, 'You'),
@@ -487,14 +501,14 @@ function kickoffSections(item) {
   const result = (kickoff.summary || item.state === 'implementing' || (direct && kickoff.error)) && section(item, 'result', {
     kind: 'k-ai', label: 'Agent result', meta: [...meta, direct ? ' · started without a plan' : ''],
     body: [
-      kickoff.summary ? markdown(kickoff.summary) : item.state === 'implementing' && h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Building, then running the repository\'s review…'),
+      kickoff.summary ? markdown(kickoff.summary) : item.state === 'implementing' && !waitingFor(item) && h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Building, then running the repository\'s review…'),
       direct && kickoff.error && h('p', { class: 'bad pre' }, kickoff.error),
     ],
   });
   const where = (kickoff.worktree || resume) && h('div', { class: 'facts where' },
     kickoff.worktree && h('span', {}, 'Worktree ', h('code', {}, kickoff.worktree)),
     resume && copyButton(resume, 'Copy resume command'));
-  return [plan, result, where];
+  return [connectorHold(item), plan, result, where];
 }
 
 function markdown(text) {
@@ -641,7 +655,7 @@ function threadNodes(item, data) {
         ? h('details', { class: 'tools' }, h('summary', { class: 'muted small' }, `${entry.calls.length} tool call(s): ${[...new Set(entry.calls.map((call) => call.name))].slice(0, 4).join(', ')}`),
           h('ul', {}, entry.calls.map((call) => h('li', {}, h('code', {}, call.name), ' ', h('span', { class: 'muted' }, call.detail)))))
         : h('div', { class: `bubble ai${entry.kind === 'error' ? ' failed' : ''}` }, h('div', { class: 'bubble-head' }, icon('ai'), h('strong', {}, 'Claude')), markdown(entry.text))),
-      turn.running && !notice && h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Claude is working…'),
+      turn.running && !notice && !waitingFor(item) && h('div', { class: 'working' }, h('span', { class: 'spinner' }), 'Claude is working…'),
       !turn.running && !turn.ended && h('p', { class: 'muted small' }, 'This run stopped without a final answer.'));
   }), notice];
 }
