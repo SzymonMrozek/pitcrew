@@ -11,6 +11,7 @@ import os
 import re
 from pathlib import Path
 import secrets
+import shlex
 import signal
 import subprocess
 import sys
@@ -58,7 +59,7 @@ from triage import (EXTRACT_SCHEMA, TRIAGE_SCHEMA, extract_prompt, run_structure
                     triage_prompt, triaged_state, validate_triage)
 
 DEFAULTS = {
-    'name': 'inbox', 'port': 8740, 'target': 'main', 'web': '',
+    'name': 'inbox', 'port': 8740, 'target': 'main', 'web': '', 'launcher': '',
     'triage': {'agent': 'claude', 'cli': '', 'model': '', 'timeout': 900},
     'kickoff': {'auto': False, 'threshold': 0.8, 'branch': 'inbox/{slug}-{short}',
                 'agent': 'claude', 'cli': '', 'max-running': 2, 'max-per-day': 4, 'max-worktrees': 8, 'min-idle-cores': 2.0,
@@ -71,6 +72,7 @@ DEFAULTS = {
 }
 SOURCE_TYPES = {'sentry': SentrySource, 'superwhisper': SuperwhisperSource}
 KICKOFF_INTERVAL = 15
+START_TIMEOUT = 60
 WORK_CACHE_SECONDS = 60
 MEETING_ATTEMPTS = 3
 MEETING_RETRY_SECONDS = 600
@@ -718,13 +720,55 @@ def restart_in_place():
     os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
 
 
-def serve(repo, config, config_path=None):
+def restart_record(store, repo, config, config_path=None, tool=TOOL):
+    """How to start this server again after a restart of the Mac: from the main checkout, and with the tool's copy there
+    when it has one, since the worktree that started the server may be removed."""
+    common = store.root.parent
+    checkout = common.parent if common.name == '.git' else common
+    script = Path(tool) / 'server.py'
+    if script.is_relative_to(repo) and (checkout / script.relative_to(repo)).is_file():
+        script = checkout / script.relative_to(repo)
+    command = [Path(sys.executable).name, str(script), *(['--config', str(Path(config_path).resolve())] if config_path else []), 'start']
+    return {'cwd': str(checkout), 'launcher': config['launcher'] or shlex.join(command)}
+
+
+def start(repo, config, config_path=None, timeout=START_TIMEOUT):
+    """Runs serve in the background, in its own session so it outlives whatever started it, and waits until it answers."""
+    root = store_path(repo, config['name'])
+    root.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, str(TOOL / 'server.py'), '--repo', str(repo),
+               *(['--config', str(Path(config_path).resolve())] if config_path else []), 'serve', '--background']
+    path = root / 'server.log'
+    with path.open('ab') as output:
+        begin = output.tell()
+        process = subprocess.Popen(command, cwd=repo, stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        code = process.poll()
+        record = read_json(root / 'server.json', {})
+        # A server that finds another one running exits with 0; that one may still be on its way to answering.
+        if (code == 0 or record.get('pid') == process.pid) and record.get('port') and healthy(record['port']):
+            print(record.get('url', ''))
+            return 0
+        if code:
+            with path.open('rb') as log_file:
+                log_file.seek(begin)
+                lines = log_file.read().decode(errors='replace').strip().splitlines()
+            print(f'The inbox server did not start: {lines[-1] if lines else f"exit status {code}"} (see {path})', file=sys.stderr)
+            return 1
+        time.sleep(0.1)
+    print(f'The inbox server has not answered after {timeout} seconds; see {path}', file=sys.stderr)
+    return 1
+
+
+def serve(repo, config, config_path=None, background=False):
     inbox = Inbox(repo, config)
     lock = open(inbox.store.root / 'server.lock', 'w')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        print(f"An inbox server is already running: {server_record(inbox.store).get('url', '')}")
+        # A background server's output is a log, which the token in the URL stays out of.
+        print('An inbox server is already running' + ('' if background else f": {server_record(inbox.store).get('url', '')}"))
         return 0
     record = server_record(inbox.store)
     # The port and token persist, so a link keeps working after a restart.
@@ -734,7 +778,8 @@ def serve(repo, config, config_path=None):
     httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     url = f'http://127.0.0.1:{port}/#{token}'
     write_json(inbox.store.root / 'server.json', {'tool': 'inbox', 'repository': str(repo), 'url': url, 'port': port, 'token': token,
-                                                  'pid': os.getpid(), 'startedAt': now()})
+                                                  'pid': os.getpid(), 'startedAt': now(),
+                                                  'restart': restart_record(inbox.store, inbox.repo, config, config_path)})
     inbox.recover()
 
     def shutdown(number, frame):
@@ -746,7 +791,7 @@ def serve(repo, config, config_path=None):
     updater = Updater(inbox, LOADED, lambda: start_error(repo, config_path), restart_in_place)
     for target in (inbox.scheduler, inbox.triage_worker, updater.run):
         threading.Thread(target=target, daemon=True).start()
-    print(url, flush=True)
+    print(f'Serving on port {port}' if background else url, flush=True)
     httpd.serve_forever()
 
 
@@ -763,7 +808,9 @@ def main(argv=None):
     parser.add_argument('--repo', default='.', help='the repository the inbox works for (default: current directory)')
     parser.add_argument('--config', help='settings file (default: <repo>/.config/inbox.toml)')
     commands = parser.add_subparsers(dest='command', required=True)
-    commands.add_parser('serve', help='run the server and its pollers in the foreground')
+    serving = commands.add_parser('serve', help='run the server and its pollers in the foreground')
+    serving.add_argument('--background', action='store_true', help=argparse.SUPPRESS)
+    commands.add_parser('start', help='run the server in the background, unless one runs already')
     commands.add_parser('check', help='check that this version starts, without touching the store or a running server')
     commands.add_parser('url', help="print the running server's page address")
     add = commands.add_parser('add', help='add a task by hand')
@@ -775,12 +822,14 @@ def main(argv=None):
     repo = Path(args.repo).resolve()
     config = load_config(repo, args.config)
     if args.command == 'serve':
-        return serve(repo, config, args.config)
+        return serve(repo, config, args.config, args.background)
+    if args.command == 'start':
+        return start(repo, config, args.config)
     if args.command == 'check':
         return check_startup(repo, config)
     record = read_json(store_path(repo, config['name']) / 'server.json', {})
     if not record or not healthy(record.get('port')):
-        print('The inbox server is not running; start it with: server.py serve', file=sys.stderr)
+        print('The inbox server is not running; start it with: server.py start', file=sys.stderr)
         return 1
     if args.command == 'url':
         print(record['url'])

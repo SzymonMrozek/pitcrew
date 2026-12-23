@@ -1,6 +1,7 @@
 # <repo>/.config/inbox.toml
 name = "inbox"
 target = "main"
+# launcher = "mise run inbox:start"
 
 [triage]
 agent = "claude"

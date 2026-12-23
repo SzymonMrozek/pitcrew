@@ -8,8 +8,8 @@ public enum RestartAction: String, Sendable, Equatable {
     case resume = "--resume-after-restart"
 }
 
-/// Where and how to run a repository's review launcher. The shared server records it in `shared-server.json`, which
-/// stays readable while no server runs, as after a restart.
+/// Where and how to run a repository's review or inbox launcher. The server records it in `shared-server.json` or
+/// `server.json`, which stays readable while no server runs, as after a restart.
 public struct RestartLauncher: Sendable, Hashable, Decodable {
     public var cwd: String
     public var launcher: String
@@ -19,10 +19,22 @@ public struct RestartLauncher: Sendable, Hashable, Decodable {
         self.launcher = launcher
     }
 
+    /// The `restart` entry of a server's record.
+    init?(record: [String: Any]?) {
+        guard let restart = record?["restart"] as? [String: Any],
+              let cwd = restart["cwd"] as? String, let launcher = restart["launcher"] as? String,
+              !launcher.isEmpty else { return nil }
+        self.init(cwd: cwd, launcher: launcher)
+    }
+
     /// The launcher is shell text such as `mise run review --`, so it runs in the person's login, interactive shell,
-    /// which has the `PATH` their terminal has.
-    public func arguments(_ action: RestartAction, shell: String) -> [String] {
-        [shell, "-lic", "\(launcher) \(action.rawValue)"]
+    /// which has the `PATH` their terminal has. An inbox's launcher starts its server without an action.
+    public func arguments(_ action: RestartAction? = nil, shell: String) -> [String] {
+        [shell, "-lic", command(action)]
+    }
+
+    func command(_ action: RestartAction?) -> String {
+        action.map { "\(launcher) \($0.rawValue)" } ?? launcher
     }
 }
 
@@ -78,11 +90,8 @@ extension ReviewStore {
     /// The launcher the store's shared server recorded last, whether or not it still runs.
     public func restartLauncher() -> RestartLauncher? {
         guard let data = FileManager.default.contents(atPath: path + "/shared-server.json"),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let restart = object["restart"] as? [String: Any],
-              let cwd = restart["cwd"] as? String, let launcher = restart["launcher"] as? String,
-              !launcher.isEmpty else { return nil }
-        return RestartLauncher(cwd: cwd, launcher: launcher)
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return RestartLauncher(record: object)
     }
 }
 
@@ -93,15 +102,34 @@ public enum RestartRunner {
 
     /// Runs the action and decodes its report; gives up after `timeout`, which only a hung shell reaches.
     public static func run(_ action: RestartAction, with launcher: RestartLauncher,
-                           shell: String = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh",
-                           timeout: TimeInterval = 120) async -> Result<RestartReport, Failure> {
+                           shell: String = defaultShell, timeout: TimeInterval = 120) async -> Result<RestartReport, Failure> {
+        await output(of: launcher, action, shell: shell, timeout: timeout).flatMap { text in
+            RestartReport.parse(text).map(Result.success)
+                ?? .failure(failure(launcher.command(action), "it printed no report", text))
+        }
+    }
+
+    /// Starts an inbox server in the background; its launcher succeeds when one runs already.
+    public static func startInbox(with launcher: RestartLauncher, shell: String = defaultShell,
+                                  timeout: TimeInterval = 120) async -> Result<Void, Failure> {
+        await output(of: launcher, nil, shell: shell, timeout: timeout).map { _ in }
+    }
+
+    public static var defaultShell: String { ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh" }
+
+    private static func output(of launcher: RestartLauncher, _ action: RestartAction?, shell: String,
+                               timeout: TimeInterval) async -> Result<String, Failure> {
         await Task.detached(priority: .userInitiated) {
             runBlocking(action, with: launcher, shell: shell, timeout: timeout)
         }.value
     }
 
-    private static func runBlocking(_ action: RestartAction, with launcher: RestartLauncher, shell: String,
-                                    timeout: TimeInterval) -> Result<RestartReport, Failure> {
+    private static func failure(_ command: String, _ reason: String, _ detail: String) -> Failure {
+        Failure(message: "\(command) failed: \(reason). \(String(detail.suffix(600)))")
+    }
+
+    private static func runBlocking(_ action: RestartAction?, with launcher: RestartLauncher, shell: String,
+                                    timeout: TimeInterval) -> Result<String, Failure> {
         let arguments = launcher.arguments(action, shell: shell)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: arguments[0])
@@ -134,12 +162,10 @@ public enum RestartRunner {
         outputPipe.fileHandleForReading.readabilityHandler = nil
         errorPipe.fileHandleForReading.readabilityHandler = nil
         let text = output.text
-        if !timedOut, process.terminationStatus == 0, let report = RestartReport.parse(text) {
-            return .success(report)
-        }
+        if !timedOut, process.terminationStatus == 0 { return .success(text) }
         let detail = [errors.text, text].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } ?? ""
         let reason = timedOut ? "it timed out" : "it exited with \(process.terminationStatus)"
-        return .failure(Failure(message: "\(launcher.launcher) \(action.rawValue) failed: \(reason). \(String(detail.suffix(600)))"))
+        return .failure(failure(launcher.command(action), reason, detail))
     }
 
     private final class Collected: @unchecked Sendable {

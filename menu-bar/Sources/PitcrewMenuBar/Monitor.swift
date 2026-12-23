@@ -13,6 +13,8 @@ struct InboxState: Equatable {
     var held: HeldReading<InboxReading>
     /// The server its store records, kept apart from the reading so the page opens while a summary fails.
     var server: InboxServer?
+    /// Whether the last server recorded how to start it again; one older than inbox 0.6.0 didn't.
+    var canStart: Bool
 
     var reading: InboxReading { held.reading }
     var updated: Date { held.updated }
@@ -52,6 +54,8 @@ struct ReviewsState: Equatable {
     }
 }
 
+typealias InboxStart = (store: InboxStore, result: Result<Void, RestartRunner.Failure>)
+
 @MainActor
 @Observable
 final class Monitor {
@@ -66,11 +70,14 @@ final class Monitor {
     private(set) var notificationsOff = false
     /// The restart action running now; the menu shows it and allows one at a time.
     private(set) var restartAction: RestartAction?
+    /// Why an inbox server the app tried to start didn't, until it runs; its card says so.
+    private(set) var inboxStartFailures: [InboxStore: String] = [:]
     var selection: Tab = .broker
 
     @ObservationIgnored private let client: BrokerClient
     @ObservationIgnored private let notifier: ReviewNotifier?
     @ObservationIgnored private let discovers: Bool
+    @ObservationIgnored private var inboxStarts: Task<[InboxStart], Never>?
     @ObservationIgnored private var polling: [Task<Void, Never>] = []
     @ObservationIgnored private var waits: [UUID: Task<Void, Never>] = [:]
     /// Whether the menu's window is on screen; while it isn't, only the icon and notifications need fresh readings.
@@ -113,6 +120,35 @@ final class Monitor {
             poll(every: \.serversInterval) { await $0.refreshInboxes() },
         ]
         Task { await refreshNotificationSettings() }
+    }
+
+    /// Starts every stopped inbox server whose launcher is known and answers how each start went. The app does this once
+    /// when it opens, which after a restart of the Mac is at login, and on Resume after restart. A server stopped in
+    /// between stays stopped. A call while another runs shares its outcome.
+    @discardableResult
+    func startInboxes(shell: String = RestartRunner.defaultShell) async -> [InboxStart] {
+        if let inboxStarts { return await inboxStarts.value }
+        let starts = Task { await startStoppedInboxes(shell: shell) }
+        inboxStarts = starts
+        defer { inboxStarts = nil }
+        return await starts.value
+    }
+
+    private func startStoppedInboxes(shell: String) async -> [InboxStart] {
+        if discovers { await discover() }
+        let launchers = inboxStores.filter { !$0.isServed }.compactMap { store in store.startLauncher().map { (store, $0) } }
+        var outcomes: [InboxStart] = []
+        for (store, launcher) in launchers {
+            let result = await RestartRunner.startInbox(with: launcher, shell: shell)
+            if case let .failure(failure) = result {
+                inboxStartFailures[store] = failure.message
+            } else {
+                inboxStartFailures[store] = nil
+            }
+            outcomes.append((store, result))
+        }
+        if !outcomes.isEmpty { await refreshInboxes() }
+        return outcomes
     }
 
     /// Reads at once, then again after each wait, which `menuDidChange` cuts short when the menu opens.
@@ -229,16 +265,18 @@ final class Monitor {
         guard !inboxesRefreshing else { return }
         inboxesRefreshing = true
         defer { inboxesRefreshing = false }
-        await withTaskGroup(of: (InboxStore, InboxServer?, InboxReading).self) { group in
+        await withTaskGroup(of: (InboxStore, InboxServer?, Bool, InboxReading).self) { group in
             for store in inboxStores {
-                group.addTask { (store, store.server(), await readInbox(of: store)) }
+                group.addTask { (store, store.server(), store.startLauncher() != nil, await readInbox(of: store)) }
             }
-            for await (store, server, reading) in group where inboxStores.contains(store) {
+            for await (store, server, canStart, reading) in group where inboxStores.contains(store) {
+                if reading.summary != nil, inboxStartFailures[store] != nil { inboxStartFailures[store] = nil }
                 if inboxes[store] == nil {
-                    inboxes[store] = InboxState(held: HeldReading(reading, at: Date()), server: server)
+                    inboxes[store] = InboxState(held: HeldReading(reading, at: Date()), server: server, canStart: canStart)
                 } else {
                     inboxes[store]?.held.apply(reading, at: Date())
                     if inboxes[store]?.server != server { inboxes[store]?.server = server }
+                    if inboxes[store]?.canStart != canStart { inboxes[store]?.canStart = canStart }
                 }
             }
         }
@@ -278,9 +316,13 @@ final class Monitor {
     /// Repositories whose review launcher is known, whether or not their server runs.
     var restartableStores: [ReviewStore] { stores.filter { $0.restartLauncher() != nil } }
 
-    /// Runs the action in every repository whose launcher is known, then reads every source again.
-    func restart(_ action: RestartAction) async -> [(store: ReviewStore, result: Result<RestartReport, RestartRunner.Failure>)] {
-        guard restartAction == nil else { return [] }
+    var canResume: Bool { !restartableStores.isEmpty || inboxStores.contains { $0.startLauncher() != nil } }
+
+    /// Runs the action in every repository whose launcher is known, then reads every source again. Resuming
+    /// also starts the inboxes that stopped.
+    func restart(_ action: RestartAction) async
+        -> (reviews: [(store: ReviewStore, result: Result<RestartReport, RestartRunner.Failure>)], inboxes: [InboxStart]) {
+        guard restartAction == nil else { return ([], []) }
         restartAction = action
         defer { restartAction = nil }
         let launchers = stores.compactMap { store in store.restartLauncher().map { (store, $0) } }
@@ -288,9 +330,10 @@ final class Monitor {
         for (store, launcher) in launchers {
             outcomes.append((store, await RestartRunner.run(action, with: launcher)))
         }
+        let inboxes = action == .resume ? await startInboxes() : []
         lastDiscovery = .distantPast
         await refresh()
-        return outcomes
+        return (outcomes, inboxes)
     }
 
     var brokerStatus: BrokerStatus? {

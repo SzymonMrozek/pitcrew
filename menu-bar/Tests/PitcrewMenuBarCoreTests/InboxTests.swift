@@ -110,6 +110,56 @@ struct InboxTests {
     }
 
     @MainActor
+    @Test func startsStoppedInboxesWithTheLauncherTheirServerRecorded() async throws {
+        let root = NSTemporaryDirectory() + "pmb-inbox-start-\(getpid())-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        func store(_ name: String, launcher: String?) throws -> InboxStore {
+            try FileManager.default.createDirectory(atPath: root + "/" + name, withIntermediateDirectories: true)
+            var record: [String: Any] = ["tool": "inbox", "url": "http://127.0.0.1:9/#tok", "pid": 999_999]
+            if let launcher { record["restart"] = ["cwd": root, "launcher": launcher] }
+            try JSONSerialization.data(withJSONObject: record).write(to: URL(fileURLWithPath: root + "/\(name)/server.json"))
+            return InboxStore(path: root + "/" + name)
+        }
+        let started = try store("a", launcher: "sleep 0.3; echo x >> started")
+        let broken = try store("b", launcher: "echo no config >&2; exit 3")
+        let unknown = try store("c", launcher: nil)
+        let monitor = Monitor(client: BrokerClient(socketPath: root + "/none.sock"), stores: [], inboxStores: [started, broken, unknown])
+        #expect(monitor.canResume)
+
+        async let first = monitor.startInboxes(shell: "/bin/sh")
+        async let second = monitor.startInboxes(shell: "/bin/sh")
+        let (outcomes, shared) = await (first, second)
+
+        #expect(shared.map(\.store) == outcomes.map(\.store))
+        #expect(try String(contentsOfFile: root + "/started", encoding: .utf8) == "x\n")
+        #expect(outcomes.map(\.store) == [started, broken])
+        #expect(monitor.inboxStartFailures.keys.map(\.self) == [broken])
+        #expect(monitor.inboxStartFailures[broken]?.contains("no config") == true)
+        #expect([started, broken, unknown].map { monitor.inboxes[$0]?.canStart } == [true, true, false])
+    }
+
+    @MainActor
+    @Test func leavesARunningInboxAlone() async throws {
+        let root = NSTemporaryDirectory() + "pmb-inbox-running-\(getpid())-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try FileManager.default.createDirectory(atPath: root + "/.git/inbox", withIntermediateDirectories: true)
+        let server = Process()
+        server.executableURL = URL(fileURLWithPath: "/bin/sh")
+        server.arguments = ["-c", "read _", "inbox/server.py", "serve"]
+        server.currentDirectoryURL = URL(fileURLWithPath: root)
+        server.standardInput = Pipe()
+        try server.run()
+        defer { server.terminate() }
+        let record: [String: Any] = ["tool": "inbox", "url": "http://127.0.0.1:9/#tok", "pid": Int(server.processIdentifier),
+                                     "restart": ["cwd": root, "launcher": "touch started"]]
+        try JSONSerialization.data(withJSONObject: record).write(to: URL(fileURLWithPath: root + "/.git/inbox/server.json"))
+        let monitor = Monitor(client: BrokerClient(socketPath: root + "/none.sock"), stores: [],
+                              inboxStores: [InboxStore(path: root + "/.git/inbox")])
+        #expect(await monitor.startInboxes(shell: "/bin/sh").isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: root + "/started"))
+    }
+
+    @MainActor
     @Test func opensTheSelectedInboxWhileItsSummaryFails() async throws {
         let root = NSTemporaryDirectory() + "pmb-inbox-open-\(getpid())-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: root) }

@@ -6,6 +6,7 @@ import SwiftUI
 struct InboxCard: View {
     var title: String
     var state: InboxState?
+    var startFailure: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -47,7 +48,7 @@ struct InboxCard: View {
                 }
             }
         case .serverStopped:
-            Message(symbol: "pause.circle", text: "The inbox server isn't running. Start it again with inbox/server.py serve.")
+            Message(symbol: "pause.circle", text: Self.stoppedText(startFailure: startFailure, canStart: state?.canStart == true))
         case .unsupported:
             Message(symbol: "arrow.up.circle", text: "This inbox server predates the menu bar summary. Restart it from a checkout with the newer inbox.")
         case let .failed(message):
@@ -55,6 +56,12 @@ struct InboxCard: View {
         case nil:
             EmptyView()
         }
+    }
+
+    static func stoppedText(startFailure: String?, canStart: Bool) -> String {
+        if let startFailure { return "The inbox server didn't start. \(startFailure)" }
+        return canStart ? "The inbox server isn't running. Resume after restart starts it."
+            : "The inbox server isn't running. Start it once with inbox/server.py start; after that Pitcrew starts it."
     }
 
     /// The card's sections, in the page's order.

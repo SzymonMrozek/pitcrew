@@ -8,6 +8,7 @@ struct PitcrewMenuBarApp: App {
         NSApplication.shared.setActivationPolicy(.accessory)
         let monitor = Monitor(notifier: ReviewNotifier())
         monitor.start()
+        Task { await monitor.startInboxes() }
         _monitor = State(initialValue: monitor)
     }
 

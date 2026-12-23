@@ -92,15 +92,24 @@ build step and no dependency to install.
 ## Run it
 
 ```bash
-python3 path/to/inbox/server.py --repo path/to/repo serve
+python3 path/to/inbox/server.py --repo path/to/repo start    # in the background
+python3 path/to/inbox/server.py --repo path/to/repo serve    # in this terminal
 ```
 
-It prints a URL on `127.0.0.1`; open it yourself. The port and the token in
+Both print a URL on `127.0.0.1`; open it yourself. A background server writes
+its output to `server.log` in the store; `kill` the `pid` in the store's
+`server.json` to stop it. The port and the token in
 the URL persist in the store, so the link keeps working after a restart. Only
 one server runs per store; a second `serve` prints the running one's URL.
 
 **Copy link**, at the top of a task, copies an address that opens the page on
 that task. It carries the token, and works only on this computer.
+
+After a restart of the Mac, the [menu bar app](../menu-bar) starts the inbox
+again when it opens, so turn on its **Launch at login**. It runs the `launcher`
+from the repository's main checkout, as the last server recorded it (`restart`
+in `server.json`). An inbox that has never
+run, or whose repository has no [local-review](../local-review) store, isn't started.
 
 The server restarts itself within seconds of its own code or page changing,
 such as after a submodule update, and serves the page it started with until
@@ -134,6 +143,7 @@ See [examples/inbox.toml](examples/inbox.toml).
 | `port` | `8740` | First port; later runs reuse the saved one |
 | `target` | `main` | Branch whose history research reads and worktrees diff against |
 | `web` | from `origin` | Repository web address for file and commit links; GitHub and GitLab layouts |
+| `launcher` | `python3 <path>/server.py start` | Shell command that starts the server in the background from the main checkout, for the menu bar app |
 | `triage.agent` | `claude` | `claude` or `codex` |
 | `triage.model`, `triage.cli` | | Optional model and CLI path |
 | `triage.timeout` | `900` | Seconds per research run |
