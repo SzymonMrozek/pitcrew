@@ -16,6 +16,11 @@ interval = 600
 [sources.superwhisper]
 since-days = 7
 
+[sources.gitlab]
+project = "acme/api-contracts"
+labels = ["Backend ready"]
+skip-labels = ["Needs backend update"]
+
 [kickoff]
 auto = false
 threshold = 0.8

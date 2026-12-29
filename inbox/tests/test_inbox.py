@@ -167,6 +167,142 @@ class SentryTests(unittest.TestCase):
                 self.assertEqual(sources.sentry_token(), 'from-file')
 
 
+class GitLabTests(unittest.TestCase):
+    """The person is `me`; `backend` publishes contracts."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / 'store')
+        self.issue = {'project_id': 9, 'iid': 58, 'title': 'Low balance card', 'state': 'opened', 'labels': ['BE Ready'], 'updated_at': '01',
+                      'web_url': 'https://gitlab.com/a/b/-/work_items/58', 'author': {'username': 'me'},
+                      'description': '![Card](/uploads/abc/card.png){width=370}\nmessage A {}'}
+        self.notes, self.labels, self.paths = [], [self.label('add', 'BE Ready', '01')], []
+        self.source = sources.GitLabSource({'project': 'a/b', 'labels': ['BE Ready'], 'skip-labels': ['Needs BE update'], 'limit': 50}, api=self.api)
+        self.identifier = item_id('gitlab:https://gitlab.com:9:58')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def api(self, path):
+        self.paths.append(path)
+        return ({'username': 'me'} if path == 'user' else self.notes[::-1] if '/notes?' in path
+                else self.labels if '/resource_label_events?' in path
+                else [self.issue] if 'iids' in path or 'BE Ready' in self.issue['labels'] else [])
+
+    @staticmethod
+    def label(action, name, at, by='backend'):
+        return {'action': action, 'label': {'name': name}, 'created_at': at, 'user': {'username': by}}
+
+    def note(self, body, at, by='backend', system=False):
+        self.notes.append({'body': body, 'created_at': at, 'author': {'username': by}, 'system': system})
+        self.issue['updated_at'] = at
+
+    def poll(self):
+        self.source.poll(self.store)
+        return self.store.get(self.identifier)
+
+    def put(self, state, **extra):
+        self.store.edit(self.identifier, lambda item: item.update(state=state, **extra))
+
+    def test_a_published_work_item_becomes_an_item_with_its_contract_and_comments(self):
+        self.note('Live on staging', '02')
+        self.note('Thanks', '03', by='me')
+        item = self.poll()
+        self.assertEqual((item['state'], item['title'], item['signal']['iid']), ('new', 'Low balance card', 58))
+        self.assertEqual(item['signal']['description'], '![Card](https://gitlab.com/-/project/9/uploads/abc/card.png)\nmessage A {}')
+        self.assertEqual([(c['by'], c['mine']) for c in item['signal']['comments']], [('backend', False), ('me', True)])
+        self.assertEqual(item['signal']['news'], {'at': '02', 'text': 'backend commented'})
+        self.assertIn('projects/a%2Fb/issues?labels=BE+Ready', self.paths[0])
+        text = triage.source_text(item)
+        for part in ('a/b#58', 'message A {}', 'Live on staging', 'me (the person running the inbox), 03'):
+            self.assertIn(part, text)
+
+    def test_an_unchanged_work_item_costs_one_request_and_writes_nothing(self):
+        self.poll()
+        self.paths.clear()
+        revision = self.store.revision
+        self.poll()
+        self.assertEqual((len(self.paths), self.store.revision), (1, revision))
+
+    def test_news_from_someone_else_sends_a_closed_or_waiting_item_back_to_research(self):
+        self.poll()
+        for at, state in enumerate(('done', 'dismissed', 'ready', 'covered', 'needs-you', 'elsewhere', 'triaging'), 2):
+            self.put(state, decision={'kind': state})
+            self.note('Contract update', f'0{at}')
+            item = self.poll()
+            self.assertEqual(item['state'], 'new', state)
+            self.assertNotIn('decision', item)
+            self.assertEqual(item['history'][-1]['detail'], 'backend commented')
+
+    def test_the_persons_own_changes_are_not_news(self):
+        self.poll()
+        self.put('dismissed')
+        self.note('Looks good', '02', by='me')
+        self.note('changed the description', '03', by='me', system=True)
+        self.note('mentioned in issue #59', '04', system=True)
+        self.assertEqual(self.poll()['state'], 'dismissed')
+
+    def test_news_never_interrupts_work_under_way(self):
+        self.poll()
+        for at, state in enumerate(('planning', 'plan-ready', 'implementing', 'in-review', 'split', 'snoozed'), 2):
+            self.put(state)
+            self.note('changed the description', f'0{at}', system=True)
+            item = self.poll()
+            self.assertEqual((item['state'], item['history'][-1]['event']), (state, 'news from GitLab'))
+
+    def test_an_item_waiting_on_the_backend_is_left_alone_until_the_label_goes(self):
+        self.issue['labels'].append('Needs BE update')
+        self.assertIsNone(self.poll())
+        self.issue['labels'].remove('Needs BE update')
+        self.labels.append(self.label('remove', 'Needs BE update', '02'))
+        self.assertEqual(self.poll()['signal']['news']['text'], 'backend removed Needs BE update')
+
+    def test_a_withdrawn_work_item_cannot_start_until_it_is_published_again(self):
+        for withdraw, publish in ((lambda labels: labels.append('Needs BE update'), lambda labels: labels.remove('Needs BE update')),
+                                  (lambda labels: labels.remove('BE Ready'), lambda labels: labels.append('BE Ready'))):
+            self.poll()
+            self.put('ready')
+            withdraw(self.issue['labels'])
+            self.issue['updated_at'] += '1'
+            item = self.poll()
+            self.assertEqual((item['state'], item['decision']['previous']), ('snoozed', 'ready'))
+            self.assertGreater(item['decision']['until'], time.time() + 86400 * 365)
+            publish(self.issue['labels'])
+            self.issue['updated_at'] += '1'
+            item = self.poll()
+            self.assertEqual(item['state'], 'new')
+            self.assertNotIn('decision', item)
+
+    def test_withdrawing_a_work_item_leaves_a_session_working_on_it(self):
+        self.poll()
+        self.put('plan-ready', kickoff={'branch': 'x'})
+        self.issue.update(labels=['BE Ready', 'Needs BE update'], updated_at='02')
+        self.assertEqual(self.poll()['state'], 'plan-ready')
+
+    def test_a_work_item_closed_in_gitlab_is_done_unless_a_session_works_on_it(self):
+        self.poll()
+        self.put('ready')
+        self.issue.update(state='closed', updated_at='02')
+        self.assertEqual(self.poll()['state'], 'done')
+        self.issue.update(state='opened', updated_at='03')
+        self.assertEqual(self.poll()['state'], 'new')
+        self.put('in-review', kickoff={'branch': 'x'})
+        self.issue.update(state='closed', updated_at='04')
+        self.assertEqual(self.poll()['state'], 'in-review')
+
+    def test_a_work_item_closed_before_the_inbox_saw_it_is_ignored(self):
+        self.issue['state'] = 'closed'
+        self.assertIsNone(self.poll())
+
+    def test_glab_makes_the_request_and_its_error_is_reported(self):
+        script = Path(self.tmp.name) / 'glab'
+        script.write_text('#!/bin/sh\n[ "$4" = user ] && echo "{\\"host\\": \\"$3\\"}" || { echo "401 Unauthorized" >&2; exit 1; }\n')
+        script.chmod(0o755)
+        source = sources.GitLabSource({'url': 'https://git.example', 'project': 'a/b', 'labels': ['x'], 'cli': str(script)})
+        self.assertEqual(source.api('user'), {'host': 'git.example'})
+        with self.assertRaisesRegex(ValueError, '401 Unauthorized'):
+            source.poll(self.store)
+
+
 class SuperwhisperTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1529,6 +1665,11 @@ class ConfigTests(unittest.TestCase):
     def test_sentry_needs_org_and_project(self):
         with self.assertRaisesRegex(ValueError, 'org and project'):
             server.load_config('.', self.write('[sources.sentry]\norg = "a"\n'))
+
+    def test_gitlab_needs_a_project_and_the_labels_that_mark_an_item_published(self):
+        for text, error in (('labels = ["x"]', 'needs project'), ('project = "a/b"', 'needs labels'), ('project = "a/b"\nlabels = "x"', 'list of label')):
+            with self.assertRaisesRegex(ValueError, error):
+                server.load_config('.', self.write(f'[sources.gitlab]\n{text}\n'))
 
     def test_defaults_fill_in(self):
         config = server.load_config('.', self.write('[sources.superwhisper]\nsince-days = 3\n[kickoff]\nthreshold = 0.7\n'))

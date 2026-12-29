@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   counts,
   VIEWS,
-  actions, attachmentSource, calibration, canMessage, diagramSource, gateSummary, highlightRanges, identifier, itemLink, listed, occurrenceAt, refLink, relative, resumeCommand, safeUrl,
+  actions, attachmentSource, calibration, canMessage, diagramSource, gateSummary, highlightRanges, identifier, itemLink, listed, pageQuery, pageState, occurrenceAt, refLink, relative, resumeCommand, safeUrl,
   redrawWaits, scoreParts, shortRef, stages, subtaskRows, turnLabel, viewOf, waitingFor,
 } from '../view.mjs';
 
@@ -172,6 +172,18 @@ test('an answer stays on the step the item waited on', () => {
   assert.equal(current({ state: 'replying', kickoff: { waiting: 'failed', plan: 'x' } }), 'Build');
   assert.equal(stages({ state: 'failed', kickoff: { direct: true } }).find((stage) => stage.status === 'failed').title, 'Build');
   assert.deepEqual(stages({ state: 'in-review', kickoff: { direct: true } }).map((stage) => stage.status), ['done', 'done', 'skipped', 'done', 'waiting', 'todo']);
+});
+
+test('the address says which task is open and whether it has the page to itself', () => {
+  assert.equal(itemLink('http://127.0.0.1:8740', 'a1', 'tok', true), 'http://127.0.0.1:8740/?item=a1&full=1#tok');
+  assert.deepEqual(pageState(pageQuery('a1', true)), { selected: 'a1', full: true });
+  assert.deepEqual(pageState(pageQuery('a1')), { selected: 'a1', full: false });
+  assert.deepEqual(pageState(pageQuery(null, true)), { selected: null, full: false });
+  for (const panel of ['new', 'calibration']) assert.equal(pageState(`?item=${panel}&full=1`).full, false, panel);
+});
+
+test('a work item goes by its GitLab number', () => {
+  assert.equal(identifier({ id: 'abcdef', source: 'gitlab', signal: { iid: 58 } }), 'GL-58');
 });
 
 test('each run in the conversation says who sent it', () => {

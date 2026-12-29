@@ -1,7 +1,8 @@
 # inbox
 
 One local page for the work that arrives without you asking: crashes from
-Sentry and action items from meetings you record with Superwhisper. Each item
+Sentry, action items from meetings you record with Superwhisper and GitLab work
+items another team has published its side of. Each item
 gets researched by a coding agent, which says how likely it is to be
 worth doing, why, what already covers it and what it would need to know from
 you. Items with no open questions can start on their own: the inbox opens an
@@ -13,11 +14,20 @@ It's a Python standard-library server and plain browser JavaScript. There's no
 build step and no dependency to install.
 
 - **Sources:** Sentry issues (new, regressed or busy ones, from the query you
-  set) and Superwhisper meeting recordings. Dictation is ignored. You can also
-  add a task by hand.
+  set), Superwhisper meeting recordings, and GitLab work items with a label you
+  name, such as a backend contract marked ready. Dictation is ignored. You can
+  also add a task by hand.
 - **One item per signal:** the same Sentry issue updates its item instead of
   adding another. A dismissed crash comes back only if Sentry marks it
-  regressed or its events double.
+  regressed or its events double. A GitLab work item goes back to research when
+  someone else comments on it, edits its description or adds the label; while a
+  session works on it, the news only shows in its history. Closing it in GitLab
+  moves a waiting item to Done, and withdrawing its label holds it back until
+  it's published again.
+- **A full page for one task:** the expand button at the top of a task, or `f`,
+  gives it the whole window, with its score and history beside it. ⌘-click
+  opens it in a tab of its own, and Copy link there copies the full page's
+  address. `esc` or the browser's Back returns to the list.
 - **Full access, like your own sessions:** every agent the inbox starts runs
   with permission checks bypassed (Claude Code's
   `--dangerously-skip-permissions`, Codex's
@@ -94,6 +104,7 @@ build step and no dependency to install.
 - Claude Code (`claude`) for kickoff; Claude Code or Codex for research
 - `sentry-cli login` or `SENTRY_AUTH_TOKEN`, for the Sentry source
 - Superwhisper with meeting recording, for the meeting source
+- [`glab`](https://gitlab.com/gitlab-org/cli), signed in, for the GitLab source
 - Optional: [resource-broker](../resource-broker), for the host check
 
 ## Run it
@@ -160,6 +171,10 @@ See [examples/inbox.toml](examples/inbox.toml).
 | `sources.sentry.interval` | `600` | Seconds between polls |
 | `sources.superwhisper.recordings` | `~/Documents/superwhisper/recordings` | Where Superwhisper saves recordings |
 | `sources.superwhisper.since-days` | `7` | How far back the first poll reads; later polls read only new meetings |
+| `sources.gitlab.project`, `.labels` | | Required for the GitLab source: the project's path, and the labels an item must all have |
+| `sources.gitlab.skip-labels` | `[]` | An item with any of these waits on the other side, so it isn't added, and one already here is held under Closed as Snoozed, until the label goes |
+| `sources.gitlab.url`, `.cli` | `https://gitlab.com`, `glab` on `PATH` | GitLab instance and CLI path |
+| `sources.gitlab.limit`, `.interval` | `50`, `600` | Most recently updated items read per poll (at most 100), and seconds between polls |
 | `kickoff.auto` | `false` | First value of the page's automatic start switch |
 | `kickoff.threshold` | `0.8` | Lowest score that may start on its own |
 | `kickoff.branch` | `inbox/{slug}-{short}` | Branch the agent puts its worktree on; `{slug}`, `{id}` and `{short}` (the ID's first 6 characters) are filled in. Keep `{short}` or `{id}`: two items with similar titles would otherwise share a branch |

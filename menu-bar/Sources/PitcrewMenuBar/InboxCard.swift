@@ -127,6 +127,7 @@ struct InboxCard: View {
         switch name {
         case "sentry": "Sentry"
         case "superwhisper": "Meeting notes"
+        case "gitlab": "GitLab"
         default: name
         }
     }
