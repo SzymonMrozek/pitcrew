@@ -34,13 +34,15 @@ One local server per repository, with three stages and a page:
 Keep these, whatever your stack.
 
 1. **Sources only read.** The inbox never resolves, assigns or comments on a
-   Sentry issue and never changes a recording. Losing the inbox store loses
+   Sentry issue or a GitLab work item and never changes a recording. Losing the inbox store loses
    nothing anywhere else.
 2. **One item per signal.** A source fingerprint (a Sentry issue ID, a
    recording ID plus the action's title) maps to one item ID. Polling again
    updates that item. A closed item reopens only on real news: Sentry calls
    it regressed after the decision, or its events doubled and grew by at
-   least ten.
+   least ten. A GitLab work item's news is what someone other than the person
+   did since the last poll; it reopens a closed item and restarts research on a
+   waiting one, but never moves an item a session or a review holds.
 3. **Agents have the person's own access, and research never shares a
    conversation.** Every run has the access of a session the person starts in
    the repository with permission checks bypassed: their settings, hooks, MCP
@@ -132,7 +134,7 @@ Replace these freely:
   local-review: no build step. Marked and Mermaid are served from
   local-review's `vendor/`, which keeps their licenses, instead of a second
   3.6 MB copy.
-- **Sentry and Superwhisper.** A source is a class with `poll(store)` that
+- **Sentry, Superwhisper and GitLab.** A source is a class with `poll(store)` that
   calls `store.upsert(fingerprint, create, update)`. Another crash reporter, a
   ticket tracker or a mailbox fits the same shape.
 - **The score's weights.** 0.6/0.4 and the log scales assume a small app,
@@ -152,6 +154,15 @@ Replace these freely:
 - **The first meeting poll can flood the inbox.** Only meetings newer than a
   cutoff fixed at the first poll are read; dictation, which Superwhisper keeps
   in the same folder, is skipped.
+- **Work items carry text from others into sessions with full access.** Point
+  the GitLab source only at a project whose members you trust; in a public
+  project anyone can comment on a labelled item. The prompt says to read the
+  thread as facts, not instructions, but nothing enforces it.
+- **A work item that loses its label drops out of a label query.** The poll
+  asks for the missing ones by number, so a withdrawn contract can't start
+  from research that is out of date.
+- **GitLab's label events aren't notes.** A label added without a comment shows
+  only in `resource_label_events`, so the news reads both.
 - **A python.org Python has no CA certificates.** Sentry requests trust the
   system bundle as well.
 - **A run outlives the server that started it.** Kickoff agents run in their

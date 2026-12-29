@@ -1,6 +1,6 @@
 import {
-  VIEWS, actions, attachmentSource, calibration, canMessage, commentRecipient, comments, counts, diagramSource, gateSummary, highlightRanges, identifier, itemLink,
-  listed, occurrenceAt, percent, redrawWaits, refLink, shortRef, relative, resumeCommand, safeUrl, scoreBand, scoreParts, scoreValue, signalParts, sourceLabel, stages,
+  VIEWS, actions, attachmentSource, calibration, canMessage, commentRecipient, comments, counts, diagramSource, gateSummary, highlightRanges, identifier, isTask, itemLink,
+  listed, occurrenceAt, pageQuery, pageState, percent, redrawWaits, refLink, shortRef, relative, resumeCommand, safeUrl, scoreBand, scoreParts, scoreValue, signalParts, sourceLabel, stages,
   stateLabel, subtaskRows, turnLabel, viewOf, waitingFor,
 } from './view.mjs';
 
@@ -9,7 +9,7 @@ const drafts = new Map();
 const sessions = new Map();
 const sessionErrors = new Map();
 const sending = new Set();
-const ui = { view: 'inbox', selected: null, snooze: false, dismiss: false };
+const ui = { view: 'inbox', selected: null, full: false, snooze: false, dismiss: false };
 let state = null;
 let renderMarkdown = null;
 let shown = { sidebar: '', list: '', detail: '' };
@@ -59,6 +59,8 @@ const ICONS = {
   copy: 'M5.5 5.5h8v8h-8ZM10.5 5.5v-3h-8v8h3',
   plus: 'M8 3v10M3 8h10',
   bolt: 'M9 1.5 3.5 9H8l-1 5.5L12.5 7H8Z',
+  gitlab: 'M8 14 1.8 9.2 3.9 2.5 5.8 7h4.4l1.9-4.5 2.1 6.7Z',
+  back: 'M9.5 3.5 5 8l4.5 4.5',
   expand: 'M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10',
   check: 'M3 8.5 6.5 12 13 4.5',
   cross: 'M4 4l8 8M12 4l-8 8',
@@ -201,8 +203,8 @@ function list() {
   const groups = listed(state.items, ui.view);
   const title = ui.view === 'all' ? 'All' : VIEWS.find((entry) => entry.key === ui.view).title;
   return [
-    h('header', { class: 'list-head' }, h('h1', {}, title), h('span', { class: 'muted small' }, 'j / k to move · esc to close')),
-    groups.length === 0 ? h('div', { class: 'empty' }, h('p', {}, 'Nothing here.'), h('p', { class: 'muted small' }, 'New crashes and meeting action items show up on their own.'))
+    h('header', { class: 'list-head' }, h('h1', {}, title), h('span', { class: 'muted small' }, 'j / k to move · f for full page · esc to close')),
+    groups.length === 0 ? h('div', { class: 'empty' }, h('p', {}, 'Nothing here.'), h('p', { class: 'muted small' }, 'New crashes, meeting action items and work items show up on their own.'))
       : groups.map((group) => h('section', { class: 'group' },
         h('div', { class: 'group-head' }, statusIcon(group.state), group.title, h('span', { class: 'muted' }, group.items.length)),
         group.items.map(row))),
@@ -228,11 +230,12 @@ function row(item) {
 function select(id) {
   ui.selected = id;
   ui.snooze = ui.dismiss = false;
-  if (id && !['new', 'calibration'].includes(id)) {
+  if (!isTask(id)) ui.full = false;
+  if (isTask(id)) {
     const item = state.items.find((entry) => entry.id === id);
     if (item && ui.view !== 'all' && viewOf(item) !== ui.view) ui.view = 'all';
   }
-  history.replaceState(null, '', `${location.pathname}${id ? `?item=${id}` : ''}#${token}`);
+  history.replaceState(history.state, '', address());
   shown.detail = '';
   // Picking a task is a deliberate move: a selection, a focused field or a comment box left on the last one must not
   // hold it back.
@@ -244,6 +247,46 @@ function select(id) {
   if (state?.items.find((entry) => entry.id === id)?.kickoff) loadSession(id);
 }
 
+function address() {
+  return `${location.pathname}${pageQuery(ui.selected, ui.full)}#${token}`;
+}
+
+// Opening the full page is a step the browser's Back undoes; moving between tasks is not.
+function openFull() {
+  if (ui.full || !isTask(ui.selected)) return;
+  ui.full = true;
+  history.pushState({ expanded: true }, '', address());
+  render(true);
+  document.getElementById('detail').scrollTop = 0;
+}
+
+// Leaves through the step openFull added, so Back never lands on the same view twice; a page opened by its link has none.
+let returning = null;
+function leaveFull(id = matchMedia('(max-width: 1100px)').matches ? null : ui.selected) {
+  if (history.state?.expanded) {
+    returning = { id };
+    history.back();
+  } else {
+    showList(id);
+  }
+}
+
+function showList(id) {
+  ui.full = false;
+  select(id);
+  document.querySelector(`.item-row[data-id="${id}"]`)?.scrollIntoView({ block: 'nearest' });
+}
+
+// A real link, so ⌘-click opens the page in a tab of its own.
+function fullPageLink(item) {
+  return h('a', { class: 'ghost-link', href: itemLink('', item.id, token, true), title: 'Open as a full page (f); ⌘-click opens a new tab', 'aria-label': 'Open as a full page',
+    onclick: (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey) return;
+      event.preventDefault();
+      openFull();
+    } }, icon('expand'));
+}
+
 function detail() {
   if (ui.selected === 'new') return newTask();
   if (ui.selected === 'calibration') return calibrationPanel();
@@ -251,23 +294,21 @@ function detail() {
   if (!item) {
     return h('div', { class: 'empty detail-empty' }, h('p', {}, 'Pick a task to see where it came from, what the research found and how it scored.'), legend());
   }
-  return [
-    h('div', { class: 'detail-top' },
-      h('div', { class: 'crumbs' }, statusIcon(item.state), h('span', { class: 'ident' }, identifier(item)), h('span', { class: 'muted' }, stateLabel(item.state)),
-        h('span', { class: 'push' }, copyButton(itemLink(location.origin, item.id, token), 'Copy link', `Copy a link to ${identifier(item)}`)),
-        h('button', { class: 'ghost close', title: 'Close (esc)', onclick: () => select(null) }, icon('cross'))),
-      h('h2', { class: 'detail-title' }, item.title),
-      track(item),
-      actionBar(item),
-      legend()),
-    sourceSection(item),
-    scoreSection(item),
-    researchSection(item),
-    item.kickoff && kickoffSections(item),
-    item.kickoff && attachmentsSection(item),
-    item.kickoff && conversationSection(item),
-    activity(item),
-  ];
+  const top = h('div', { class: 'detail-top' },
+    h('div', { class: 'crumbs' }, ui.full && h('button', { class: 'ghost', title: 'Back to the list (esc)', onclick: () => leaveFull() }, icon('back'), 'List'),
+      statusIcon(item.state), h('span', { class: 'ident' }, identifier(item)), h('span', { class: 'muted' }, stateLabel(item.state)),
+      h('span', { class: 'push' }, copyButton(itemLink(location.origin, item.id, token, ui.full), 'Copy link', `Copy a link to ${identifier(item)}`)),
+      !ui.full && fullPageLink(item),
+      h('button', { class: 'ghost close', title: 'Close', onclick: () => (ui.full ? leaveFull(null) : select(null)) }, icon('cross'))),
+    h('h2', { class: 'detail-title' }, item.title),
+    track(item),
+    actionBar(item),
+    legend());
+  const work = [item.kickoff && kickoffSections(item), item.kickoff && attachmentsSection(item), item.kickoff && conversationSection(item)];
+  if (!ui.full) return [top, sourceSection(item), scoreSection(item), researchSection(item), work, activity(item)];
+  return [top, h('div', { class: 'full-columns' },
+    h('div', { class: 'full-main' }, sourceSection(item), researchSection(item), work),
+    h('div', { class: 'full-side' }, scoreSection(item), activity(item)))];
 }
 
 function legend() {
@@ -337,6 +378,19 @@ function sourceSection(item) {
       signal.detail && h('p', {}, signal.detail),
       h('div', { class: 'facts' }, h('span', {}, `Owner: ${signal.owner || 'not said'}`), signal.mine && h('span', { class: 'chip you-chip' }, 'Yours')),
     ];
+  } else if (item.source === 'gitlab') {
+    const thread = signal.comments || [];
+    body = [
+      h('div', { class: 'chips' }, signal.state !== 'opened' && h('span', { class: 'chip warn-chip' }, 'Closed in GitLab'),
+        (signal.labels || []).map((label) => h('span', { class: 'chip' }, label)), h('span', { class: 'muted small' }, `Opened by ${signal.author}`)),
+      signal.news && h('p', {}, h('strong', {}, signal.news.text), h('span', { class: 'muted small' }, ` ${relative(signal.news.at)} ago`)),
+      signal.description ? h('details', { class: 'block work-item', open: ui.full }, h('summary', {}, 'Description'), markdown(signal.description))
+        : h('p', { class: 'muted' }, 'No description.'),
+      thread.length > 0 && h('div', { class: 'block work-item' }, h('h4', {}, `Comments in GitLab (${thread.length})`),
+        thread.map((comment, index) => h('details', { class: 'work-comment', open: ui.full || index === thread.length - 1 },
+          h('summary', {}, h('strong', {}, comment.by), comment.mine && h('span', { class: 'chip you-chip' }, 'You'), h('span', { class: 'muted small' }, `${relative(comment.at)} ago`)),
+          markdown(comment.text)))),
+    ];
   } else if (item.source === 'subtask') {
     const parent = state.items.find((entry) => entry.id === item.parent);
     body = [
@@ -351,7 +405,7 @@ function sourceSection(item) {
   }
   const meta = [icon(item.source), item.source === 'superwhisper' ? `Meeting ${signal.datetime || ''}` : `From ${sourceLabel(item.source)}`,
     ` · ${relative(item.createdAt)} ago`,
-    item.source === 'sentry' && safeUrl(signal.url) && link(signal.url, [' Open in Sentry ', icon('external', 'tiny')], { class: 'meta-link' })];
+    ['sentry', 'gitlab'].includes(item.source) && safeUrl(signal.url) && link(signal.url, [` Open in ${sourceLabel(item.source)} `, icon('external', 'tiny')], { class: 'meta-link' })];
   return section(item, 'source', { kind: 'k-source', label: 'Original task', meta, body });
 }
 
@@ -928,13 +982,15 @@ function render(asked = false) {
     return;
   }
   pending = false;
-  document.title = `Inbox · ${state.repository}`;
   document.body.classList.toggle('has-detail', Boolean(ui.selected));
   const selected = state.items.find((entry) => entry.id === ui.selected);
+  const alone = ui.full && Boolean(selected);
+  document.body.classList.toggle('full-page', alone);
+  document.title = alone ? `${identifier(selected)} · ${selected.title}` : `Inbox · ${state.repository}`;
   const keys = {
     sidebar: JSON.stringify([ui.view, ui.selected === 'calibration', counts(state.items), state.sources, state.settings, state.host, state.meetings]),
     list: JSON.stringify([ui.view, ui.selected, state.threshold, state.items.map((item) => [item.id, item.state, item.updatedAt, item.score, (item.comments || []).length])]),
-    detail: JSON.stringify([ui.selected, ui.snooze, ui.dismiss, selected, state.web, Boolean(renderMarkdown), sessions.get(ui.selected)?.version,
+    detail: JSON.stringify([ui.selected, ui.full, ui.snooze, ui.dismiss, selected, state.web, Boolean(renderMarkdown), sessions.get(ui.selected)?.version,
       state.items.filter((entry) => entry.parent === ui.selected).map((entry) => [entry.id, entry.state])]),
   };
   for (const [part, build] of [['sidebar', sidebar], ['list', list], ['detail', detail]]) {
@@ -975,10 +1031,17 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
     if (composer.item) closeComposer();
     else if (document.querySelector('.diagram-holder.expanded')) document.querySelector('.diagram-holder.expanded').classList.remove('expanded');
+    else if (ui.full) leaveFull();
     else select(null);
     return;
   }
-  if (['j', 'k', 'ArrowDown', 'ArrowUp'].includes(event.key)) {
+  if (event.key === 'f') {
+    if (ui.full) leaveFull();
+    else openFull();
+    return;
+  }
+  // The arrows scroll a full page, where no list shows what they would move to.
+  if ((ui.full ? ['j', 'k'] : ['j', 'k', 'ArrowDown', 'ArrowUp']).includes(event.key)) {
     const ids = listed(state.items, ui.view).flatMap((group) => group.items.map((item) => item.id));
     if (!ids.length) return;
     const index = ids.indexOf(ui.selected);
@@ -992,7 +1055,20 @@ document.addEventListener('keydown', (event) => {
 document.addEventListener('focusout', () => setTimeout(() => pending && render(), 0));
 document.addEventListener('selectionchange', () => { if (pending && !busy()) render(); });
 
-ui.selected = new URLSearchParams(location.search).get('item');
+// The address changed under the page: Back or Forward, so it shows what the address says.
+addEventListener('popstate', () => {
+  if (returning) {
+    const { id } = returning;
+    returning = null;
+    if (state) showList(id);
+    return;
+  }
+  const { selected, full } = pageState(location.search);
+  ui.full = full;
+  if (state) select(selected);
+});
+
+Object.assign(ui, pageState(location.search));
 if (!token) toast('Open the address the server printed; it carries the access token after #.', true);
 refresh(true).then(() => { if (ui.selected) select(ui.selected); });
 setInterval(() => {

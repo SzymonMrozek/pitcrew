@@ -18,7 +18,7 @@ const STATE_LABELS = {
   replying: 'Claude is answering',  'in-review': 'In review', done: 'Done', dismissed: 'Dismissed', snoozed: 'Snoozed', failed: 'Failed',
 };
 
-const SOURCE_LABELS = { sentry: 'Sentry', superwhisper: 'Meeting', manual: 'Manual', subtask: 'Subtask' };
+const SOURCE_LABELS = { sentry: 'Sentry', superwhisper: 'Meeting', manual: 'Manual', subtask: 'Subtask', gitlab: 'GitLab' };
 
 // A held run may need a sign-in only the person can do, so it waits with the other items that need them.
 export function viewOf(item) {
@@ -37,6 +37,7 @@ export function sourceLabel(source) {
 export function identifier(item) {
   const short = String(item.id || '').slice(0, 4).toUpperCase();
   if (item.source === 'sentry' && item.signal && item.signal.shortId) return item.signal.shortId;
+  if (item.source === 'gitlab' && item.signal && item.signal.iid) return `GL-${item.signal.iid}`;
   return `${{ superwhisper: 'MTG', subtask: 'SUB' }[item.source] || 'TSK'}-${short}`;
 }
 
@@ -86,8 +87,23 @@ export function counts(items) {
 }
 
 // The page's own address for a task. The token stays in the fragment, so the link opens without asking for anything.
-export function itemLink(origin, id, token) {
-  return `${origin}/?item=${encodeURIComponent(id)}#${token}`;
+export function itemLink(origin, id, token, full = false) {
+  return `${origin}/${pageQuery(id, full)}#${token}`;
+}
+
+// What the address says is open: a task beside the list, or on a page of its own.
+export function pageQuery(id, full = false) {
+  return id ? `?item=${encodeURIComponent(id)}${full && isTask(id) ? '&full=1' : ''}` : '';
+}
+
+export function pageState(search) {
+  const query = new URLSearchParams(search);
+  const selected = query.get('item');
+  return { selected, full: query.get('full') === '1' && isTask(selected) };
+}
+
+export function isTask(id) {
+  return Boolean(id) && !['new', 'calibration'].includes(id);
 }
 
 export function actions(item) {

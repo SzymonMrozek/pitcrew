@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""inbox: pulls crashes and meeting action items into one local page, researches each with a read-only agent, and starts
+"""inbox: pulls crashes, meeting action items and GitLab work items into one local page, researches each with a read-only agent, and starts
 the clear ones as planned work in their own worktree. Python standard library only."""
 import argparse
 import copy
@@ -52,7 +52,7 @@ PAGE = {route: ((TOOL / name).read_bytes(), kind) for route, (name, kind) in ASS
 
 sys.path.insert(0, str(TOOL))
 from kickoff import Kickoff, broker_status, gate, git, open_work  # noqa: E402
-from sources import SentrySource, SuperwhisperSource, manual_item  # noqa: E402
+from sources import GitLabSource, SentrySource, SuperwhisperSource, manual_item  # noqa: E402
 from store import (ACTIVE_KICKOFF, CLOSED, COMMENT_SECTIONS, RESEARCH_SECTIONS, Store, item_id as store_id, log, now, parse_time, read_json,  # noqa: E402
                    release_comments, take_comments, write_json)  # noqa: E402
 from triage import (EXTRACT_SCHEMA, TRIAGE_SCHEMA, extract_prompt, run_structured, score, source_text, stop_research,  # noqa: E402
@@ -69,9 +69,10 @@ DEFAULTS = {
         'sentry': {'url': 'https://sentry.io', 'org': '', 'project': '', 'query': 'is:unresolved', 'period': '14d',
                    'limit': 25, 'min-events': 1, 'interval': 600},
         'superwhisper': {'recordings': '~/Documents/superwhisper/recordings', 'since-days': 7, 'interval': 120},
+        'gitlab': {'url': 'https://gitlab.com', 'project': '', 'labels': [], 'skip-labels': [], 'limit': 50, 'cli': '', 'interval': 600},
     },
 }
-SOURCE_TYPES = {'sentry': SentrySource, 'superwhisper': SuperwhisperSource}
+SOURCE_TYPES = {'sentry': SentrySource, 'superwhisper': SuperwhisperSource, 'gitlab': GitLabSource}
 KICKOFF_INTERVAL = 15
 START_TIMEOUT = 60
 WORK_CACHE_SECONDS = 60
@@ -106,6 +107,15 @@ def load_config(repo, path=None):
         raise ValueError('kickoff.require-connectors needs a list of server names')
     if 'sentry' in config['sources'] and not (config['sources']['sentry']['org'] and config['sources']['sentry']['project']):
         raise ValueError('sources.sentry needs org and project')
+    gitlab = config['sources'].get('gitlab')
+    if gitlab:
+        if not gitlab['project']:
+            raise ValueError('sources.gitlab needs project')
+        for key in ('labels', 'skip-labels'):
+            if not isinstance(gitlab[key], list) or not all(isinstance(name, str) and name.strip() for name in gitlab[key]):
+                raise ValueError(f'sources.gitlab.{key} needs a list of label names')
+        if not gitlab['labels']:
+            raise ValueError('sources.gitlab needs labels: the ones that mark an item as published')
     return config
 
 
