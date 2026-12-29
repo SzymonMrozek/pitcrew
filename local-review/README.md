@@ -59,7 +59,8 @@ automatically. Every worktree of a repository shares one server, on port 8732
 at first. Its port and token persist in the Git common directory, so links stay
 valid across restarts and reboots once you launch the tool again.
 
-`--base <branch>` reviews against a local branch other than `main`. Run
+`--base <branch>` reviews against a local branch other than `main`, and
+`--repo <path>` a worktree other than the current directory. Run
 `--help` for every command.
 
 Most projects wrap the launcher, for example as a `mise` task, a Makefile
@@ -119,7 +120,8 @@ trigger actions you didn't take. The tool doesn't open browsers either.
   layout, such as `ReferenceImages_64`.
 
   ![The Snapshots feed for the same mock app: the order history screen before and after a Reorder button was added, with changed pixels highlighted in the third column.](images/snapshots.png)
- Click an image to inspect it. Missing Git LFS
+
+  Click an image to inspect it. Missing Git LFS
   objects are reported; the tool never downloads them.
 - **Stats.** The **Stats** tab totals changed files and added, removed and net
   lines for the selected scope, with a breakdown by kind (code, views, tests,
@@ -151,7 +153,8 @@ trigger actions you didn't take. The tool doesn't open browsers either.
   remote images aren't loaded.
 - **Tool feedback** is an inbox for the review tool itself, separate from code
   comments. `review --feedback` lists open entries, `review --feedback 15` the
-  latest 15, and `review --implement-feedback <id>` marks one shipped.
+  latest 15, and `review --implement-feedback <id>` marks one shipped and
+  `review --reopen-feedback <id>` returns it to the inbox.
 - **Comment mode.** ⇧⌘C or Ctrl+Shift+C, or **Comment on the page** in Tool
   feedback, turns the cursor into a comment bubble. Click any part of the page,
   dialogs included, and write a note; nothing you click runs. The note goes to
@@ -629,7 +632,8 @@ did stays in the worktree.
 that need attention, and the last 20 merges.
 
 ![The standalone merge queue page: one approval validating and merging, one waiting second, and recently merged branches below.](images/queue.png)
- `review --queue` prints it as JSON
+
+`review --queue` prints it as JSON
 without starting a server. `review --queue-page` prints the URL of a standalone
 page.
 
@@ -998,7 +1002,7 @@ The tool reads `.config/local-review.toml` from the repository root.
 | `[[priority]]` | Ecto migrations | `pattern` and `label` for paths that never score below 95; setting any replaces the default |
 | `[[modules]]` | none | JavaScript regexes with `name`, `group` and `target` named groups |
 | `[simulator]` | `.worktree-simulator/simulator.env` | Metadata file and the keys holding the UDID and name |
-| `[merge]` | `wt merge {target} --no-commit --no-rebase` | `command`, extra agent `instructions`, `pickup-timeout`, `[[merge.checks]]` (`paths`, `command`) and `[merge.batch]` (`max`, `command`, `env`) |
+| `[merge]` | `wt merge {target} --no-commit --no-rebase` | `command`, extra agent `instructions`, `pickup-timeout`, `[[merge.prepare]]` and `[[merge.checks]]` (each `paths`, `command`) and `[merge.batch]` (`max`, `command`, `env`) |
 | `[discard]` | none | Extra `instructions` for the agent asked to discard its branch |
 | `[demos]` | dark, live status bar, no paths | `paths` whose changes should come with a demo recording, the recording `appearance`, `status-bar` and `text-size`, the `verify` command run before each recording and the app `log` predicate |
 | `[run]` | none | `destinations` and `command` for **Run…** |

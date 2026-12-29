@@ -28,6 +28,40 @@ untracked Swift files are included; deleted files are ignored. Custom findings
 are filtered to changed lines, including multiline spans. Standard SwiftLint
 checks complete changed files. `--all` checks all tracked Swift files.
 
+## Rules
+
+These are the IDs that diagnostics print and `disabledRules` takes. An exception
+is a comment such as `// lint:allow-custom-color: reason`.
+
+| Rule | What it asks for | Exception |
+| --- | --- | --- |
+| `design_system_color` | Color tokens as defined, without system colors, literals or opacity tweaks | `lint:allow-custom-color`, or `lint:allow-custom-color-file` for a whole file |
+| `design_system_radius` | Radius tokens for corner radii | `lint:allow-custom-radius` |
+| `design_system_sheet` | The design system's sheet presentation and components | `lint:allow-custom-sheet` |
+| `design_system_spacing` | Spacing tokens for padding, stack spacing and insets | `lint:allow-custom-spacing` |
+| `design_system_typography` | Design-system text and typography styles for fonts, tracking and line spacing | `lint:allow-custom-typography` |
+| `interactor_coordinator_ownership` | A strong, nonoptional `let` coordinator in an interactor | |
+| `manual_test_double` | Spyable or Stubable instead of a handwritten double | `lint:allow-manual-double`, or a `Spyable cannot` or `Stubable cannot` note above |
+| `nested_call_arguments` | Outer call arguments on new lines when one contains a multiline call | |
+| `no_comments` | Names and types instead of comments | `lint:allow-comment` |
+| `no_coordinator_in_view_model` | Navigation through the interactor, with no coordinator stored in a view model | |
+| `no_current_locale` | `CurrentLocaleProvider` instead of the system locale | |
+| `no_direct_injected` | `@Dependency` instead of `@Injected` | |
+| `no_direct_injected_import` | `import DependencyInjection` instead of `import Injected` | |
+| `no_eager_dependency` | Default lazy `@Dependency` resolution, not `resolve: .eager` | |
+| `no_sf_symbols` | Exported design assets instead of SF Symbols | |
+| `on_appear_task` | `.task` or `.task(id:)` for async work the view owns | `lint:allow-on-appear-task` |
+| `redundant_main_actor` | No explicit `@MainActor` where isolation already defaults to it | `lint:allow-main-actor` |
+| `shared_currency_format` | Money formatted with CurrencyFormatting | `lint:allow-currency-format` |
+| `shared_number_format` | Plain numbers formatted with NumberFormatting | `lint:allow-number-format` |
+| `shared_percentage_format` | Percentages formatted with PercentageFormatting | `lint:allow-percentage-format` |
+| `single_use_dependency` | A local `@Dependency var` when only one function reads it | `lint:allow-member-dependency` |
+| `test_context_setup` | A `TestContext` for setting up the subject under test | `lint:ignore-test-context`, or `lint:ignore-test-context-file` for a whole file |
+| `unscoped_observation_tracking` | An owner-held `ObservationLifetime` that releases observation registrations | `lint:allow-unscoped-observation` |
+| `unstable_foreach_identity` | Stable element IDs in `ForEach`, not collection indices | |
+| `unused_bindable` | `@Bindable` only when the view reads a `$model` binding | |
+| `view_helper_in_foreach` | A focused `View` for each `ForEach` row, not a helper method | `lint:allow-view-helper-row` |
+
 ## Repository conventions
 
 The rules assume `Modules/<category>/<module>/` source layout, `Generated/`
@@ -51,7 +85,7 @@ always exercises the bundled neutral fixtures.
 
 The configuration controls design-system names and module exemptions, the custom
 color factory name, and generated paths excluded from nested-call formatting.
-Three optional fields fit the rules to other repositories:
+Four optional fields fit the rules to other repositories:
 
 - `sourceRoot` treats a subdirectory as the repository root, for Swift code in a
   monorepo such as `ios/`. Only files under it are checked; rules, exemptions and
@@ -64,6 +98,7 @@ Three optional fields fit the rules to other repositories:
 - `allowedCommentPrefixes` lists comment prefixes `no_comments` accepts, such as
   a tracked `shortcut:` marker. Like a `lint:` exception, such a note may wrap
   onto the comment lines directly below it.
+
 [examples/lint-swift-diff.sh](examples/lint-swift-diff.sh) and
 [examples/mise.toml](examples/mise.toml) show consumer integration.
 

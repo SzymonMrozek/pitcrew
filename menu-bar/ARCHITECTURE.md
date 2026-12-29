@@ -11,7 +11,7 @@ something already feels slow.
 ## The shape of the solution
 
 A SwiftUI `MenuBarExtra` in window style, with no Dock icon (`LSUIElement`),
-polling two local sources every two seconds while the menu is open, and every
+polling three local sources every two seconds while the menu is open, and every
 five (broker) and fifteen (review and inbox servers) seconds while it is closed:
 
 - **resource-broker**: the app sends `status` over the broker's Unix socket

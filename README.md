@@ -16,7 +16,7 @@ self-contained and optional.
 | Tool | Problem it solves |
 | --- | --- |
 | [session-broker](session-broker) | Every simulator needs its own login, and rotating refresh tokens revoke each other. One local service shares the session and device ID across all simulators. |
-| [local-review](local-review) | Agents write changes faster than you can review and merge them. A local review page ranks the diff and tracks each agent turn. Approving hands the merge back to the agent that wrote the change, through one merge queue. |
+| [local-review](local-review) | Agents write changes faster than you can review and merge them. A local review page ranks the diff and tracks each agent turn, after a second agent has reviewed it and with demo recordings of the running app. It also works from your phone. Approving hands the merge back to the agent that wrote the change, through one merge queue. |
 | [repository-lint](repository-lint) | Custom Swift rules need syntax-aware checks, changed-line filtering and a cached runner outside the app dependency graph. |
 | [build-distro](build-distro) | Ad hoc build distribution services cost money or keep your builds on their servers. A small self-hosted server takes IPAs from CI in resumable parallel parts and gives testers a live install page. |
 | [resource-broker](resource-broker) | One global build lock makes every agent wait for every other agent's build, even while the Mac sits half idle. A native LaunchAgent admits as many builds as the cores, memory and thermal state allow, and releases a crashed holder the moment it exits. |
@@ -56,7 +56,7 @@ behavior, then summarize what you changed and why.
 | --- | --- |
 | `README.md` | What the tool does and how to run it. |
 | `ARCHITECTURE.md` | Why it works this way: the decisions, the invariants that matter, what's incidental, and the pitfalls I hit. Read this one before building your own. |
-| `examples/` | Integration code you can run or copy. |
+| `examples/` | Integration code you can run or copy. design-canvas has none yet. |
 | tests | The behavior, written down. Port them along with the idea. |
 
 [AGENTS.md](AGENTS.md) tells coding agents how to read this repository.
@@ -70,8 +70,13 @@ tag. Issues and pull requests are welcome, but there's no support promise.
 ## Requirements
 
 - Docker (Docker Desktop or Colima) for the session broker and build-distro
-- Python 3.11+ and Git for local-review, plus [Worktrunk](https://github.com/max-sixty/worktrunk) to merge
-- macOS with Xcode for the iOS examples and worktree-simulator
+- Python 3.11+ and Git for local-review and inbox
+- [Worktrunk](https://github.com/max-sixty/worktrunk), or another merge command you configure, for merging with local-review
+- Codex, Claude Code or Antigravity for local-review's agent handoffs; Claude Code for the sessions inbox starts
+- macOS with Xcode for the iOS examples, worktree-simulator and design-canvas
+- macOS 13+ with a Swift 6 toolchain for repository-lint and resource-broker, and macOS 14+ for menu-bar
+
+Each tool's README has the details, including optional tools and accounts.
 
 ## Repository hygiene
 

@@ -30,8 +30,8 @@ Status: early prototype. What works today:
   zoom around the pointer (scrolling up zooms in, as in Figma), ⇧1 to fit, vector-sharp
   at any zoom. A theme menu shows screens in light, dark, or both side by side, and a
   screen height menu cuts them at the device's screen or draws them as tall as their
-  content. Comments: press C, a pin follows the pointer, tap anywhere, and the pin sticks
-  to the node under it as layout changes; Escape leaves the comment tool.
+  content; the editor remembers both choices. Comments: press C, a pin follows the
+  pointer, tap anywhere, and the pin sticks to the node under it as layout changes; Escape leaves the comment tool.
 - Pages, as in Figma: a file's items sit on pages (say, app flows and components),
   listed in the layers panel, above its scrolling layer tree, and the toolbar, added with + and renamed by double click.
   A last Tokens page draws every token group as a card, built from the tokens and never
@@ -209,6 +209,8 @@ viewport as its `device`:
 Values are `string`, `number`, `bool`, `color` (`#RRGGBB[AA]`) or `token`. Tokens hold a
 value per mode (`light`, `dark`, ...): a hex color, an Apple semantic color such as
 `label` or `systemBlue`, a number, a Dynamic Type text style, or an alias to another token.
+A text style can name a system font design, `serif`, `rounded` or `monospaced`:
+`{"textStyle": "body", "design": "serif"}` draws as `.font(.system(.body, design: .serif))`.
 
 Every change is an `Edit`: `insert`, `delete`, `set`, `move`, `override`, `token` or `batch`.
 `CanvasDocument.apply` returns the inverse, which is what undo replays and what a sync
