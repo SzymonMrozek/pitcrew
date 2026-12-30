@@ -2865,6 +2865,107 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('UnicodeDecodeError', m.merge_queue(store)['push']['log'])
         m.schedule_push(store)
 
+    def target_check(self, *outcomes):
+        """Configure a target check that answers each commit with its (exit status, text) and notes what it was asked."""
+        answers = Path(self.temp.name + '-answers.json')
+        self.addCleanup(answers.unlink, True)
+        script = ('import json, sys\nfrom pathlib import Path\npath = Path(sys.argv[1]); state = json.loads(path.read_text())\n'
+                  'state["asked"].append(sys.argv[2]); path.write_text(json.dumps(state))\n'
+                  'status, text = state["answers"].get(sys.argv[2], [75, "not started"])\nprint(text)\nsys.exit(status)\n')
+        config = self.root / '.config/local-review.toml'
+        config.parent.mkdir(exist_ok=True)
+        config.write_text('[merge]\ntarget-check = ' + json.dumps([sys.executable, '-c', script, str(answers), '{commit}']) + '\n')
+        def answer(**commits):
+            state = json.loads(answers.read_text()) if answers.exists() else {'asked': [], 'answers': {}}
+            state['answers'].update({commit.removeprefix('c'): list(value) for commit, value in commits.items()})
+            answers.write_text(json.dumps(state))
+        answer()
+        return answer, lambda: json.loads(answers.read_text())['asked']
+
+    def test_a_due_push_waits_for_the_target_check(self):
+        store = self.review.store
+        remote = Path(self.temp.name + '-remote.git')
+        self.addCleanup(shutil.rmtree, remote, True)
+        subprocess.run(['git', 'init', '--bare', '-b', 'main', str(remote)], capture_output=True, check=True)
+        self.git('remote', 'add', 'origin', str(remote))
+        remote_head = lambda: subprocess.run(['git', '--git-dir', str(remote), 'rev-parse', '--verify', '--quiet', 'main'], capture_output=True, text=True).stdout.strip()
+        answer, asked = self.target_check()
+        head = self.git('rev-parse', 'main')
+        now = [1000.0]
+        run_due_push = lambda: m.run_due_push(store, lambda: now[0])
+        answer(**{'c' + head: (75, 'E2E is running')})
+        m.schedule_push(store)
+        self.assertIsNone(run_due_push())
+        push = m.merge_queue(store)['push']
+        self.assertEqual((push['status'], push['waitingFor'], remote_head()), ('scheduled', 'E2E is running', ''))
+        self.assertFalse({'checkedAt', 'checkedCommit', 'pid'} & push.keys(), 'The page redraws only when something it shows changes')
+        self.assertIsNone(run_due_push())
+        self.assertEqual(asked(), [head], 'The check is not asked again on every poll')
+        later = self.git('commit-tree', 'main^{tree}', '-p', 'main', '-m', 'landed meanwhile')
+        self.git('update-ref', 'refs/heads/main', later)
+        answer(**{'c' + later: (0, 'E2E passed')})
+        pushed = run_due_push()
+        self.assertEqual((pushed['status'], remote_head()), ('pushed', later), 'A new commit is asked about at once')
+        self.assertNotIn('waitingFor', pushed)
+        self.assertEqual(m.schedule_push(store)['status'], 'scheduled')
+        failing = self.git('commit-tree', 'main^{tree}', '-p', 'main', '-m', 'broken')
+        self.git('update-ref', 'refs/heads/main', failing)
+        answer(**{'c' + failing: (1, 'E2E failed: LoginFlowTests')})
+        failed = run_due_push()
+        self.assertEqual((failed['status'], failed['log'], failed['commit'], remote_head()), ('failed', 'E2E failed: LoginFlowTests', failing, later))
+        self.assertNotIn('waitingFor', failed)
+        m.schedule_push(store)
+        answer(**{'c' + failing: (75, 'E2E is running again')})
+        self.assertIsNone(run_due_push())
+        answer(**{'c' + failing: (0, 'E2E passed')})
+        self.assertIsNone(run_due_push())
+        now[0] += m.CHECK_AGAIN
+        self.assertEqual((run_due_push()['status'], remote_head()), ('pushed', failing))
+        m.schedule_push(store, None, 'main')
+        m.cancel_push(store)
+        self.git('branch', 'release', later)
+        before = len(asked())
+        m.schedule_push(store, None, 'release')
+        self.assertEqual(run_due_push()['status'], 'pushed')
+        self.assertEqual(len(asked()), before, 'Only main has a check')
+
+    def test_the_queue_shows_the_check_of_the_latest_target_commit(self):
+        store, now = self.review.store, [1000.0]
+        self.assertIsNone(m.refresh_target_check(store), 'No check is configured')
+        self.assertIsNone(m.merge_queue(store)['targetCheck'])
+        answer, asked = self.target_check()
+        head = self.git('rev-parse', 'main')
+        refresh = lambda: m.refresh_target_check(store, lambda: now[0])
+        refresh()
+        self.assertEqual(m.merge_queue(store)['targetCheck'], {'target': 'main', 'commit': head, 'status': 'running', 'summary': 'not started'})
+        refresh()
+        self.assertEqual(len(asked()), 1)
+        answer(**{'c' + head: (1, 'broken')})
+        now[0] += m.CHECK_AGAIN
+        self.assertEqual(refresh()['status'], 'failed')
+        answer(**{'c' + head: (0, 'fine after a retry')})
+        now[0] += m.CHECK_AGAIN
+        self.assertEqual((refresh()['status'], refresh()['summary']), ('passed', 'fine after a retry'))
+        now[0] += 100 * m.CHECK_AGAIN
+        refresh()
+        self.assertEqual(len(asked()), 3, 'A passed commit is not asked about again')
+        later = self.git('commit-tree', 'main^{tree}', '-p', 'main', '-m', 'merged')
+        self.git('update-ref', 'refs/heads/main', later)
+        self.assertEqual((refresh()['commit'], refresh()['status']), (later, 'running'))
+        now[0] -= 10_000
+        refresh()
+        self.assertEqual(len(asked()), 5, 'A clock set back does not stop the check')
+        config = self.root / '.config/local-review.toml'
+        config.write_text('[merge]\ntarget-check = ["/missing/check", "{commit}"]\n')
+        now[0] += m.CHECK_AGAIN
+        broken = refresh()
+        self.assertEqual(broken['status'], 'failed', 'A check that cannot run never lets a push through')
+        self.assertIn('could not run', broken['summary'])
+        for invalid in ('"check {commit}"', '["check"]', '[1]'):
+            config.write_text(f'[merge]\ntarget-check = {invalid}\n')
+            with self.assertRaisesRegex(ValueError, 'target-check'):
+                m.load_config(self.root)
+
     def test_queue_worker_reservation_allows_only_its_execution_child(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
         with m.queue_slot(self.review.store, request['id']):

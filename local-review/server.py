@@ -36,7 +36,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.34.0'
+RELEASE = '0.35.0'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 # The Python files a merge or review delivery runs, copied into the runtime folder that outlives the launching worktree.
@@ -182,6 +182,9 @@ CONFIG = {
         'parallel': 3,
         # Seconds a stopped merge may sit before its agent, which has not noticed, is told; 0 never tells it.
         'stalled-after': 300,
+        # Says whether a commit on main may be pushed, for checks that run after merges; {commit} is that commit. Exit
+        # status 0 passed, 75 not finished yet, anything else failed; what it prints is shown on the queue page.
+        'target-check': [],
         # Up to max waiting approvals are stacked onto the target and validated once by command, where {commit} is the
         # stacked commit and {target} the merge target. A member whose final commit has the tree validated for it merges
         # with env added, where {batch} is the batch ID. max 1 turns batching off.
@@ -281,6 +284,11 @@ def load_config(root, strict=None):
         raise ValueError(f'[merge] parallel in {path} must be a positive integer')
     if type(config['merge']['stalled-after']) is not int or config['merge']['stalled-after'] < 0:
         raise ValueError(f'[merge] stalled-after in {path} must be a non-negative number of seconds')
+    target_check = config['merge']['target-check']
+    if not isinstance(target_check, list) or not all(isinstance(arg, str) for arg in target_check):
+        raise ValueError(f'[merge] target-check in {path} must be a list of strings')
+    if target_check and not any('{commit}' in arg for arg in target_check):
+        raise ValueError(f'[merge] target-check in {path} needs a command that uses {{commit}}')
     for check in [*config['merge']['prepare'], *config['merge']['checks']]:
         if not check.get('command') or not all(isinstance(arg, str) for arg in check['command']):
             raise ValueError(f'Each merge check in {path} needs a command list')
@@ -1317,8 +1325,64 @@ def cancel_push(store):
         return push
 
 
-def run_due_push(store):
-    """Push the target when its scheduled point in the queue has passed; returns the record when it ran."""
+CHECKED_TARGET = 'main'
+CHECK_UNFINISHED = 75
+CHECK_AGAIN = 10.0
+
+
+def commit_check(root, command, commit):
+    """What the repository's target-check says about a commit: its status (passed, running or failed) and what it printed."""
+    try:
+        result = subprocess.run([arg.replace('{commit}', commit) for arg in command], cwd=root, capture_output=True, text=True,
+                                encoding='utf-8', errors='replace', stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 'failed', f'The target check could not run: {error}'
+    return ({0: 'passed', CHECK_UNFINISHED: 'running'}.get(result.returncode, 'failed'),
+            (result.stdout.strip() or result.stderr.strip() or f'The target check ended with status {result.returncode}.')[-4000:])
+
+
+def refresh_target_check(store, clock=time.time):
+    """Keep the check result of the target's latest commit for the queue page: asked at once when a merge lands, then
+    again every few seconds until it passed, because a failed check can be repeated."""
+    path, root = store / 'target-check.json', repository_root(store)
+    command, known = load_config(root, strict=False)['merge']['target-check'], read_json(path, None)
+    if not command:
+        path.unlink(missing_ok=True)
+        return None
+    commit = subprocess.run([git_executable(), 'rev-parse', '--verify', '--quiet', f'refs/heads/{CHECKED_TARGET}^{{commit}}'], cwd=root,
+                            capture_output=True, text=True, timeout=30).stdout.strip()
+    if not commit:
+        return None
+    if known and known['commit'] == commit and (known['status'] == 'passed' or 0 <= clock() - known['askedAt'] < CHECK_AGAIN):
+        return known
+    status, summary = commit_check(root, command, commit)
+    check = {'target': CHECKED_TARGET, 'commit': commit, 'status': status, 'summary': summary, 'askedAt': clock()}
+    write_json(path, check)
+    return check
+
+
+def push_may_run(push, root, commit, path, clock):
+    """Whether the target check lets a due push of main go; one that waits says why, and a failed check fails the push."""
+    command = load_config(root, strict=False)['merge']['target-check']
+    if not command or push['target'] != CHECKED_TARGET:
+        return True
+    if push.get('checkedCommit') == commit and 0 <= clock() - push['checkedAt'] < CHECK_AGAIN:
+        return False
+    status, summary = commit_check(root, command, commit)
+    for key in ('waitingFor', 'checkedCommit', 'checkedAt'):
+        push.pop(key, None)
+    if status == 'passed':
+        return True
+    if status == 'failed':
+        push.update(status='failed', commit=commit, log=summary, finishedAt=datetime.now(timezone.utc).isoformat())
+    else:
+        push.update(waitingFor=summary, checkedCommit=commit, checkedAt=clock())
+    write_json(path, push)
+    return False
+
+
+def run_due_push(store, clock=time.time):
+    """Push the target when its scheduled point in the queue has passed and its check passed; returns the record when it ran."""
     with (store / 'scheduled-push.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         path = store / 'scheduled-push.json'
@@ -1340,6 +1404,8 @@ def run_due_push(store):
             push.update(status='failed', log=f'{push["target"]} does not exist.', finishedAt=datetime.now(timezone.utc).isoformat())
             write_json(path, push)
             return push
+        if not push_may_run(push, root, commit, path, clock):
+            return push if push['status'] == 'failed' else None
         push.update(status='pushing', pid=os.getpid(), commit=commit, startedAt=datetime.now(timezone.utc).isoformat())
         write_json(path, push)
     status, log = 'failed', ''
@@ -1357,10 +1423,11 @@ def run_due_push(store):
 
 def push_scheduler(store, interval=2.0):
     while True:
-        try:
-            run_due_push(store)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f'Scheduled push check failed: {error}', file=sys.stderr, flush=True)
+        for name, step in (('Scheduled push', run_due_push), ('Target check', refresh_target_check)):
+            try:
+                step(store)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f'{name} failed: {error}', file=sys.stderr, flush=True)
         time.sleep(interval)
 
 
@@ -1403,7 +1470,8 @@ def merge_queue(store):
                              key=lambda r: r['finishedAt'] or r['requestedAt'], reverse=True)[:20],
             'current': next((r['id'] for r in pending if r['phase'] in ('batching', 'merging') or r['id'] == owner.get('id')), None),
             'next': pending[0]['id'] if pending else None,
-            'push': {k: v for k, v in push.items() if k != 'pid'} if (push := read_json(store / 'scheduled-push.json', None)) else None,
+            'push': {k: v for k, v in push.items() if k not in ('pid', 'checkedAt', 'checkedCommit')} if (push := read_json(store / 'scheduled-push.json', None)) else None,
+            'targetCheck': {k: v for k, v in check.items() if k != 'askedAt'} if (check := read_json(store / 'target-check.json', None)) else None,
             'pushDestinations': push_destinations(store, {'main', *(r['target'] for r in pending)})}
 
 

@@ -48,12 +48,15 @@ public struct MergeQueue: Decodable, Sendable, Equatable {
         public var after: String?
         public var afterTitle: String?
         public var finishedAt: String?
+        /// Why a due push has not gone out yet: the target's check has not passed.
+        public var waitingFor: String?
 
         public var summary: String? {
             let destination = [target, [remote, branch].compactMap { $0 }.joined(separator: "/")]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " to ")
             switch status {
             case "scheduled":
+                if waitingFor != nil { return "Pushes \(destination) as soon as its check passes" }
                 if let afterTitle { return "Pushes \(destination) after \(afterTitle) leaves the queue" }
                 return "Pushes \(destination) once the queue is empty"
             case "pushing": return "Pushing \(destination)…"
@@ -61,6 +64,17 @@ public struct MergeQueue: Decodable, Sendable, Equatable {
             default: return nil
             }
         }
+    }
+
+    /// What the repository's own check says about the target's latest commit, which is pushed only once it passed.
+    public struct TargetCheck: Decodable, Sendable, Equatable {
+        public var target: String
+        public var commit: String
+        public var status: String
+        public var summary: String
+
+        public var failed: Bool { status != "passed" && status != "running" }
+        public var headline: String { summary.split(separator: "\n").first.map(String.init) ?? "\(target)'s check \(status)" }
     }
 
     public struct Tool: Decodable, Sendable, Equatable {
@@ -72,6 +86,7 @@ public struct MergeQueue: Decodable, Sendable, Equatable {
     public var recent: [Entry]
     public var current: String?
     public var push: Push?
+    public var targetCheck: TargetCheck?
     public var tool: Tool?
 
     /// A review to name on the queue page: the first approval in the queue, else the latest one.

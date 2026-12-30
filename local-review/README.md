@@ -674,6 +674,24 @@ a new one replaces it. The push runs the repository's pre-push hooks without a
 terminal, so it needs credentials that work non-interactively. Its result and
 output stay on the page and in `review --queue`.
 
+Slow checks can run on `main` after merges instead of before each one. Set
+`merge.target-check` to the command that knows their result for a commit:
+
+```toml
+[merge]
+target-check = ["scripts/main-checks.sh", "{commit}"]
+```
+
+It runs in the primary checkout and must answer within a minute, so it reports
+on a run instead of being one. Exit status 0 means the commit passed, 75 that
+the result isn't there yet, and anything else that it failed; what it prints is
+shown. A due push of `main` waits until its commit passed, and fails with the
+output when it failed. The queue page and the menu bar show the result for the
+latest `main` with or without a scheduled push. The command is asked again every
+10 seconds until the commit passed, so it is also the place to start a run that
+is missing. Merges never wait for it. Pushes made outside the page don't ask it;
+call the same command from the repository's pre-push hook for those.
+
 - **Agents prepare in parallel.** An approval goes to its agent once fewer
   than `merge.parallel` approvals (3 by default) are being prepared, first
   approved first; a ready one no longer counts. The agent of a stopped merge
@@ -1036,7 +1054,7 @@ The tool reads `.config/local-review.toml` from the repository root.
 | `[[priority]]` | Ecto migrations | `pattern` and `label` for paths that never score below 95; setting any replaces the default |
 | `[[modules]]` | none | JavaScript regexes with `name`, `group` and `target` named groups |
 | `[simulator]` | `.worktree-simulator/simulator.env` | Metadata file and the keys holding the UDID and name |
-| `[merge]` | `wt merge {target} --no-commit --no-rebase` | `command`, extra agent `instructions`, `pickup-timeout`, `parallel`, `stalled-after`, `[[merge.prepare]]` and `[[merge.checks]]` (each `paths`, `command`) and `[merge.batch]` (`max`, `command`, `env`) |
+| `[merge]` | `wt merge {target} --no-commit --no-rebase` | `command`, extra agent `instructions`, `pickup-timeout`, `parallel`, `stalled-after`, `target-check`, `[[merge.prepare]]` and `[[merge.checks]]` (each `paths`, `command`) and `[merge.batch]` (`max`, `command`, `env`) |
 | `[discard]` | none | Extra `instructions` for the agent asked to discard its branch |
 | `[demos]` | dark, live status bar, no paths | `paths` whose changes should come with a demo recording, the recording `appearance`, `status-bar` and `text-size`, the `verify` command run before each recording and the app `log` predicate |
 | `[run]` | none | `destinations` and `command` for **Run…** |
