@@ -36,7 +36,7 @@ import ssl
 from urllib.parse import parse_qs, quote, urlparse
 
 # Bump with every local-review release tag, so launchers can order running servers.
-RELEASE = '0.35.0'
+RELEASE = '0.35.1'
 ASSETS = Path(__file__).resolve().parent
 AGENT_RUNTIME = ASSETS
 # The Python files a merge or review delivery runs, copied into the runtime folder that outlives the launching worktree.
@@ -1454,7 +1454,10 @@ QUEUE_ORDER = {'batching': 0, 'merging': 0, 'ready': 1, 'stopped': 2, 'preparing
 def merge_queue(store):
     owner = read_json(store / 'queue-owner.json', {})
     entries = []
-    requests = [(queue_phase(store, request, owner), request) for request in queue_requests(store)]
+    requests = queue_requests(store)
+    # A review's own record holds its latest approval, and queue-history the ones it replaced. Their times can't tell: a clock can go back.
+    latest = {request.get('sessionId'): request['id'] for request in requests if Path(request['path']).parent == store}
+    requests = [(queue_phase(store, request, owner), request) for request in requests]
     requests.sort(key=lambda item: (QUEUE_ORDER.get(item[0], 4), ready_order(item[1]) if item[0] == 'ready' else (item[1]['requestedAt'], item[1]['id'])))
     for phase, request in requests:
         entries.append({key: request.get(key) for key in ('id', 'branch', 'target', 'repo', 'requestedAt', 'finishedAt',
@@ -1465,7 +1468,9 @@ def merge_queue(store):
     pending = [r for r in entries if r['status'] in ('pending', 'working')]
     for position, request in enumerate(pending, 1):
         request['position'] = position
-    return {'pending': pending, 'attention': [r for r in entries if r['status'] == 'blocked'],
+    return {'pending': pending,
+            # Approving a review again answers its blocked approval, which stays in the history as it ended.
+            'attention': [r for r in entries if r['status'] == 'blocked' and latest.get(r['sessionId'], r['id']) == r['id']],
             'recent': sorted([r for r in entries if r['status'] == 'merged'],
                              key=lambda r: r['finishedAt'] or r['requestedAt'], reverse=True)[:20],
             'current': next((r['id'] for r in pending if r['phase'] in ('batching', 'merging') or r['id'] == owner.get('id')), None),

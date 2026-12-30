@@ -661,7 +661,10 @@ An approval whose agent gave up moves to **Needs attention**. If its
 approved changes reach the target without it, such as by a merge run from the
 agent's chat, the approval is recorded as merged with the commit that brought
 them and leaves **Needs attention** on its own. One whose changes landed in part
-or with other content stays until you restart it or approve again.
+or with other content stays until you restart it or approve again. Once the same
+review is approved again, only the newer approval counts: the blocked one leaves
+**Needs attention**, whatever becomes of the newer one, and its record stays in
+the queue's history.
 A keep-commits approval's card lists the commits it lands, and once merged the
 commits that landed.
 
