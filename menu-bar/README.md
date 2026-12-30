@@ -37,13 +37,16 @@ two-meter icon in the menu bar, and a card per source behind a switcher.
 - **Merge queue card**, one per repository with a running review server, in a
   tab named **Merge queue** (with the repository's name when there are
   several): the approval merging now and the ones waiting, approvals that need
-  attention, the latest merges and a scheduled push. A row opens its review;
+  attention, the latest merges, a scheduled push and, in a repository with a
+  [target check](../local-review/README.md#merge-queue), whether the latest
+  `main` may be pushed. A row opens its review;
   **Open merge queue** opens the queue page.
 - **Notifications.** When an agent finishes an interaction, macOS shows
   **Agent answered your review** if it answered a review sent from the page,
   else **New iteration ready to review**. Clicking one opens that
   interaction. Only interactions that finish while the app runs are notified,
-  each once. macOS asks to allow notifications on the first launch. **Notification
+  each once. **main can't be pushed** appears once per commit when the target
+  check of the latest `main` fails, and opens the queue page. macOS asks to allow notifications on the first launch. **Notification
   settings…** in the menu opens their page in System Settings, and reads
   **Turn on notifications…** while they are off or have no banners.
 

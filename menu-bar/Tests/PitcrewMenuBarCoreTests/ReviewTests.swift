@@ -37,6 +37,22 @@ struct MergeQueueTests {
         #expect(queue.anyReview == "5e55")
     }
 
+    @Test func readsTheCheckOfTheTargetAndWhatAPushWaitsFor() throws {
+        func queue(_ check: String, push: String = "null") throws -> MergeQueue {
+            try MergeQueue.decode(Data(#"{"pending": [], "attention": [], "recent": [], "push": \#(push), "targetCheck": \#(check)}"#.utf8))
+        }
+        let failed = try queue(#"{"target": "main", "commit": "abc", "status": "failed", "summary": "E2E failed on abc\nLog: x"}"#,
+                               push: #"{"status": "scheduled", "target": "main", "remote": "origin", "branch": "main", "waitingFor": "E2E is running"}"#)
+        #expect(failed.targetCheck?.failed == true)
+        #expect(failed.targetCheck?.headline == "E2E failed on abc")
+        #expect(failed.push?.summary == "Pushes main to origin/main as soon as its check passes")
+        let running = try queue(#"{"target": "main", "commit": "abc", "status": "running", "summary": ""}"#)
+        #expect(running.targetCheck?.failed == false)
+        #expect(running.targetCheck?.headline == "main's check running")
+        #expect(try queue("null").targetCheck == nil)
+        #expect(try MergeQueue.decode(Data(Self.json.utf8)).targetCheck == nil, "A server from before the check still reads")
+    }
+
     @Test func readsPythonTimestampsWithMicroseconds() throws {
         let date = try #require(Timestamp.parse("2026-12-03T07:21:37.850103+00:00"))
         #expect(abs(date.timeIntervalSince1970 - 1_796_282_497.850) < 0.001)

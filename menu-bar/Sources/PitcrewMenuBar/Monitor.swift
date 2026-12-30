@@ -247,6 +247,9 @@ final class Monitor {
         } else {
             queues[store]?.held.apply(queue, at: now)
         }
+        if case let .queue(queue, _) = queue, let check = queue.targetCheck {
+            notifier?.post(for: check, in: store)
+        }
     }
 
     private func apply(_ reading: ReviewsReading, to store: ReviewStore) {
@@ -374,7 +377,9 @@ final class Monitor {
 
     /// Approvals waiting or merging across every repository, and those that need attention.
     var queueCounts: (pending: Int, attention: Int) {
-        queues.values.compactMap(\.queue).reduce((0, 0)) { ($0.0 + $1.pending.count, $0.1 + $1.attention.count) }
+        queues.values.compactMap(\.queue).reduce((0, 0)) {
+            ($0.0 + $1.pending.count, $0.1 + $1.attention.count + ($1.targetCheck?.failed == true ? 1 : 0))
+        }
     }
 
     var iconContent: StatusIcon.Content {

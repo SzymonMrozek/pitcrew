@@ -13,6 +13,7 @@ struct QueueCard: View {
             case let .queue(queue, server):
                 CardHeader(title: title, updated: state?.updated, trailing: summary(queue))
                 Divider()
+                targetCheck(queue, server)
                 pending(queue, server)
                 attention(queue, server)
                 recent(queue, server)
@@ -37,6 +38,19 @@ struct QueueCard: View {
     private func summary(_ queue: MergeQueue) -> String {
         if queue.pending.isEmpty { return queue.attention.isEmpty ? "Empty" : "\(queue.attention.count) blocked" }
         return "\(queue.pending.count) pending"
+    }
+
+    @ViewBuilder
+    private func targetCheck(_ queue: MergeQueue, _ server: ReviewServer) -> some View {
+        if let check = queue.targetCheck {
+            if check.failed {
+                LinkRow(url: server.queuePage(review: queue.anyReview)) {
+                    EntryRow(title: "\(check.target) can't be pushed", symbol: "exclamationmark.triangle.fill", color: .red, detail: check.headline)
+                }
+            } else {
+                Message(symbol: check.status == "passed" ? "checkmark.seal" : "clock", text: check.headline)
+            }
+        }
     }
 
     @ViewBuilder

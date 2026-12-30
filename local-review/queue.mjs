@@ -18,11 +18,13 @@ function pushSection(state, actions) {
   const when = value => value ? ` · ${new Date(value).toLocaleString()}` : '';
   section.append(node('h3', 'Push'));
   const status = !push || push.status === 'cancelled' ? 'No push scheduled. Push the target once the queue is empty, or after a waiting approval.'
-    : push.status === 'scheduled' ? `Pushes ${where} ${push.after ? `after ${push.afterTitle} leaves the queue` : 'once the queue is empty'}.`
+    : push.status === 'scheduled' ? push.waitingFor ? `Pushes ${where} as soon as its check passes.` : `Pushes ${where} ${push.after ? `after ${push.afterTitle} leaves the queue` : 'once the queue is empty'}.`
       : push.status === 'pushing' ? `Pushing ${where}${at}…`
         : push.status === 'pushed' ? `Pushed ${where}${at}${when(push.finishedAt)}` : `Push of ${where} failed${when(push.finishedAt)}`;
   section.append(node('p', status, 'muted'));
-  if (push?.status === 'failed' && push.log) section.append(node('pre', push.log, 'queue-summary'));
+  if (push?.status === 'failed' && push.log && push.log !== state.targetCheck?.summary) section.append(node('pre', push.log, 'queue-summary'));
+  const waits = push?.status === 'scheduled' && push.waitingFor;
+  if (waits && waits !== state.targetCheck?.summary) section.append(node('p', waits, 'muted'));
   if (!actions || push?.status === 'pushing') return section;
   const buttons = node('p', undefined, 'queue-actions');
   const destination = state.pushDestinations?.main;
@@ -36,8 +38,18 @@ function pushSection(state, actions) {
   return section;
 }
 
+function targetCheckSection(check) {
+  const section = node('section', undefined, `queue-section queue-check queue-check-${check.status}`);
+  section.append(node('h3', `${check.target} at ${check.commit.slice(0, 8)}`));
+  const label = {passed: 'Its check passed, so it can be pushed.', running: 'Its check is running.'}[check.status] || 'Its check failed. It is not pushed until a check passes.';
+  section.append(node('p', label, check.status === 'failed' ? 'queue-check-label' : 'muted'));
+  section.append(check.status === 'failed' ? node('pre', check.summary, 'queue-summary') : node('p', check.summary, 'muted'));
+  return section;
+}
+
 export function renderQueue(root, state, token, queueActions = null) {
   const fragment = document.createDocumentFragment();
+  if (state.targetCheck) fragment.append(targetCheckSection(state.targetCheck));
   fragment.append(pushSection(state, queueActions));
   for (const [title, entries, empty] of [['Current queue', state.pending, 'Queue is empty.'], ['Needs attention', state.attention, 'No blocked merges.'], ['Recently merged', state.recent, 'No recorded merges yet.']]) {
     const section = node('section', undefined, 'queue-section');

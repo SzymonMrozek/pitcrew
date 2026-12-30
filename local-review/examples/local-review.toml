@@ -76,6 +76,9 @@ instructions = "The Worktrunk pre-merge hook runs the affected tests; don't run 
 # parallel = 3
 # Seconds after which an agent that has not noticed that its merge stopped is told; 0 never tells it.
 # stalled-after = 300
+# Optional: for checks that run on main after merges. Says whether {commit} may be pushed: exit status 0 passed, 75 not
+# finished yet, anything else failed. A scheduled push of main waits for it, and the queue page shows what it prints.
+# target-check = ["scripts/main-checks.sh", "{commit}"]
 
 # Optional: validate approvals that are ready together as one stacked commit, then merge each one whose final
 # tree matches with env added. {commit} is the stacked commit, {target} the target, {batch} the batch ID.

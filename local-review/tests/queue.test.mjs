@@ -87,6 +87,28 @@ test('queue offers a push once empty or after a waiting approval and shows its r
   } finally {delete globalThis.document;}
 });
 
+test('the queue shows whether main may be pushed and what a due push waits for', () => {
+  globalThis.document = {createElement: element, createDocumentFragment: () => element('fragment')};
+  try {
+    const nodes = root => {const all = [], walk = node => {all.push(node); node.children.forEach(walk);}; walk(root); return all;};
+    const texts = state => {const root = element('root'); renderQueue(root, {pending: [], attention: [], recent: [], push: null, ...state}, 'token'); return nodes(root).map(node => node.textContent);};
+    const check = {target: 'main', commit: '0123456789abcdef', status: 'running', summary: 'E2E is running: 14 flows'};
+    assert.ok(!texts({}).some(text => /check/.test(text ?? '')), 'A repository without a check shows none');
+    const push = {status: 'scheduled', after: null, target: 'main', remote: 'origin', branch: 'main', waitingFor: check.summary};
+    let shown = texts({targetCheck: check, push});
+    for (const text of ['main at 01234567', 'Its check is running.', 'Pushes main to origin/main as soon as its check passes.']) assert.ok(shown.includes(text), text);
+    assert.equal(shown.filter(text => text === check.summary).length, 1, 'The same reason is not repeated');
+    assert.ok(texts({targetCheck: check, push: {...push, waitingFor: 'Waiting for an older commit'}}).includes('Waiting for an older commit'));
+    shown = texts({targetCheck: {...check, status: 'failed', summary: '<b>LoginFlowTests</b>'}});
+    assert.ok(shown.includes('<b>LoginFlowTests</b>') && shown.includes('Its check failed. It is not pushed until a check passes.'));
+    const failure = {target: 'main', commit: check.commit, status: 'failed', summary: 'LoginFlowTests failed'};
+    shown = texts({targetCheck: failure, push: {...push, waitingFor: undefined, status: 'failed', log: failure.summary}});
+    assert.equal(shown.filter(text => text === failure.summary).length, 1, 'A push its check stopped does not repeat why');
+    assert.ok(texts({targetCheck: failure, push: {...push, status: 'failed', log: 'remote: rejected'}}).includes('remote: rejected'));
+    assert.ok(texts({targetCheck: {...check, status: 'passed'}}).includes('Its check passed, so it can be pushed.'));
+  } finally {delete globalThis.document;}
+});
+
 test('a restart tells the page around the queue only once the server accepted it', async () => {
   const originalFetch = globalThis.fetch, originalInterval = globalThis.setInterval;
   const root = element('root'), blocked = {id: 'abc', branch: 'feature', target: 'main', phase: 'blocked', status: 'blocked', requestedAt: '2026-12-08T10:00:00Z'};

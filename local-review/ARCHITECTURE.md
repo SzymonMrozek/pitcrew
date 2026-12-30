@@ -35,6 +35,7 @@ originating agent. A single repository-wide queue serializes merges.
 | Last **Run** status and output | `<git-common-dir>/<name>/runs/` | Survives a server restart, so the page can still explain what happened |
 | Agent reviews: diff, report, log | `<git-common-dir>/<name>/agent-reviews/` | The detached reviewer writes them after the command that started it may have returned |
 | Scheduled push and its result | `<git-common-dir>/<name>/scheduled-push.json` | The shared server's scheduler and any queue page read one record; a restarted server resumes the schedule |
+| Check result of the latest `main` | `<git-common-dir>/<name>/target-check.json` | The shared server asks the repository's command once for every page; the push asks for its own commit |
 | Remote host | `<git-common-dir>/<name>/remote.json` | Read on every request, so the running server accepts or drops the proxy's name at once; machine-specific, so never in the repository's configuration |
 
 ## Invariants
@@ -179,6 +180,10 @@ Each of these cost real debugging time.
   commit, a merge of it, or a commit with its tree and message. The delivery,
   the queue and the next execution all record it, so the queue moves on and a
   scheduled push publishes that commit rather than a later one.
+- **A target check that can't answer has failed.** A missing command, a crash or
+  a timeout stops the push and shows why. Only exit status 0 lets a commit out,
+  and only 75 keeps the push waiting, so nothing waits forever for a check that
+  doesn't exist.
 - **An approval can land without its worker.** A merge run from the agent's chat
   while the page approves the same branch removes the worktree, so the delivery
   fails and the approval needs attention for a change the target already has. A
