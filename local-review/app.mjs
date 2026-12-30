@@ -288,7 +288,7 @@ function renderMergeRequest() {
     const details = el('details'), prompt = el('textarea'); prompt.readOnly = true; prompt.value = request.prompt; prompt.rows = 4; prompt.setAttribute('aria-label', 'Request for agent'); details.append(el('summary', '', 'Request for agent'), prompt); box.append(details);
   } else if (!watchedMerge && request.status === 'working' && request.withdrawable) box.append(withdrawButton(request));
 }
-function restartButton(request) {return button('Restart merge', async () => {await api('queue/restart', {id: request.id}); state = await api('state'); updateChrome(); notice('Merge restarted. The request goes to the original agent conversation again when its queue turn begins.');});}
+function restartButton(request) {return button('Restart merge', async () => {await api('queue/restart', {id: request.id}); state = await api('state'); updateChrome(); notice('Merge restarted. The request goes to the original agent conversation again.');});}
 function withdrawButton(request) {return button('Withdraw approval', async () => {state = await api('merge/cancel', {id: request.id}); updateChrome();});}
 function renderConversation() {
   const link = $('#conversation'), conversation = state.conversation, name = agentName({provider: conversation?.provider});
@@ -1563,7 +1563,7 @@ $('#merge-form').onsubmit = event => {
     const form = event.target, submit = form.querySelector('.primary'); submit.disabled = true;
     try {
       state = await api('merge', {revision: mergeRevision, keepCommits: Boolean(mergeKeepCommits), commits: mergeCommits, title: form.elements.title.value, description: form.elements.description.value, instructions: form.elements.instructions.value});
-      $('#merge-dialog').close(); updateChrome(); notice('Approval saved. The merge request will be sent to the original agent conversation when its queue turn begins.');
+      $('#merge-dialog').close(); updateChrome(); notice('Approval saved. The original agent conversation prepares it and merges it as soon as it is ready.');
     } finally {submit.disabled = false;}
   });
 };

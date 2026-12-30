@@ -88,6 +88,7 @@ struct QueueCard: View {
         case "merging": "arrow.triangle.merge"
         case "batching": "square.stack.3d.up.fill"
         case "preparing": "hammer.fill"
+        case "stopped": "exclamationmark.triangle"
         default: entry.position.map { $0 <= 50 ? "\($0).circle" : "circle" } ?? "circle"
         }
     }

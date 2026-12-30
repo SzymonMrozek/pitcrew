@@ -3,7 +3,7 @@ const node = (tag, text, className) => {const result = document.createElement(ta
 export function commitCount(count) {return `${count} commit${count === 1 ? '' : 's'}`;}
 
 export function queueLabel(entry) {
-  return ({waiting: `Waiting · #${entry.position}`, preparing: 'Preparing', batching: 'Validating batch', merging: 'Validating & merging', merged: 'Merged', blocked: 'Needs attention'})[entry.phase] || entry.phase;
+  return ({waiting: 'Waiting to be prepared', preparing: 'Preparing', ready: `Ready · #${entry.position}`, stopped: 'Merge stopped · agent fixing it', batching: 'Validating batch', merging: 'Validating & merging', merged: 'Merged', blocked: 'Needs attention'})[entry.phase] || entry.phase;
 }
 
 function actionButton(text, action, title) {
@@ -59,6 +59,7 @@ export function renderQueue(root, state, token, queueActions = null) {
       const dateLabel = entry.finishedAt ? 'Merged' : entry.status === 'merged' ? 'Approved' : 'Queued';
       const time = node('time', `${dateLabel} ${new Date(date).toLocaleString()}`); time.dateTime = date;
       card.append(time);
+      if (entry.phase === 'stopped' && entry.stoppedAt) card.append(node('p', `The last attempt stopped ${new Date(entry.stoppedAt).toLocaleString()}. Other approvals merge meanwhile.`, 'muted'));
       if (entry.status === 'blocked') card.append(node('pre', entry.summary || 'Inspect the saved approval.', 'queue-summary'));
       const actions = node('p', undefined, 'queue-actions');
       const link = node('a', 'Review & agent output'); link.href = '/?merge=' + encodeURIComponent(entry.id) + (entry.sessionId ? '&review=' + encodeURIComponent(entry.sessionId) : '') + '#' + token;
@@ -69,7 +70,7 @@ export function renderQueue(root, state, token, queueActions = null) {
       }
       if (entry.status === 'blocked' && queueActions) {
         actions.append(entry.restartBlocker ? node('span', entry.restartBlocker, 'muted')
-          : actionButton('Restart merge', () => queueActions.restart(entry.id), 'Send this approval to its agent conversation again, in its original queue position'));
+          : actionButton('Restart merge', () => queueActions.restart(entry.id), 'Send this approval to its agent conversation again'));
       }
       card.append(actions);
       if (entry.status !== 'merged') {

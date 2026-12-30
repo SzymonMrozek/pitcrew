@@ -55,15 +55,18 @@ Keep these, whatever your stack.
    validates.
 4. **The queue lock is held from validation through cleanup.** It isn't just
    held around the merge. Testing against a target that's about to move is
-   wasted work. Waiting runs nothing, with one exception: the approval next in
-   line is delivered while the one ahead executes, so its agent's reading and
-   rebasing overlap that validation. Its execution still waits for the lock,
-   then moves the prepared content onto the target it finds, or stops on a
+   wasted work. The execution itself holds it, and takes it only once the
+   branch is ready, so an agent that prepares, fixes or forgot an approval
+   holds up nobody. Ready approvals take it in the order they became ready.
+   A merge command that outlives its worker still counts as holding it, for
+   as long as an attempt can last. Preparing never moves the local target,
+   because another approval may validate against it; at its turn an execution
+   moves the prepared content onto the target it finds, or stops on a
    conflict. A batch validated as one stacked commit lets each member skip
    only the checks the batch ran, and only when its final tree is the one the
    batch validated for it. The batch forms when an execution holds its turn,
-   on its prepared commit, not when the turn is taken: approvals that arrive
-   during preparation join, and the first member always matches. A batch is
+   on its prepared commit, from the approvals that are ready by then, with
+   what their agents prepared. The first member always matches. A batch is
    only an optimization: one that cannot run leaves full validation, and the
    leader rechecks its frozen commit and target after the batch. A batch
    belongs to the process validating it. Once that process exits, the
@@ -87,7 +90,8 @@ Keep these, whatever your stack.
 9. **Nothing opens a browser.** Not the tool, and not the agents. The person
    opens review pages.
 10. **Failure returns the same approval to pending.** Retries don't create new
-    approvals, new iterations or new queue positions.
+    approvals or new iterations. The turn passes on, and the retry is ready
+    again when its agent executes it again.
 11. **The module graph diff reads manifests, never a build.** Each side's
     manifests are written to a temporary directory and read by the same
     command, so the base and the change compare on equal terms without
@@ -110,6 +114,18 @@ versions. A stopped approval resumed by its same originating conversation may
 refresh that CLI path; it never changes providers or conversations. Delivery
 probes queue capabilities instead of guessing from a version number, and never
 falls back to `exec resume` for an open desktop conversation.
+
+Every attempt that ends without merging records `stoppedAt`, also when the
+process died and something else noticed. `stopSeenAt` says that the approval's
+own conversation learned of it, through `--wait-merge-request`,
+`--merge-request` or a notice; another session asking doesn't count. The
+delivery process outlives the conversation's turn and compares the two, so a
+stopped merge always has someone who knows: its agent, or the person through
+**Needs attention**. For a Claude turn it also reads when the agent last acted
+from the turn's log, because `claude --resume` next to a running turn would be
+a second writer: the turn is ended first, and only when it did nothing since.
+A turn that acted after the stop and then ended chose to, for example to ask
+the person something, and isn't sent back.
 
 A restart pause can't reach a Claude turn that is running: `claude --resume`
 from outside would start a second writer on the conversation, which is why
@@ -178,7 +194,7 @@ Each of these cost real debugging time.
 - **A shell timeout can kill a merge halfway through validation.** The execution
   CLI launches a separate session with file-backed output and no inherited stdin.
   It records the worker PID before returning; repeated launches reuse a live
-  worker. An exited PID returns the approval to pending. Agents poll the saved
+  worker. An exited PID returns the approval to pending. Agents wait on the saved
   request until completion instead of owning the merge's process lifetime.
 - **Agents launched by agents inherit session markers.** A Claude session
   started from Codex has both `CLAUDECODE` and `CODEX_THREAD_ID` set. The nearest
@@ -329,10 +345,17 @@ Each of these cost real debugging time.
   executable this repository's agents last recorded, before `PATH`.
 
 - **Queued delivery is not a completed merge.** Merge requests use the same
-  original-conversation delivery as comments. A separate delivery process holds
-  the repository queue reservation until the approval finishes or is withdrawn.
-  Only that saved conversation may reuse its reservation for execution; legacy
-  workers still pass their reservation through the worker PID environment.
+  original-conversation delivery as comments. A separate delivery process
+  follows the approval until it finishes or is withdrawn, without holding the
+  queue. Builds up to 0.33 held it there, and worktrees on an older build still
+  execute that way: such an execution records no `readyAt`, so the delivery
+  process takes the turn for it.
+- **Agents polled a merge that had stopped for hours.** `--merge-request` failed
+  outside the approval's worktree, and two agents looped over it from the main
+  checkout with its error output hidden until their shell gave up, two hours
+  each. Everything approved after them waited, because the queue belonged to
+  the first approval and not to the first ready one. Hence one wait command
+  that works everywhere, a turn taken when ready, and notices for stops.
 - **Every poll read the whole store.** `/api/queue` and `/api/reviews` read
   every queued request and every saved review, over a thousand JSON files in a
   repository with hundreds of reviews, and the menu bar asks every two seconds.

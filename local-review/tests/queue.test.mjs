@@ -17,9 +17,14 @@ test('queue cards display all states and keep untrusted titles and paths as text
     assert.ok(nodes.some(node => node.textContent === entry.title));
     assert.ok(nodes.some(node => node.textContent === '<img src=x>'));
     assert.ok(nodes.some(node => node.href === '/?merge=abc&review=other-review#token'));
-    assert.equal(queueLabel(entry), 'Waiting · #2');
-    for (const phase of ['preparing', 'batching', 'merging', 'merged', 'blocked']) assert.ok(queueLabel({...entry, phase}));
+    assert.equal(queueLabel(entry), 'Waiting to be prepared');
+    assert.equal(queueLabel({...entry, phase: 'ready'}), 'Ready · #2');
+    for (const phase of ['preparing', 'stopped', 'batching', 'merging', 'merged', 'blocked']) assert.ok(queueLabel({...entry, phase}));
     assert.ok(nodes.some(node => node.textContent === 'No recorded merges yet.'));
+    assert.ok(!nodes.some(node => /last attempt stopped/.test(node.textContent ?? '')));
+    renderQueue(root, {pending: [{...entry, phase: 'stopped', stoppedAt: '2026-10-13T10:30:00Z'}], attention: [], recent: []}, 'token');
+    nodes.length = 0; walk(root);
+    assert.ok(nodes.some(node => /^The last attempt stopped .*Other approvals merge meanwhile\.$/.test(node.textContent ?? '')));
   } finally {delete globalThis.document;}
 });
 
