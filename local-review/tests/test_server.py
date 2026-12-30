@@ -5283,6 +5283,41 @@ for line in sys.stdin:
         self.assertEqual(self.queue_status(request), 'recent')
         self.assertEqual(m.read_json(Path(request['path']), None)['mergedCommit'], landed, 'The commit that completed it')
 
+    def test_a_blocked_approval_leaves_attention_once_its_review_is_approved_again(self):
+        blocked = {**self.review.request_merge(self.review.approval_revision(), '', ''), 'status': 'blocked', 'summary': 'Which copy is right?'}
+        m.write_json(Path(blocked['path']), blocked)
+        other = {**blocked, 'id': 'b' * 24, 'sessionId': 'other', 'path': str(self.review.store / 'other-merge-request.json')}
+        m.write_json(Path(other['path']), other)
+        attention = lambda: {entry['id'] for entry in m.merge_queue(self.review.store)['attention']}
+        self.assertEqual(attention(), {blocked['id'], other['id']})
+
+        history = self.review.store / 'queue-history' / (blocked['id'] + '.json')
+        with patch.object(self.review, 'snapshot', side_effect=ValueError('Files changed')), self.assertRaisesRegex(ValueError, 'Files changed'):
+            self.review.request_merge(self.review.approval_revision(), '', '')
+        self.assertTrue(history.exists())
+        self.assertEqual(attention(), {blocked['id'], other['id']}, 'An approval that failed to save replaces nothing')
+
+        self.write('Interactor.swift', 'let value = 43\n')
+        self.review.refresh()
+        newer = self.review.request_merge(self.review.approval_revision(), '', '')
+        self.assertNotEqual(newer['id'], blocked['id'])
+        for requested_at in (newer['requestedAt'], '2000-01-01T00:00:00+00:00'):
+            for status, expected in (('pending', set()), ('merged', set()), ('cancelled', set()), ('blocked', {newer['id']})):
+                with self.subTest(status=status, requested_at=requested_at):
+                    m.write_json(Path(newer['path']), {**newer, 'status': status, 'requestedAt': requested_at, 'finishedAt': None})
+                    self.assertEqual(attention(), {other['id'], *expected})
+        self.assertEqual(m.read_json(history, None), blocked, 'The record stays as it ended')
+
+    def test_a_replaced_approval_whose_changes_landed_is_still_recorded_as_merged(self):
+        request = self.stopped_approval()
+        m.write_json(self.review.store / 'queue-history' / (request['id'] + '.json'), request)
+        m.write_json(Path(request['path']), {**request, 'id': 'f' * 24, 'status': 'cancelled', 'requestedAt': '9999-01-01T00:00:00+00:00'})
+        self.assertIsNone(self.queue_status(request))
+        landed = self.land('Interactor.swift', 'let value = 42\n')
+        self.assertEqual(self.queue_status(request), 'recent')
+        saved = m.read_json(self.review.store / 'queue-history' / (request['id'] + '.json'), None)
+        self.assertEqual((saved['status'], saved['mergedCommit']), ('merged', landed))
+
     def test_a_change_approved_again_after_its_revert_has_not_landed(self):
         request = self.stopped_approval()
         original = self.git('show', request['snapshotBase'] + ':Interactor.swift') + '\n'
