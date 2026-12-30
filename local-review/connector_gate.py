@@ -31,6 +31,7 @@ SETTLE_WAIT = 75
 RECONNECT_WAIT = 45
 ANSWER_WAIT = 10
 POLL = 1
+INTERRUPT_POLL = 2
 RELAUNCH_PAUSES = (10, 30)
 # A held run checks again after each of these pauses, then keeps to the last one.
 HOLD_PAUSES = (60, 120, 300)
@@ -133,6 +134,25 @@ class Gate:
             process.stdin.close()
         except OSError:
             pass
+
+    def stop_turn(self, process):
+        """End a working agent with every command it started, which a resumed turn would otherwise overlap. Detached work,
+        such as a merge execution, has left its process tree and goes on."""
+        started = process_tree(process.pid)
+        self.stop(process)
+        for number, patience in ((signal.SIGTERM, 5), (signal.SIGKILL, 2)):
+            deadline = time.monotonic() + patience
+            left = running_still(started)
+            for pid in left:
+                try:
+                    os.kill(pid, number)
+                except OSError:
+                    pass
+            while left and time.monotonic() < deadline:
+                time.sleep(.1)
+                left = running_still(started)
+            if not left:
+                return
 
     def read_answers(self):
         try:
@@ -373,14 +393,44 @@ class Gate:
         return process
 
 
+def processes():
+    """The parent and start time of every process."""
+    listing = subprocess.run(['ps', '-axo', 'pid=,ppid=,lstart='], capture_output=True, text=True).stdout
+    rows = (line.split(None, 2) for line in listing.splitlines())
+    return {int(pid): (int(parent), started.strip()) for pid, parent, started in rows}
+
+
+def process_tree(root):
+    """The processes below root with their start times, which tell them from later ones that reuse a PID."""
+    known, found, level = processes(), {}, {root}
+    while level:
+        level = {pid for pid, (parent, _) in known.items() if parent in level and pid not in found}
+        found.update({pid: known[pid][1] for pid in level})
+    return found
+
+
+def running_still(started):
+    if not started:
+        return []
+    known = processes()
+    return [pid for pid, time_started in started.items() if pid in known and known[pid][1] == time_started]
+
+
 def run_to_end(command, *, cwd, env, prompt, log_path, seen_path=None, wanted=None, fresh_log=True,
-               required=(), hold=False):
-    """A gated run the caller waits for: the agent's exit status, or None when it was stopped as no longer wanted."""
+               required=(), hold=False, interrupt=None):
+    """A gated run the caller waits for: the agent's exit status, or None when it was stopped as no longer wanted.
+    `interrupt()` turning true while the agent works ends its turn; the conversation can be resumed."""
     if fresh_log:
         Path(log_path).write_text('')
     gate = Gate(command, cwd=cwd, env=env, log_path=log_path, seen_path=seen_path, wanted=wanted,
                 required=required, hold=hold)
     process = gate.run(gate.spawn(), prompt, lambda old: gate.spawn())
+    while process and interrupt:
+        try:
+            return process.wait(timeout=INTERRUPT_POLL)
+        except subprocess.TimeoutExpired:
+            if interrupt():
+                gate.stop_turn(process)
     return None if process is None else process.wait()
 
 

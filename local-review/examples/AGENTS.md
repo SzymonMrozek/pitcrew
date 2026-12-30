@@ -30,14 +30,16 @@ same request until it merges. Don't ask for fresh approval for routine
 completion work, and don't require the user to resolve comment flags. Preserve
 unrelated edits, keep validation intact, and never merge a withdrawn approval.
 
-Approval workers reserve the repository queue before validation and hold
-their turn through cleanup. An approval delivered while the one ahead still
-executes says so: prepare and execute it right away, and its execution waits
-for the turn. Otherwise don't prepare or validate a later merge while another
-merge owns the queue. Let `--execute-merge-request` run the configured
-merge checks and Worktrunk hooks; don't repeat them immediately beforehand on
-unchanged content. Resume a stopped worker with
-`review --resume-merge-request <id>` from its existing worktree.
+Prepare an approval as soon as you get it, whatever else is in the queue:
+approvals merge in the order they are ready. Leave the local target branch
+where it is, because another approval may be validating against it. Let
+`--execute-merge-request` run the configured merge checks and Worktrunk hooks;
+don't repeat them immediately beforehand on unchanged content. Right after each
+execution, run `review --wait-merge-request <id>`, in the background when your
+shell limits how long a command may run. It returns as soon as the merge lands
+or stops and says why, from any checkout, so don't write your own polling loop.
+Resume a stopped worker with `review --resume-merge-request <id>` from its
+existing worktree.
 
 ## Demo recordings
 

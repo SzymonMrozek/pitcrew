@@ -72,8 +72,12 @@ instructions = "The Worktrunk pre-merge hook runs the affected tests; don't run 
 
 # Seconds a Codex or Antigravity conversation may take to inspect its delivered approval before the queue moves on.
 # pickup-timeout = 600
+# How many approvals agents prepare at the same time. The first one ready merges first.
+# parallel = 3
+# Seconds after which an agent that has not noticed that its merge stopped is told; 0 never tells it.
+# stalled-after = 300
 
-# Optional: validate approvals waiting together as one stacked commit, then merge each one whose final
+# Optional: validate approvals that are ready together as one stacked commit, then merge each one whose final
 # tree matches with env added. {commit} is the stacked commit, {target} the target, {batch} the batch ID.
 # [merge.batch]
 # max = 4

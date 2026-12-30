@@ -25,7 +25,8 @@ from unittest.mock import Mock, patch
 
 TOOL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOL))
-from agent import deliver, deliver_restart, deliver_review, hold_until_finished, require_codex_queue  # noqa: E402
+from agent import (STOP_NOTICES, StalledMerge, deliver, deliver_restart, deliver_review, hold_turn_for_older_execution,
+                   require_codex_queue, unfinished_merge)  # noqa: E402
 import connector_gate  # noqa: E402
 import restart_hook  # noqa: E402
 
@@ -97,9 +98,9 @@ def read_json_safely(path):
 def as_gated_run(fake):
     """Claude deliveries go through connector_gate.run_to_end; this hands a subprocess.run-style fake the command, prompt
     and log that run gets."""
-    def run(command, *, cwd, env, prompt, log_path, seen_path, wanted=None):
+    def run(command, *, cwd, env, prompt, log_path, seen_path, wanted=None, interrupt=None, fresh_log=True):
         assert Path(seen_path).name == 'claude-connectors.json'
-        with open(log_path, 'w') as log:
+        with open(log_path, 'w' if fresh_log else 'a') as log:
             return fake(command, cwd=cwd, env=env, input=prompt, stdout=log).returncode
     return run
 
@@ -2361,9 +2362,8 @@ class ReviewTests(unittest.TestCase):
         duplicate = self.review.request_merge(reviewed, '', '')
         self.assertEqual(request['id'], duplicate['id'])
         self.notify.assert_called_once()
-        self.assertIn('First fetch', request['prompt'])
-        self.assertIn('configured upstream', request['prompt'])
-        self.assertIn('then rebase', request['prompt'])
+        self.assertIn('Rebase this worktree branch onto the local target as it is now', request['prompt'])
+        self.assertIn('Do not fetch into it or integrate its upstream', request['prompt'])
         with self.assertRaisesRegex(ValueError, 'Rebase onto the target'):
             self.review.start_merge(self.review.revision, 'fix(test): prepared', 'Validation still requires the latest target.')
 
@@ -2434,7 +2434,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_launch_detaches_and_does_not_duplicate_a_running_execution(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
-        with patch.object(m.subprocess, 'Popen') as launch:
+        with patch.object(m.subprocess, 'Popen') as launch, patch.object(self.review, 'ready_snapshot', return_value={}):
             launch.return_value.pid = os.getpid()
             result = self.review.launch_merge_request(request['id'], 'fix(test): detached', 'Validation survives its shell.')
             self.assertEqual(result['mergePid'], os.getpid())
@@ -2521,11 +2521,16 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('Do not open review or queue pages in any browser', request['prompt'])
         self.assertIn('the user opens them manually', request['prompt'])
 
-    def test_worker_prompt_polls_the_detached_execution_without_duplicate_attempts(self):
+    def test_worker_prompt_waits_for_the_detached_execution_without_duplicate_attempts(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
         self.assertIn('survives shell time limits', request['prompt'])
         self.assertIn('Do not start another attempt while its mergePid is alive', request['prompt'])
-        self.assertIn('--merge-request ' + request['id'] + ' until merged, or pending with no live mergePid', request['prompt'])
+        self.assertTrue(request['waitCommand'].endswith(' --wait-merge-request ' + request['id']))
+        self.assertIn(request['waitCommand'], request['prompt'])
+        self.assertIn(str(m.AGENT_RUNTIME / 'server.py'), request['waitCommand'], 'A launcher runs whatever build its checkout has')
+        waited = subprocess.run(shlex.split(request['waitCommand']) + ['--wait', '0'], cwd='/', capture_output=True, text=True, timeout=30)
+        self.assertEqual((waited.returncode, waited.stdout.split(':')[0]), (1, 'STOPPED'), waited.stderr)
+        self.assertIn('Do not write your own polling loop', request['prompt'])
         self.assertIn('keep handling the request until it finishes', request['prompt'])
 
     def queued_pair(self):
@@ -2583,6 +2588,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_later_execution_does_not_start_validation_and_history_survives_reapproval(self):
         first, second = self.queued_pair()
+        m.write_json(Path(first['path']), {**first, 'mergePid': os.getpid(), 'readyAt': '2026-10-13T09:00:00+00:00'})
         self.review.session_id = 'other'
         with patch.object(self.review, 'start_merge') as merge:
             with self.assertRaisesRegex(ValueError, 'ahead of this request'):
@@ -2884,13 +2890,13 @@ class ReviewTests(unittest.TestCase):
 
     def test_resume_cli_reuses_stopped_approval_and_rejects_live_or_withdrawn_worker(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
-        m.write_json(Path(request['path']), {**request, 'status': 'blocked', 'workerPid': None, 'pickedUpAt': 'earlier', 'deliveredEarly': True})
+        m.write_json(Path(request['path']), {**request, 'status': 'blocked', 'workerPid': None, 'pickedUpAt': 'earlier', 'preparingAt': 'earlier', 'stoppedAt': 'earlier'})
         argv = ['server.py', '--repo', str(self.root), '--resume-merge-request', request['id']]
         with patch.object(sys, 'argv', argv), patch('sys.stdout', new=io.StringIO()):
             m.main()
         resumed = self.review.merge_request()
         self.assertEqual(resumed['status'], 'pending')
-        self.assertEqual((resumed['pickedUpAt'], resumed['deliveredEarly']), (None, False), 'Redelivery needs a fresh pickup')
+        self.assertEqual({key: resumed[key] for key in m.REDELIVERED}, m.REDELIVERED, 'Redelivery starts over with a fresh pickup and preparation')
         for field in ('id', 'requestedAt', 'snapshotRef', 'snapshotCommit'):
             self.assertEqual(resumed[field], request[field])
         self.assertEqual(self.notify.call_count, 2)
@@ -2907,7 +2913,7 @@ class ReviewTests(unittest.TestCase):
         exited = subprocess.Popen(['true'])
         exited.wait()
         session_path, handoff_path = store / f'{self.review.session_id}.json', store / f'{self.review.session_id}-review-handoff.json'
-        failed = {**request, 'status': 'blocked', 'summary': 'Tests failed', 'workerPid': exited.pid, 'pickedUpAt': 'earlier', 'deliveredEarly': True}
+        failed = {**request, 'status': 'blocked', 'summary': 'Tests failed', 'workerPid': exited.pid, 'pickedUpAt': 'earlier', 'preparingAt': 'earlier', 'stoppedAt': 'earlier'}
         session = m.read_json(session_path, {})
 
         def refused(reason):
@@ -2997,7 +3003,10 @@ class ReviewTests(unittest.TestCase):
     def test_real_delivery_launches_second_worker_only_after_first_finishes(self):
         self.check_delivery_queue(cancel_later=False)
 
-    def check_delivery_queue(self, cancel_later):
+    def test_real_deliveries_prepare_at_the_same_time_up_to_the_limit(self):
+        self.check_delivery_queue(cancel_later=False, parallel=2)
+
+    def check_delivery_queue(self, cancel_later, parallel=1):
         first, second = self.queued_pair()
         cli = self.review.store / 'fake-worker'
         cli.write_text('''#!/usr/bin/env python3
@@ -3010,12 +3019,7 @@ prompt = sys.argv[sys.argv.index("--message") + 1] if sys.argv[1] == "queue" els
 path = Path(re.search(r" at (.*?) and verify", prompt).group(1))
 request = json.loads(path.read_text())
 with (path.parent / 'queue.lock').open('a') as lock:
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        pass
-    else:
-        raise AssertionError('Agent started without a queue reservation')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # Raises when a preparing approval holds the merge turn.
 (path.parent / (request['id'] + '-started')).touch()
 deadline = time.monotonic() + 10
 while not (path.parent / 'release').exists():
@@ -3032,6 +3036,7 @@ if '--output-last-message' in sys.argv:
         cli.chmod(0o755)
         for request in (first, second):
             request['agent'] = {**request['agent'], 'cli': str(cli)}
+            request['parallel'] = parallel
             request['prompt'] = request['prompt'].replace(first['path'], request['path'])
             m.write_json(Path(request['path']), request)
         processes = []
@@ -3052,13 +3057,17 @@ if '--output-last-message' in sys.argv:
                 if time.monotonic() > deadline:
                     self.fail('Queue state did not arrive')
                 time.sleep(.05)
-        # Launch later delivery first: arrival order, not process scheduling, wins.
-        later = launch(second)
-        until(lambda: m.read_json(Path(second['path']), {})['delivery'] == 'queued')
         earlier = launch(first)
         until(lambda: (self.review.store / (first['id'] + '-started')).exists())
-        self.assertFalse((self.review.store / (second['id'] + '-started')).exists())
-        self.assertEqual(self.review.merge_queue()['current'], first['id'])
+        later = launch(second)
+        if parallel > 1:
+            until(lambda: (self.review.store / (second['id'] + '-started')).exists())
+        else:
+            until(lambda: m.read_json(Path(second['path']), {})['delivery'] == 'queued')
+            self.assertFalse((self.review.store / (second['id'] + '-started')).exists())
+        queue = self.review.merge_queue()
+        self.assertEqual((queue['current'], [entry['phase'] for entry in queue['pending']]),
+                         (None, ['preparing', 'preparing' if parallel > 1 else 'waiting']))
         if cancel_later:
             m.write_json(Path(second['path']), {**m.read_json(Path(second['path']), {}), 'status': 'cancelled'})
             later.wait(timeout=5)
@@ -3109,7 +3118,8 @@ if '--output-last-message' in sys.argv:
             request = {'id': f'{number:024x}', 'status': 'pending', 'branch': f'feature-{number}', 'target': 'main',
                        'requestedAt': f'2026-01-01T00:00:0{number}+00:00', 'sessionId': f'session-{number}', 'title': f'fix(test): change {number}',
                        'snapshotBase': base, 'snapshotCommit': self.approved_commit(base, path, text),
-                       'path': str(self.review.store / f'session-{number}-merge-request.json'), 'workerPid': os.getpid()}
+                       'path': str(self.review.store / f'session-{number}-merge-request.json'), 'workerPid': os.getpid(),
+                       'mergePid': os.getpid(), 'readyAt': f'9999-01-01T00:00:0{number}+00:00'}
             m.write_json(Path(request['path']), request)
             requests.append(request)
         return requests
@@ -3123,12 +3133,14 @@ if '--output-last-message' in sys.argv:
         config = m.load_config(self.root)
         self.assertEqual(config['merge']['batch'], {'max': 1, 'command': [], 'env': {}})
         self.assertEqual(config['merge']['pickup-timeout'], 600)
+        self.assertEqual((config['merge']['parallel'], config['merge']['stalled-after']), (3, 300))
         settings = self.root / 'review.toml'
         os.environ['LOCAL_REVIEW_CONFIG'] = str(settings)
         settings.write_text('[merge.batch]\nmax = 3\ncommand = ["validate", "{commit}"]\n')
         self.assertEqual(m.load_config(self.root)['merge']['batch'], {'max': 3, 'command': ['validate', '{commit}'], 'env': {}})
         for text in ('[merge.batch]\nmax = 3\ncommand = ["validate"]\n', '[merge.batch]\nmax = 0\n',
-                     '[merge.batch]\nenv = { SKIP = 1 }\n', '[merge.batch]\nsize = 2\n', '[merge]\npickup-timeout = -1\n'):
+                     '[merge.batch]\nenv = { SKIP = 1 }\n', '[merge.batch]\nsize = 2\n', '[merge]\npickup-timeout = -1\n',
+                     '[merge]\nparallel = 0\n', '[merge]\nparallel = true\n', '[merge]\nstalled-after = -1\n', '[merge]\nstalled-after = "5m"\n'):
             settings.write_text(text)
             with self.assertRaises(ValueError, msg=text):
                 m.load_config(self.root)
@@ -3156,14 +3168,19 @@ if '--output-last-message' in sys.argv:
         self.assertEqual((failing['status'], [m['id'] for m in failing['members']]), ('failed', [conflicting['id'], later['id']]))
         self.assertEqual(m.validated_batch_env(self.review.store, config, later['id'], failing['members'][1]['tree']), (None, {}))
 
-    def test_batch_needs_two_members_and_the_queue_turn(self):
+    def test_batch_needs_two_ready_members_and_takes_what_their_agents_prepared(self):
         first, second = self.queued_batch(('a.txt', 'a\n'), ('b.txt', 'b\n'))
         config = self.batch_config(['true', '{commit}'])
-        self.assertIsNone(m.validate_batch(self.review.store, self.root, config, second['id']), 'Only the head of the queue forms a batch')
+        self.assertIsNone(m.validate_batch(self.review.store, self.root, config, 'missing'), 'Only an active approval forms a batch')
         self.assertIsNone(m.validate_batch(self.review.store, self.root, self.batch_config(['true', '{commit}'], max_size=1), first['id']))
-        m.write_json(Path(second['path']), {**second, 'status': 'cancelled'})
-        self.assertIsNone(m.validate_batch(self.review.store, self.root, config, first['id']))
+        for fields in ({'status': 'cancelled'}, {'mergePid': None, 'readyAt': None}):
+            m.write_json(Path(second['path']), {**second, **fields})
+            self.assertIsNone(m.validate_batch(self.review.store, self.root, config, first['id']), 'A batch never waits for or guesses unfinished work')
         self.assertFalse((self.review.store / 'batches').exists() and any((self.review.store / 'batches').glob('*.json')))
+        prepared = self.approved_commit(self.git('rev-parse', 'main'), 'b.txt', 'b with the tests its agent added\n')
+        m.write_json(Path(second['path']), {**second, 'readyCommit': prepared, 'readyBase': self.git('rev-parse', 'main')})
+        batch = m.validate_batch(self.review.store, self.root, config, first['id'])
+        self.assertEqual(self.git('show', batch['commit'] + ':b.txt'), 'b with the tests its agent added')
 
     def test_merge_adds_batch_environment_only_for_the_validated_tree(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
@@ -3236,61 +3253,425 @@ if '--output-last-message' in sys.argv:
             deliver(request['path'])
         self.assertEqual(self.review.merge_request()['status'], 'merged')
 
-    def test_next_approval_is_delivered_early_and_keeps_its_turn_until_merged(self):
+    def exited_pid(self):
+        process = subprocess.Popen(['true'])
+        process.wait()
+        return process.pid
+
+    def update(self, request, **fields):
+        m.write_json(Path(request['path']), {**m.read_json(Path(request['path']), {}), **fields})
+
+    def test_approvals_merge_in_the_order_they_are_ready_and_preparing_ones_hold_up_nobody(self):
         first, second = self.queued_pair()
-        m.write_json(Path(first['path']), {**first, 'status': 'working', 'mergePid': os.getpid()})
-        prompts = []
-        def queued(command, **kwargs):
-            prompts.append(command[command.index('--message') + 1])
-            return subprocess.CompletedProcess(command, 0)
-        with patch('agent.subprocess.run', side_effect=queued):
-            with m.queue_slot(self.review.store, first['id']):
-                worker = threading.Thread(target=deliver, args=(second['path'],))
-                worker.start()
-                deadline = time.monotonic() + 5
-                while not prompts and time.monotonic() < deadline:
-                    time.sleep(.05)
-                self.assertEqual(len(prompts), 1, 'The next approval prepares while the one ahead validates')
-                self.assertIn(m.EARLY_TURN, prompts[0])
-                self.assertNotIn(m.RESERVED_TURN, prompts[0])
-                self.assertIn(m.EARLY_TARGET, prompts[0])
-                self.assertNotIn(m.UPDATE_TARGET, prompts[0], 'Moving the target would fail the validation ahead')
-                self.assertTrue(m.read_json(Path(second['path']), {})['deliveredEarly'])
-                self.assertEqual(m.read_json(self.review.store / 'queue-owner.json', {})['id'], first['id'])
-                self.assertEqual([r['phase'] for r in self.review.merge_queue()['pending']], ['merging', 'preparing'])
-                m.write_json(Path(first['path']), {**m.read_json(Path(first['path']), {}), 'status': 'merged', 'mergePid': None})
-            deadline = time.monotonic() + 5
-            while m.read_json(self.review.store / 'queue-owner.json', {}).get('id') != second['id'] and time.monotonic() < deadline:
-                time.sleep(.05)
-            self.assertEqual(m.read_json(self.review.store / 'queue-owner.json', {})['id'], second['id'], 'It takes its turn after the first')
-            self.assertTrue(worker.is_alive(), 'It holds the turn until its own merge finishes')
-            m.write_json(Path(second['path']), {**m.read_json(Path(second['path']), {}), 'status': 'merged'})
-            worker.join(timeout=5)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(len(prompts), 1, 'Early delivery is not repeated at the turn')
+        third = {**second, 'id': 'c' * 24, 'sessionId': 'third', 'path': str(self.review.store / 'third-merge-request.json')}
+        m.write_json(Path(third['path']), third)
+        for request in (first, second, third):
+            self.update(request, workerPid=os.getpid(), preparingAt='2026-01-01T00:00:00+00:00')
+        self.update(third, mergePid=os.getpid(), readyAt='2026-01-01T00:05:00+00:00')
+        self.update(second, mergePid=os.getpid(), readyAt='2026-01-01T00:06:00+00:00')
+        self.assertEqual([(r['id'], r['phase'], r['position']) for r in self.review.merge_queue()['pending']],
+                         [(third['id'], 'ready', 1), (second['id'], 'ready', 2), (first['id'], 'preparing', 3)])
+        with self.assertRaisesRegex(ValueError, 'ahead of this request'):
+            with m.queue_slot(self.review.store, second['id']):
+                self.fail('The one that was ready first merges first')
+        order = []
+        def execute(request):
+            with m.queue_slot(self.review.store, request['id'], wait=True):
+                order.append(request['id'])
+                queue = self.review.merge_queue()
+                self.assertEqual((queue['current'], queue['pending'][0]['phase']), (request['id'], 'merging'))
+                self.update(request, status='merged', mergePid=None)
+        waiting = [threading.Thread(target=execute, args=(request,)) for request in (second, third)]
+        for thread in waiting:
+            thread.start()
+        for thread in waiting:
+            thread.join(timeout=10)
+        self.assertEqual(order, [third['id'], second['id']], 'The approval still being prepared came first and held up neither')
         self.assertFalse((self.review.store / 'queue-owner.json').exists())
 
-    def test_waiting_execution_starts_only_at_its_turn(self):
+    def test_a_ready_approval_withdrawn_while_it_waits_never_gets_the_turn(self):
         first, second = self.queued_pair()
-        m.write_json(Path(second['path']), {**second, 'workerPid': os.getpid()})
-        with m.queue_slot(self.review.store, first['id']):
-            started = []
-            waiter = threading.Thread(target=lambda: (m.wait_for_queue_turn(self.review.store, second['id'], poll=.05), started.append(True)))
-            waiter.start()
-            time.sleep(.3)
-            self.assertFalse(started)
-        m.write_json(self.review.store / 'queue-owner.json', {'id': second['id'], 'pid': os.getpid()})
-        waiter.join(timeout=5)
-        self.assertEqual(started, [True])
-        exited = subprocess.Popen([sys.executable, '-c', 'pass'])
-        exited.wait()
-        (self.review.store / 'queue-owner.json').unlink()
-        m.write_json(Path(second['path']), {**second, 'workerPid': exited.pid})
-        with self.assertRaisesRegex(ValueError, 'Resume the same request'):
-            m.wait_for_queue_turn(self.review.store, second['id'], poll=.01)
-        m.write_json(Path(second['path']), {**second, 'status': 'cancelled'})
-        with self.assertRaisesRegex(ValueError, 'pending approval'):
-            m.wait_for_queue_turn(self.review.store, second['id'], poll=.01)
+        self.update(second, mergePid=os.getpid(), readyAt='2026-01-01T00:05:00+00:00')
+        failures = []
+        def execute():
+            try:
+                with m.queue_slot(self.review.store, second['id'], wait=True):
+                    failures.append('merged')
+            except ValueError as error:
+                failures.append(str(error))
+        with patch.object(m, 'merge_left_running', return_value=True):
+            waiting = threading.Thread(target=execute)
+            waiting.start()
+            time.sleep(.2)
+            self.assertEqual(failures, [])
+            self.update(second, status='cancelled')
+            waiting.join(timeout=5)
+        self.assertEqual(failures, ['No matching active approval in the merge queue'])
+
+    def test_a_stopped_attempt_gives_its_turn_to_the_next_ready_approval(self):
+        self.write('.config/local-review.toml', "[merge]\ncommand = ['git', 'status']\n[[merge.checks]]\ncommand = ['false']\n")
+        self.review = m.Review(self.root, 'main')
+        self.review.record_agent()
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        self.update(request, workerPid=os.getpid(), preparingAt='2026-01-01T00:00:00+00:00', readyAt='2026-01-01T00:01:00+00:00')
+        (behind,) = self.queued_batch(('b.txt', 'b\n'))
+        with self.assertRaisesRegex(ValueError, 'Merge attempt failed'):
+            self.review.execute_merge_request(request['id'], 'fix(test): broken', 'Fails its check.')
+        stopped = self.review.merge_request()
+        self.assertEqual((stopped['status'], stopped['mergePid'], stopped['readyAt'], stopped['stopSeenAt']), ('pending', None, None, None))
+        self.assertTrue(stopped['stoppedAt'])
+        self.assertIn('Command failed: false', stopped['summary'])
+        self.assertEqual([(r['id'], r['phase']) for r in self.review.merge_queue()['pending']], [(behind['id'], 'ready'), (request['id'], 'stopped')])
+        with m.queue_slot(self.review.store, behind['id']):
+            pass
+
+    def test_no_merge_starts_while_a_command_whose_worker_exited_still_runs(self):
+        first, second = self.queued_pair()
+        leader = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys; print(subprocess.Popen([sys.executable, "-c", '
+                                   '"import time; time.sleep(60)"], stdout=subprocess.DEVNULL).pid, flush=True)'], stdout=subprocess.PIPE, text=True, start_new_session=True)
+        command_pid = int(leader.stdout.readline())
+        self.addCleanup(lambda: m.process_alive(command_pid) and os.kill(command_pid, signal.SIGKILL))
+        leader.wait()
+        leader.stdout.close()
+        self.update(first, status='working', workerPid=os.getpid(), mergePid=leader.pid, mergingAt=datetime.now().astimezone().isoformat())
+        self.update(second, mergePid=os.getpid(), readyAt='2026-01-01T00:05:00+00:00')
+        with self.assertRaisesRegex(ValueError, 'ahead of this request'):
+            with m.queue_slot(self.review.store, second['id']):
+                self.fail('Two merges must never run at the same time')
+        self.assertEqual(m.settle_interrupted_merge(first['path'])['status'], 'working', 'It may still land')
+        self.assertIsNone(m.merge_outcome(m.read_json(Path(first['path']), None)))
+        self.update(first, status='pending', executionLog='/logs/execution.log')
+        with patch.object(m.subprocess, 'Popen') as retry, self.assertRaisesRegex(ValueError, 'previous attempt still runs'):
+            self.review.launch_merge_request(first['id'], 'fix(test): change', 'Description')
+        retry.assert_not_called()
+        self.assertEqual(self.review.merge_request()['mergePid'], leader.pid, 'The queue still sees the command')
+        self.update(first, status='working')
+        self.update(first, mergingAt='2026-01-01T00:00:00+00:00')
+        with m.queue_slot(self.review.store, second['id']):
+            pass  # An old record's process group ID belongs to something else by now.
+        os.kill(command_pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while m.process_group_alive(leader.pid) and time.monotonic() < deadline:
+            time.sleep(.05)
+        settled = m.settle_interrupted_merge(first['path'])
+        self.assertEqual((settled['status'], settled['mergePid'], settled['summary']), ('pending', None, m.INTERRUPTED))
+        self.assertTrue(settled['stoppedAt'])
+
+    def test_agents_prepare_up_to_the_limit_in_approval_order_and_a_ready_one_frees_its_place(self):
+        first, second = self.queued_pair()
+        third = {**second, 'id': 'c' * 24, 'requestedAt': '9999-01-02T00:00:00+00:00', 'path': str(self.review.store / 'third-merge-request.json')}
+        m.write_json(Path(third['path']), third)
+        for request in (first, second, third):
+            self.update(request, workerPid=os.getpid())
+        start = lambda request, limit=2: m.start_preparing(self.review.store, request['id'], limit)
+        self.assertFalse(start(third), 'Two approvals came first')
+        self.assertEqual((start(first), start(second), start(third)), (True, True, False))
+        self.update(first, mergePid=os.getpid(), readyAt='2026-01-01T00:05:00+00:00')
+        self.assertTrue(start(third), 'The first is ready, so its agent no longer prepares')
+        self.update(third, preparingAt=None)
+        self.update(first, mergePid=None, readyAt=None, stoppedAt='2026-01-01T00:06:00+00:00')
+        self.assertFalse(start(third), 'The agent of a stopped attempt works on it again')
+        self.update(third, preparingAt='2026-01-01T00:05:30+00:00')
+        self.assertEqual(sum(m.preparing(r) for r in m.active_requests(self.review.store)), 3, 'It goes on although its place was taken meanwhile')
+        fourth = {**third, 'id': 'd' * 24, 'requestedAt': '9999-01-03T00:00:00+00:00', 'path': str(self.review.store / 'fourth-merge-request.json'), 'preparingAt': None}
+        m.write_json(Path(fourth['path']), {**fourth, 'workerPid': os.getpid()})
+        self.assertFalse(start(fourth))
+        self.update(first, mergePid=os.getpid(), readyAt='2026-01-01T00:07:00+00:00')
+        self.assertFalse(start(fourth), 'Two still prepare, so nobody else starts')
+        self.update(first, mergePid=None, readyAt=None)
+        self.update(fourth, status='cancelled')
+        self.update(third, preparingAt=None)
+        self.update(second, workerPid=self.exited_pid())
+        self.assertTrue(start(third), 'A delivery that died prepares nothing')
+        self.update(third, status='cancelled')
+        with self.assertRaisesRegex(ValueError, 'No matching active approval'):
+            start(third)
+
+    def test_an_execution_of_an_older_build_gets_the_turn_from_its_delivery_process(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        execution = subprocess.Popen(['sleep', '30'])
+        self.addCleanup(execution.kill)
+        self.update(request, mergePid=execution.pid)
+        holder = threading.Thread(target=hold_turn_for_older_execution, args=(Path(request['path']), request, .05))
+        holder.start()
+        owner = {}
+        deadline = time.monotonic() + 5
+        while not owner and time.monotonic() < deadline:
+            owner = m.read_json(self.review.store / 'queue-owner.json', {})
+            time.sleep(.02)
+        self.assertEqual((owner['id'], owner['pid'], owner['conversation']['sessionId']), (request['id'], os.getpid(), 'original-codex-chat'))
+        execution.kill()
+        execution.wait()
+        self.update(request, status='merged')
+        holder.join(timeout=5)
+        self.assertFalse(holder.is_alive())
+        self.assertFalse((self.review.store / 'queue-owner.json').exists())
+
+    def test_an_approval_saved_by_an_older_build_is_delivered_with_the_current_rules(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        older = ('The delivery process has reserved the repository merge queue. Inspect the request and queue to confirm that reservation is still alive. '
+                 'Keep the reservation through preparation, validation and cleanup. '
+                 'First fetch the merge target’s configured upstream if it has one. Integrate its latest commits into the local target '
+                 'without dropping local commits. If the target has no configured upstream, use its latest local commit. ')
+        saved = {**request, 'prompt': request['prompt'].replace(m.PREPARE_NOW + m.KEEP_TARGET, older)}
+        self.assertIn('has reserved the repository merge queue', saved['prompt'])
+        self.assertEqual(m.delivery_prompt(saved), request['prompt'])
+
+    def wait_command(self, request, *args, cwd=None, option='--wait-merge-request'):
+        return subprocess.run([sys.executable, str(TOOL / 'server.py'), option, request['id'], *args], cwd=cwd or self.root,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_waiting_for_a_merge_works_from_any_checkout_and_says_how_it_ended(self):
+        elsewhere = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
+        self.git('worktree', 'add', '-q', '--detach', str(elsewhere / 'main'), 'main')
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        wait = lambda *args: self.wait_command(request, *args, cwd=elsewhere / 'main')
+        idle = wait()
+        self.assertEqual((idle.returncode, idle.stdout.split(':')[0]), (1, 'STOPPED'), idle.stderr)
+        self.assertIn('no execution is running', idle.stdout)
+        self.update(request, mergePid=os.getpid(), readyAt='2026-01-01T00:05:00+00:00')
+        running = wait('--wait', '0')
+        self.assertEqual((running.returncode, running.stdout.splitlines()[-1].split(':')[0]), (3, 'RUNNING'), running.stderr)
+        self.update(request, **m.stopped_fields('SwiftLint: line too long'), executionLog='/logs/execution.log')
+        with patch.dict(os.environ, {'CODEX_THREAD_ID': 'someone-else'}):
+            self.assertEqual(wait().returncode, 1)
+        self.assertIsNone(self.review.merge_request()['stopSeenAt'], 'Somebody else looking does not mean its agent knows')
+        stopped = wait()
+        self.assertEqual(stopped.returncode, 1)
+        for text in ('without merging and nothing is running', '/logs/execution.log', 'SwiftLint: line too long'):
+            self.assertIn(text, stopped.stdout)
+        self.assertTrue(self.review.merge_request()['stopSeenAt'])
+        self.update(request, status='merged', mergedCommit='a' * 40)
+        merged = wait()
+        self.assertEqual((merged.returncode, merged.stdout), (0, f'MERGED: feature landed on main as {"a" * 12}.\n'))
+        self.assertEqual(self.wait_command({'id': 'f' * 24}).returncode, 2)
+
+    def test_waiting_never_waits_for_an_execution_that_holds_its_approval(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        wait = lambda: m.wait_for_merge(self.review.store, request['id'], 0, 'local-review', report=said.append)
+        with Path(request['path']).with_suffix('.lock').open('a') as lock:
+            m.fcntl.flock(lock, m.fcntl.LOCK_EX)
+            for pid in (os.getpid(), self.exited_pid()):
+                m.write_json(Path(request['path']), {**request, 'mergePid': pid, 'readyAt': '2026-01-01T00:05:00+00:00'})
+                said, started = [], time.monotonic()
+                self.assertEqual(wait(), 3)
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertIn('RUNNING', said[-1])
+        said = []
+        self.assertEqual(wait(), 1)
+        self.assertIn(m.INTERRUPTED, said[-1])
+
+    def test_waiting_returns_when_the_execution_dies_without_a_word(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        execution = subprocess.Popen(['sleep', '30'], start_new_session=True)
+        self.addCleanup(execution.kill)
+        self.update(request, workerPid=os.getpid(), mergePid=execution.pid, readyAt='2026-01-01T00:05:00+00:00')
+        said, status = [], []
+        waiting = threading.Thread(target=lambda: status.append(m.wait_for_merge(self.review.store, request['id'], 20, 'local-review', poll=.05, report=said.append)))
+        waiting.start()
+        time.sleep(.3)
+        self.assertEqual((status, said), ([], ['Ready. Approvals that merge before it: 0.']))
+        execution.kill()
+        execution.wait()
+        waiting.join(timeout=5)
+        self.assertEqual(status, [1])
+        self.assertIn(m.INTERRUPTED, said[-1])
+
+    def test_a_request_can_be_inspected_from_any_checkout(self):
+        elsewhere = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
+        self.git('worktree', 'add', '-q', '--detach', str(elsewhere / 'main'), 'main')
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        inspect = lambda: self.wait_command(request, cwd=elsewhere / 'main', option='--merge-request')
+        shown = inspect()
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertEqual((json.loads(shown.stdout)['id'], json.loads(shown.stdout)['changedSinceApproval']), (request['id'], False))
+        self.assertTrue(self.review.merge_request()['pickedUpAt'])
+        self.git('checkout', '-q', '-b', 'moved-on')
+        gone = json.loads(inspect().stdout)
+        self.assertEqual((gone['id'], gone['worktree']), (request['id'], 'gone or on another branch'))
+
+    def claude_approval(self, stalled_after=1):
+        with patch.dict(os.environ, {'CLAUDECODE': '1', 'CLAUDE_CODE_SESSION_ID': 'claude-chat'}), patch.object(m.shutil, 'which', return_value='/fake/claude'):
+            self.review.record_agent()
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        self.update(request, stalledAfter=stalled_after)
+        return self.review.merge_request()
+
+    def assistant_event(self, seconds=0):
+        return json.dumps({'type': 'assistant', 'timestamp': (datetime.now().astimezone() + timedelta(seconds=seconds)).isoformat()}) + '\n'
+
+    def test_a_turn_that_goes_on_waiting_for_a_stopped_merge_is_ended_and_told_why(self):
+        """The real gate and a CLI that waits blindly, as two agents did for two hours each."""
+        request = self.claude_approval()
+        cli, runs = self.review.store / 'claude', self.review.store / 'runs'
+        runs.mkdir()
+        cli.write_text(f'''#!{sys.executable}
+import json, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+runs, path = Path({str(runs)!r}), Path({request['path']!r})
+def say(event):
+    print(json.dumps(event), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    if message['type'] == 'control_request':
+        say({{'type': 'control_response', 'response': {{'request_id': message['request_id'], 'subtype': 'success',
+             'response': {{'mcpServers': [{{'name': 'claude.ai Figma', 'status': 'connected', 'scope': 'claudeai'}}]}}}}}})
+        continue
+    number = len(list(runs.glob('*.txt')))
+    (runs / f'{{number}}.txt').write_text(json.dumps(message))
+    saved = json.loads(path.read_text())
+    if number == 0:
+        command = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        detached = subprocess.run(['sh', '-c', 'sleep 60 >/dev/null 2>&1 & echo $!'], capture_output=True, text=True).stdout
+        (runs / 'pids').write_text(f'{{command.pid}} {{detached}}')
+        say({{'type': 'assistant', 'timestamp': datetime.now(timezone.utc).isoformat()}})
+        time.sleep(.1)
+        saved.update(status='pending', stoppedAt=datetime.now(timezone.utc).isoformat(), stopSeenAt=None, summary='SwiftLint: line too long')
+        path.write_text(json.dumps(saved))
+        while True:
+            say({{'type': 'tool_progress'}})
+            time.sleep(.2)
+    saved.update(status='merged')
+    path.write_text(json.dumps(saved))
+    say({{'type': 'result', 'result': 'Fixed the line and merged.'}})
+    break
+''')
+        cli.chmod(0o755)
+        self.update(request, agent={**request['agent'], 'cli': str(cli)})
+        started = time.monotonic()
+        with patch.object(connector_gate, 'POLL', .05), patch.object(connector_gate, 'INTERRUPT_POLL', .1):
+            deliver(request['path'])
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(self.review.merge_request()['status'], 'merged')
+        self.assertEqual(len(list(runs.glob('*.txt'))), 2)
+        told = (runs / '1.txt').read_text()
+        for text in ('stopped at', 'SwiftLint: line too long', 'Your previous turn was still waiting', '--wait-merge-request ' + request['id']):
+            self.assertIn(text, told)
+        self.assertIn('tool_progress', (self.review.store / (request['id'] + '-agent.log')).read_text(), 'The log keeps the turn that was ended')
+        command, detached = map(int, (runs / 'pids').read_text().split())
+        self.addCleanup(lambda: m.process_alive(detached) and os.kill(detached, signal.SIGKILL))
+        self.assertFalse(m.process_alive(command), 'A command in a session of its own would overlap the resumed turn')
+        self.assertTrue(m.process_alive(detached), 'Detached work, such as a merge execution, goes on')
+
+    def test_a_stop_is_only_brought_up_when_its_agent_missed_it(self):
+        request = self.claude_approval(stalled_after=60)
+        log = self.review.store / 'agent.log'
+        stop = lambda ago, **fields: self.update(request, **m.stopped_fields('Failed') | {
+            'stoppedAt': (datetime.now().astimezone() - timedelta(seconds=ago)).isoformat(), **fields})
+        stalled = lambda: StalledMerge(request['path'], log).unnoticed()
+        log.write_text(self.assistant_event(-300))
+        stop(30)
+        self.assertFalse(stalled(), 'It may be about to look')
+        stop(90)
+        self.assertTrue(stalled())
+        stop(90, stopSeenAt='2026-01-01T00:00:00+00:00')
+        self.assertFalse(stalled(), 'It asked for the request, so it knows')
+        stop(200)
+        log.write_text(self.assistant_event(-90))
+        self.assertFalse(stalled(), 'It did something since, such as starting a long test run')
+        stop(900)
+        log.write_text(self.assistant_event(-400))
+        self.assertTrue(stalled(), 'Nothing for far longer than a test run takes')
+        stop(900, stalledAfter=0)
+        self.assertFalse(stalled(), 'Turned off')
+        self.update(request, stalledAfter=60, mergePid=os.getpid())
+        self.assertFalse(stalled(), 'A new attempt runs')
+
+    def run_claude_turns(self, request, *turns):
+        prompts = []
+        def resumed(command, **kwargs):
+            prompts.append(kwargs['input'])
+            turns[min(len(prompts), len(turns)) - 1](kwargs['stdout'])
+            return subprocess.CompletedProcess(command, 0)
+        with patch('agent.connector_gate.run_to_end', side_effect=as_gated_run(resumed)):
+            deliver(request['path'])
+        return prompts
+
+    def test_a_merge_that_stops_after_its_agents_turn_ended_goes_back_to_the_agent(self):
+        request = self.claude_approval()
+        def leaves_it_running(log):
+            log.write(self.assistant_event())
+            log.write(json.dumps({'type': 'result', 'result': 'The merge runs; I will report back.'}) + '\n')
+            time.sleep(.05)
+            self.update(request, **m.stopped_fields('Tests failed'))
+        prompts = self.run_claude_turns(request, leaves_it_running, lambda _: self.update(request, status='merged'))
+        self.assertEqual(len(prompts), 2)
+        self.assertIn('Tests failed', prompts[1])
+        self.assertNotIn('Your previous turn was still waiting', prompts[1])
+        self.assertEqual(self.review.merge_request()['status'], 'merged')
+
+    def test_an_agent_that_ends_its_turn_with_a_question_after_a_stop_is_left_alone(self):
+        request = self.claude_approval()
+        def asks(log):
+            self.update(request, **m.stopped_fields('The snapshot changed'))
+            time.sleep(.05)
+            log.write(self.assistant_event())
+            log.write(json.dumps({'type': 'result', 'result': 'Should the empty state keep its button?'}) + '\n')
+        self.assertEqual(len(self.run_claude_turns(request, asks)), 1)
+        saved = self.review.merge_request()
+        self.assertEqual((saved['status'], saved['summary']), ('blocked', 'Should the empty state keep its button?'))
+
+    def test_an_agent_that_never_fixes_its_merge_is_told_a_limited_number_of_times(self):
+        request = self.claude_approval()
+        prompts = self.run_claude_turns(request, lambda _: self.update(request, **m.stopped_fields('Still broken')))
+        self.assertEqual(len(prompts), 1 + STOP_NOTICES)
+        self.assertEqual(self.review.merge_request()['status'], 'blocked')
+
+    def test_a_codex_conversation_is_told_once_per_stopped_attempt(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        self.update(request, stalledAfter=60)
+        messages, ticks = [], []
+        def queued(command, **kwargs):
+            messages.append(command[command.index('--message') + 1])
+            return subprocess.CompletedProcess(command, 0)
+        def tick(_):
+            ticks.append(True)
+            if len(ticks) in (1, 4):
+                self.update(request, **m.stopped_fields(f'Tests failed {len(ticks)}') | {'stoppedAt': '2026-01-01T00:00:00+00:00'})
+            elif len(ticks) == 7:
+                self.update(request, status='merged')
+        with patch('agent.subprocess.run', side_effect=queued), patch('agent.time.sleep', side_effect=tick):
+            deliver(request['path'])
+        self.assertEqual(len(messages), 3)
+        self.assertIn('Tests failed 1', messages[1])
+        self.assertIn('Tests failed 4', messages[2])
+
+    def codex_stops(self, returncode, again):
+        """Deliver to a Codex conversation whose merge stops, and stops again after each notice when `again`."""
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        self.update(request, stalledAfter=60)
+        messages, now = [], [1000.0]
+        def queued(command, **kwargs):
+            messages.append(command[command.index('--message') + 1])
+            if len(messages) > 1:
+                kwargs['stdout'].write('Codex is not running\n' if returncode else '')
+            return subprocess.CompletedProcess(command, returncode if len(messages) > 1 else 0)
+        def tick(_):
+            now[0] += 30
+            saved = self.review.merge_request()
+            if not saved.get('stoppedAt') or again and saved.get('stopSeenAt'):
+                self.update(request, **m.stopped_fields('Tests failed') | {'stoppedAt': '2026-01-01T00:00:00+00:00'})
+            self.assertLess(now[0], 5000, 'It never ends')
+        with patch('agent.subprocess.run', side_effect=queued), patch('agent.time.sleep', side_effect=tick), patch('agent.time.monotonic', side_effect=lambda: now[0]):
+            deliver(request['path'])
+        return messages, self.review.merge_request()
+
+    def test_a_notice_that_cannot_be_sent_is_sent_again_and_then_needs_attention(self):
+        messages, saved = self.codex_stops(returncode=1, again=False)
+        self.assertEqual(len(messages), 1 + STOP_NOTICES)
+        self.assertEqual((saved['status'], saved['delivery'], saved['stopSeenAt']), ('blocked', 'failed', None))
+        for text in ('could not be sent', 'Codex is not running', 'Tests failed'):
+            self.assertIn(text, saved['summary'])
+
+    def test_a_codex_merge_that_keeps_stopping_unnoticed_needs_attention(self):
+        messages, saved = self.codex_stops(returncode=0, again=True)
+        self.assertEqual(len(messages), 1 + STOP_NOTICES)
+        self.assertEqual(saved['status'], 'blocked')
+        for text in (f'was told {STOP_NOTICES} times', 'Tests failed'):
+            self.assertIn(text, saved['summary'])
 
     def test_execution_rebases_prepared_changes_onto_an_advanced_target(self):
         self.write('notes.txt', 'uncommitted approved file\n')
@@ -3698,7 +4079,7 @@ if '--output-last-message' in sys.argv:
         self.assertNotEqual(self.review.request_merge(self.review.approval_revision(), '', '')['id'], request['id'],
                             'Approving again works once the withdrawn attempt ended')
 
-    def test_withdrawn_conversation_approval_keeps_the_queue_until_its_execution_exits(self):
+    def test_withdrawn_conversation_approval_is_followed_until_its_execution_exits(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
         execution = subprocess.Popen(['sleep', '30'])
         self.addCleanup(execution.kill)
@@ -3708,13 +4089,14 @@ if '--output-last-message' in sys.argv:
             if current['status'] != 'cancelled':
                 m.write_json(Path(request['path']), {**current, 'status': 'cancelled', 'pickedUpAt': 'now', 'mergePid': execution.pid})
                 return
-            held.append((self.review.store / 'queue-owner.json').exists())
+            held.append(m.process_alive(execution.pid))
             if len(held) == 2:
                 execution.kill()
                 execution.wait()
         with patch('agent.subprocess.run', return_value=subprocess.CompletedProcess([], 0)), patch('agent.time.sleep', side_effect=tick):
             deliver(request['path'])
         self.assertEqual(held, [True, True], 'The batch of a withdrawn approval still runs in its execution')
+        self.assertFalse(m.process_alive(execution.pid))
         self.assertFalse((self.review.store / 'queue-owner.json').exists())
 
     def test_withdrawal_is_refused_once_the_batch_finished_and_the_merge_command_runs(self):
@@ -4072,7 +4454,7 @@ if '--output-last-message' in sys.argv:
             deliver_review(retry['path'])
         self.assertEqual((self.review.handoff_state()['last']['status'], self.review.handoff_state()['unsent']), ('delivered', 0))
 
-    def test_merge_delivery_queues_original_codex_chat_and_holds_its_turn(self):
+    def test_merge_delivery_queues_original_codex_chat_and_follows_it_without_holding_the_queue(self):
         request = self.review.request_merge(self.review.approval_revision(), '', '')
         self.assertEqual(request['deliveryMode'], 'conversation')
         observed = []
@@ -4081,14 +4463,13 @@ if '--output-last-message' in sys.argv:
             self.assertIsNone(kwargs['input'])
             self.assertNotIn('CODEX_THREAD_ID', kwargs['env'])
             self.assertNotIn('LOCAL_REVIEW_HANDOFF', kwargs['env'])
-            owner = m.read_json(self.review.store / 'queue-owner.json', {})
-            self.assertEqual(owner['conversation']['sessionId'], 'original-codex-chat')
+            self.assertTrue(self.review.merge_request()['preparingAt'])
             return subprocess.CompletedProcess(command, 0)
         def finish(_):
             saved = self.review.merge_request()
             observed.append(saved['delivery'])
             self.assertEqual(saved['status'], 'pending', 'Successful queueing is not merge completion')
-            self.assertTrue((self.review.store / 'queue-owner.json').exists())
+            self.assertFalse((self.review.store / 'queue-owner.json').exists(), 'Preparing reserves nothing')
             m.write_json(Path(request['path']), {**saved, 'status': 'merged'})
         with patch('agent.subprocess.run', side_effect=queued), patch('agent.time.sleep', side_effect=finish):
             deliver(request['path'])
@@ -4128,6 +4509,24 @@ if '--output-last-message' in sys.argv:
                 with self.assertRaisesRegex(ValueError, 'pending approval'):
                     self.review.execute_merge_request(request['id'], 'fix(test): change', 'Description')
                 merge.assert_not_called()
+
+    def test_an_execution_that_already_waits_uses_the_turn_its_older_delivery_process_takes(self):
+        request = self.review.request_merge(self.review.approval_revision(), '', '')
+        self.update(request, mergePid=os.getpid(), readyAt='2026-01-01T00:01:00+00:00')
+        entered = threading.Event()
+        def execute():
+            with m.queue_slot(self.review.store, request['id'], wait=True):
+                entered.set()
+        with (self.review.store / 'queue.lock').open('a') as lock:
+            m.fcntl.flock(lock, m.fcntl.LOCK_EX)
+            waiting = threading.Thread(target=execute, daemon=True)
+            waiting.start()
+            self.assertFalse(entered.wait(.3))
+            # Builds up to 0.33 hold the turn in the delivery process until the approval finishes, so waiting for the lock never ends.
+            m.write_json(self.review.store / 'queue-owner.json', {'id': request['id'], 'pid': os.getpid(), 'conversation': request['agent']})
+            self.assertTrue(entered.wait(5))
+            waiting.join(timeout=5)
+            self.assertTrue((self.review.store / 'queue-owner.json').exists(), 'The turn still belongs to the delivery process')
 
     def test_merge_request_waits_for_current_interaction_and_review_handoff(self):
         self.review.begin_iteration('active', 'Still working')
@@ -4526,7 +4925,7 @@ if '--output-last-message' in sys.argv:
             deliver_review(retry['path'])
         self.assertIn('Antigravity is not running', self.review.review_handoff()['summary'])
 
-    def test_merge_delivery_messages_the_original_antigravity_conversation_and_holds_its_turn(self):
+    def test_merge_delivery_messages_the_original_antigravity_conversation_and_follows_it(self):
         self.antigravity_origin()
         request = self.review.request_merge(self.review.approval_revision(), '', '')
         self.assertIsNone(request['threadId'])
@@ -4535,7 +4934,7 @@ if '--output-last-message' in sys.argv:
             saved = self.review.merge_request()
             observed.append(saved['delivery'])
             self.assertEqual(saved['status'], 'pending', 'A sent message is not merge completion')
-            self.assertEqual(m.read_json(self.review.store / 'queue-owner.json', {})['conversation']['sessionId'], 'agy-chat')
+            self.assertFalse((self.review.store / 'queue-owner.json').exists(), 'Preparing reserves nothing')
             m.write_json(Path(request['path']), {**saved, 'status': 'merged'})
         with patch('agent.subprocess.run', side_effect=self.antigravity_cli(calls)), patch('agent.time.sleep', side_effect=finish):
             deliver(request['path'])
@@ -4647,7 +5046,7 @@ if '--output-last-message' in sys.argv:
         self.assertEqual(self.git('rev-list', '--count', original_target + '..main'), '1')
         self.assertIn('Validation: disposable Worktrunk hook.', self.git('log', '-1', '--format=%B'))
         self.assertEqual(self.git('rev-parse', 'refs/wt-backup/feature'), previous_tip)
-        for _ in range(100):
+        for _ in range(1200):  # Worktrunk removes it in the background, which a loaded machine delays.
             if not worktree.exists():
                 break
             time.sleep(.05)
@@ -4724,7 +5123,8 @@ if '--output-last-message' in sys.argv:
         deadline = time.monotonic() + 10
         while m.process_group_alive(leader.pid) and time.monotonic() < deadline:
             time.sleep(.05)
-        hold_until_finished(Path(request['path']))
+        while unfinished_merge(Path(request['path'])):
+            time.sleep(.05)
         saved = review.merge_request(request['id'])
         self.assertEqual((saved['status'], saved['mergedCommit']), ('merged', landed))
         self.assertEqual((saved['title'], saved['description']), ('fix(test): landed', 'Final behavior.\n\nValidation: tests.'))

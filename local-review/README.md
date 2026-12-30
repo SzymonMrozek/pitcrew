@@ -421,7 +421,7 @@ that this saved executable supports `queue --thread --message`; unsupported
 CLIs leave actionable retry instructions instead of trying to resume a desktop
 chat with a second persistence writer. Resuming a stopped approval from the
 same provider and conversation refreshes its CLI path without changing its
-approval, content, or queue position. Other conversations cannot rebind it.
+approval or content. Other conversations cannot rebind it.
 The page confirms delivery; follow the reply in the original chat and refresh
 to review what changed. Claude resumes in the background and its reply appears
 on the page when it finishes.
@@ -528,15 +528,18 @@ done, the worktree is gone, there is nothing to merge, or a submodule has
 uncommitted changes. The server decides this in one place and returns it as
 `mergeBlocker`.
 
-The delivery process waits for its turn in the [queue](#merge-queue) (or until
-it is next while the approval ahead executes), reserves it through cleanup, then queues the request into the original Codex chat,
-messages the original Antigravity conversation or resumes the original Claude conversation. Follow the progress and reply there.
+The delivery process queues the request into the original Codex chat, messages
+the original Antigravity conversation or resumes the original Claude
+conversation, as soon as fewer than `merge.parallel` approvals are being
+prepared (see [Merge queue](#merge-queue)). Follow the progress and reply there.
 The agent then:
 
-1. fetches the target's upstream, if it has one, and rebases onto the latest target
+1. rebases onto the local target
 2. reads the full diff and your comments, then fixes what's needed: failing
    checks, conflicts, actionable comments
-3. runs `review --execute-merge-request <id>` with a final commit title and description
+3. runs `review --execute-merge-request <id>` with a final commit title and
+   description, which waits for the merges that were ready earlier
+4. waits for the result with `review --wait-merge-request <id>`
 
 Approval covers the corrections needed to finish the task. Routine fixes and a
 moving target don't need fresh approval. A changed diff that you didn't
@@ -557,12 +560,21 @@ Execution:
    default), which runs your Worktrunk hooks and removes the worktree
 
 The execution CLI starts a detached process and returns its `mergePid` and
-`executionLog`. It survives the launching shell's timeout or exit. Poll
-`--merge-request <id>` for completion and inspect the execution log for output;
-repeating execution while its PID is alive returns the existing process.
+`executionLog`. It survives the launching shell's timeout or exit; repeating
+execution while its PID is alive returns the existing process.
+
+`review --wait-merge-request <id>` returns as soon as the merge lands (exit
+status 0) or stops (1), and prints why it stopped. It also notices a process
+that died without recording anything. After `--wait <seconds>`, 7200 by
+default, it gives up with 3. It works from every checkout of the repository,
+so it also answers once the merge removed the approval's own worktree, and so
+does `--merge-request <id>`, which prints the whole request. The request's
+`waitCommand` runs the server's own copy of the tool, so it also works where
+the checked-out build is older.
 
 It never pushes. A failed attempt returns the same approval to pending, so the
-agent fixes the cause and retries. An attempt whose process exited after its
+agent fixes the cause and retries, while the next ready approval merges. An
+agent that misses the failure [is told](#merge-queue). An attempt whose process exited after its
 merge landed is recorded as merged from the target's history.
 
 The review page shows delivery and merge status. The original conversation
@@ -628,8 +640,8 @@ did stays in the worktree.
 
 ## Merge queue
 
-**Merge queue** opens the repository's queue: approvals in arrival order, ones
-that need attention, and the last 20 merges.
+**Merge queue** opens the repository's queue: approvals in the order they are
+expected to merge, ones that need attention, and the last 20 merges.
 
 ![The standalone merge queue page: one approval validating and merging, one waiting second, and recently merged branches below.](images/queue.png)
 
@@ -637,9 +649,15 @@ that need attention, and the last 20 merges.
 without starting a server. `review --queue-page` prints the URL of a standalone
 page.
 
-The queue is one lock held from validation through cleanup. A waiting
-approval costs nothing until it is next: no agent run, rebase or tests start.
-A blocked worker moves to **Needs attention**, and the queue continues. If its
+Approvals merge in the order they are ready, not in the order they were
+approved. An approval is ready when its agent executed it. Then it takes the
+queue's one lock from validation through cleanup, so two merges never run at
+the same time. Until then it holds up nobody: a slow preparation, a failed
+attempt or a conflict costs only that approval its turn. The queue shows each
+one as **Waiting to be prepared**, **Preparing**, **Ready**, **Validating &
+merging** or **Merge stopped · agent fixing it**.
+
+An approval whose agent gave up moves to **Needs attention**. If its
 approved changes reach the target without it, such as by a merge run from the
 agent's chat, the approval is recorded as merged with the commit that brought
 them and leaves **Needs attention** on its own. One whose changes landed in part
@@ -656,24 +674,39 @@ a new one replaces it. The push runs the repository's pre-push hooks without a
 terminal, so it needs credentials that work non-interactively. Its result and
 output stay on the page and in `review --queue`.
 
-- **Next in line prepares early.** While the approval ahead of it executes, the
-  next approval is delivered to its conversation with instructions to prepare
-  now. Its `--execute-merge-request` starts a detached execution that waits for
-  the queue turn. Until then the agent leaves the local target alone, because
-  the approval ahead validates against it. At the turn, a target that moved
-  meanwhile is merged into the prepared content (uncommitted files included)
-  when that needs no conflict resolution and moves no submodule pin; otherwise
-  the approval returns to pending for the agent to rebase and execute again.
+- **Agents prepare in parallel.** An approval goes to its agent once fewer
+  than `merge.parallel` approvals (3 by default) are being prepared, first
+  approved first; a ready one no longer counts. The agent of a stopped merge
+  goes on at once even when others took its place, so the number can briefly
+  be higher, but nobody else starts until it is lower. Every agent leaves the
+  local target alone, because another approval may be validating against it:
+  it doesn't integrate the target's upstream, and says when that has commits
+  the target lacks. At its turn, a target
+  that moved meanwhile is merged into the prepared content (uncommitted files
+  included) when that needs no conflict resolution and moves no submodule pin;
+  otherwise the approval returns to pending for the agent to rebase and
+  execute again. The queue's `current` in `review --queue` names the approval
+  that merges, and is null when none does.
+- **Stopped merges go back to their agent.** When an attempt stops and the
+  conversation hasn't asked for the request within `merge.stalled-after`
+  seconds (300 by default, 0 turns this off), it is told why. A Claude turn
+  that is still waiting is ended first, together with the commands it runs,
+  and the conversation resumes with the reason. One that did something else
+  since the stop gets six times as long, because it may be fixing it. A turn
+  that ended before its merge stopped resumes right away. Codex and
+  Antigravity conversations get a message, which is sent again when that
+  fails. After five notices the approval moves to **Needs attention**.
 - **Pickup timeout.** A Codex or Antigravity conversation that hasn't inspected its delivered
   approval with `--merge-request <id>` after `merge.pickup-timeout` seconds
-  (600 by default, 0 waits forever) moves to **Needs attention**, and the queue
-  continues. Resuming keeps its position.
+  (600 by default, 0 waits forever) moves to **Needs attention**, and another
+  approval is prepared.
 - **Batches.** With `[merge.batch] max` above 1, an execution that holds its
-  turn, after its prepare checks and final commit, stacks the approvals
-  waiting behind it onto that prepared commit in queue order with
-  `git merge-tree`, up to `max` and stopping at the first conflict. Approvals
-  that arrive while the agent prepares therefore join, and the first member's
-  tree is exactly the one it merges. When at least two stack, `command`
+  turn, after its prepare checks and final commit, stacks the approvals that
+  are ready behind it onto that prepared commit in queue order with
+  `git merge-tree`, up to `max` and stopping at the first conflict. Each joins
+  with the content its agent prepared, not with the approved snapshot, and the
+  first member's tree is exactly the one it merges. Approvals still being
+  prepared stay out, because their content would change after the batch. When at least two stack, `command`
   validates the stacked commit once (`{commit}`, `{target}`) while the queue
   shows **Validating batch**. Each member then
   merges as usual; when the batch passed and a member's final commit has the
@@ -693,6 +726,8 @@ output stay on the page and in `review --queue`.
 ```toml
 [merge]
 pickup-timeout = 600
+parallel = 3
+stalled-after = 300
 
 [merge.batch]
 max = 4
@@ -714,8 +749,7 @@ Wait for those dependencies to land before approving your own review, so their
 changes don't show up in your diff.
 
 **Restart merge**, on a **Needs attention** card and on the review page, sends
-that approval to its conversation again, in its original queue position and
-with no new approval. It waits for the failed attempt's agent to stop, and for
+that approval to its conversation again, with no new approval. It waits for the failed attempt's agent to stop, and for
 any other interaction or sent review that conversation is working on. Once the
 worktree is gone, on another branch or approved again, the old approval can't
 restart. `review --resume-merge-request <id>`, run from the request's worktree,
@@ -1002,7 +1036,7 @@ The tool reads `.config/local-review.toml` from the repository root.
 | `[[priority]]` | Ecto migrations | `pattern` and `label` for paths that never score below 95; setting any replaces the default |
 | `[[modules]]` | none | JavaScript regexes with `name`, `group` and `target` named groups |
 | `[simulator]` | `.worktree-simulator/simulator.env` | Metadata file and the keys holding the UDID and name |
-| `[merge]` | `wt merge {target} --no-commit --no-rebase` | `command`, extra agent `instructions`, `pickup-timeout`, `[[merge.prepare]]` and `[[merge.checks]]` (each `paths`, `command`) and `[merge.batch]` (`max`, `command`, `env`) |
+| `[merge]` | `wt merge {target} --no-commit --no-rebase` | `command`, extra agent `instructions`, `pickup-timeout`, `parallel`, `stalled-after`, `[[merge.prepare]]` and `[[merge.checks]]` (each `paths`, `command`) and `[merge.batch]` (`max`, `command`, `env`) |
 | `[discard]` | none | Extra `instructions` for the agent asked to discard its branch |
 | `[demos]` | dark, live status bar, no paths | `paths` whose changes should come with a demo recording, the recording `appearance`, `status-bar` and `text-size`, the `verify` command run before each recording and the app `log` predicate |
 | `[run]` | none | `destinations` and `command` for **Run…** |

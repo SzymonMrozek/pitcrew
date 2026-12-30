@@ -14,13 +14,17 @@ import uuid
 import threading
 
 import connector_gate
-from server import (AGENT_LABELS, ANTIGRAVITY_DATA_DIR, ORIGIN_PROVIDERS, RESTART_PAUSE_PROMPT, clean_env, early_prompt, env_prefix,
-                    next_while_merging, process_alive, queue_slot, read_json, record_landed_merge, restart_resume_prompt,
-                    update_restart_entry, write_json)
+from server import (AGENT_LABELS, ANTIGRAVITY_DATA_DIR, ORIGIN_PROVIDERS, RESTART_PAUSE_PROMPT, clean_env, delivery_prompt, env_prefix,
+                    command_left_running, epoch_ms, process_alive, queue_slot, read_json, restart_resume_prompt, settle_interrupted_merge,
+                    start_preparing, stopped_prompt, update_restart_entry, write_json)
 
 CLAUDE_TOOLS = ('Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash')
 # These conversations take the message and reply on their own; delivery confirms receipt, not the reply.
 QUEUED_PROVIDERS = ('codex', 'antigravity')
+# How often a conversation is told that its merge stopped, once per attempt, before the approval needs attention.
+STOP_NOTICES = 5
+# An agent that did something since the stop may be fixing it without having asked for the request; it gets this much longer.
+BUSY_PATIENCE = 6
 
 
 def agent_cli(origin):
@@ -38,13 +42,15 @@ def agent_cli(origin):
     return provider, label, cli
 
 
-def run_agent(provider, command, *, cwd, env, log_path, prompt, wanted=None):
+def run_agent(provider, command, *, cwd, env, log_path, prompt, wanted=None, interrupt=None, fresh_log=True):
     """`prompt` is what the agent reads on stdin. Claude gets it as its first message once its claude.ai connectors
-    settle, unless `wanted()` turned false meanwhile; see connector_gate."""
+    settle, unless `wanted()` turned false meanwhile, and works until it finishes or `interrupt()` turns true; see
+    connector_gate."""
     if provider == 'claude':
         return connector_gate.run_to_end(command, cwd=cwd, env=env, prompt=prompt, log_path=log_path,
-                                         seen_path=Path(log_path).parent / 'claude-connectors.json', wanted=wanted)
-    with Path(log_path).open('w') as log:
+                                         seen_path=Path(log_path).parent / 'claude-connectors.json', wanted=wanted,
+                                         interrupt=interrupt, fresh_log=fresh_log)
+    with Path(log_path).open('w' if fresh_log else 'a') as log:
         return subprocess.run(command, cwd=cwd, input=prompt, stdout=log, stderr=subprocess.STDOUT, text=True, env=env).returncode
 
 
@@ -93,34 +99,37 @@ def final_response(provider, log_path, output):
 
 
 def deliver(path):
+    """Give the approval to its conversation as soon as fewer than its limit prepare, then follow it until it merges or needs attention."""
     path = Path(path)
     with path.with_suffix('.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         request = read_json(path, None)
         if not request or request['status'] != 'pending' or process_alive(request.get('workerPid')):
             return
-        request.update(workerPid=os.getpid(), delivery='queued', summary='Waiting for its merge queue turn; no preparation or tests have started.')
+        request.update(workerPid=os.getpid(), delivery='queued', summary='Waiting until fewer approvals are being prepared; nothing has started.')
         write_json(path, request)
-    early = []
-
-    def deliver_early():
-        # Preparing the next approval overlaps the current one's validation; execution still waits for the turn.
-        if early or not (prompt := early_prompt(request)) or not next_while_merging(path.parent, request['id']):
-            return
-        early.append(threading.Thread(target=deliver_reserved, args=(path,), kwargs={'prompt': prompt}, daemon=True))
-        early[0].start()
-
-    conversation = request.get('agent') if request.get('deliveryMode') == 'conversation' else None
     try:
-        with queue_slot(path.parent, request['id'], wait=True, conversation=conversation,
-                        waiting=deliver_early if conversation else None):
-            if early:
-                early[0].join()
-                hold_until_finished(path)
-                return
-            deliver_reserved(path)
+        while not start_preparing(path.parent, request['id'], request.get('parallel') or 1):
+            time.sleep(1)
     except ValueError:
         return  # A withdrawn approval leaves the queue without launching an agent.
+    threading.Thread(target=hold_turn_for_older_execution, args=(path, request), daemon=True).start()
+    deliver_reserved(path)
+
+
+def hold_turn_for_older_execution(path, request, poll=2.0):
+    """An execution started by a build from before approvals merged in ready order records no ready time and waits for its
+    delivery process to hold the merge turn, so hold it on its behalf."""
+    pause = threading.Event().wait
+    while (current := read_json(path, None)) and current['id'] == request['id'] and current['status'] in ('pending', 'working'):
+        if process_alive(current.get('mergePid')) and not current.get('readyAt'):
+            try:
+                with queue_slot(path.parent, request['id'], wait=True, conversation=request.get('agent')):
+                    while process_alive((read_json(path, None) or {}).get('mergePid')):
+                        pause(.5)
+            except ValueError:
+                return
+        pause(poll)
 
 
 def still_pending(path, request_id):
@@ -130,19 +139,73 @@ def still_pending(path, request_id):
 
 
 def unfinished_merge(path):
-    """The approval while it is pending, working or its merge process still runs; a merge its exited worker landed is recorded first."""
-    current = read_json(path, None)
-    if current and current['status'] == 'working' and not process_alive(current.get('mergePid')):
-        current = record_landed_merge(path) or current
+    """The approval while it is pending, working or its merge process still runs; an execution that exited is recorded first."""
+    current = settle_interrupted_merge(path)
     return current if current and (current['status'] in ('pending', 'working') or process_alive(current.get('mergePid'))) else None
 
 
-def hold_until_finished(path):
-    while unfinished_merge(path):
-        time.sleep(.5)
+def unseen_stop(request):
+    return bool(request and request['status'] == 'pending' and request.get('stoppedAt') and not request.get('stopSeenAt')
+                and not process_alive(request.get('mergePid')))
 
 
-def deliver_reserved(path, prompt=None):
+class StalledMerge:
+    """Notices a merge attempt that stopped while its Claude turn went on waiting. Its conversation has not asked for the
+    request since, and its log shows whether it did anything else: tool progress and background tasks don't count."""
+
+    def __init__(self, path, log_path):
+        self.path, self.log_path = Path(path), Path(log_path)
+        self.offset, self.acted, self.noticed = 0, 0, False
+
+    def last_action(self):
+        try:
+            with self.log_path.open('rb') as log:
+                log.seek(self.offset)
+                chunk = log.read()
+        except OSError:
+            return self.acted
+        whole = chunk[:chunk.rfind(b'\n') + 1]
+        self.offset += len(whole)
+        for line in whole.splitlines():
+            if b'"assistant"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get('type') == 'assistant':
+                self.acted = max(self.acted, epoch_ms(event.get('timestamp')))
+        return self.acted
+
+    def unnoticed(self):
+        request = unfinished_merge(self.path)
+        after = (request or {}).get('stalledAfter') or 0
+        if not after or not unseen_stop(request):
+            return False
+        stopped, acted = epoch_ms(request['stoppedAt']), self.last_action()
+        wait = after * BUSY_PATIENCE if acted > stopped else after
+        self.noticed = time.time() * 1000 - max(stopped, acted) >= wait * 1000
+        return self.noticed
+
+    def missed(self, request):
+        """Whether the turn ended without learning of the stop. One that did something after it chose to end there, such as
+        with a question for the person, and must not be sent back to merging."""
+        return unseen_stop(request) and (self.noticed or self.last_action() <= epoch_ms(request['stoppedAt']))
+
+
+def notice_stop(path, request_id):
+    """The request with its stop marked as told, or None when there is no stop the conversation missed."""
+    with Path(path).with_suffix('.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = read_json(path, None)
+        if not current or current['id'] != request_id or not unseen_stop(current):
+            return None
+        current.update(stopSeenAt=datetime.now(timezone.utc).isoformat(), stopNotices=current.get('stopNotices', 0) + 1)
+        write_json(path, current)
+        return current
+
+
+def deliver_reserved(path):
     path = Path(path)
     request = read_json(path, None)
     if not request:
@@ -167,9 +230,7 @@ def deliver_reserved(path, prompt=None):
         provider, label, cli = agent_cli(origin)
         # Antigravity has no headless worker, so its approvals always go to the original conversation.
         if request.get('deliveryMode') == 'conversation' or provider == 'antigravity':
-            if prompt:
-                update(deliveredEarly=True)
-            deliver_merge_conversation(path, {**request, 'prompt': prompt or request['prompt']}, provider, label, cli, update)
+            deliver_merge_conversation(path, {**request, 'prompt': delivery_prompt(request)}, provider, label, cli, update)
             return
         session_id = str(uuid.uuid4()) if provider == 'claude' else None
         if not update(workerSessionId=session_id, delivery='started', summary=f'Sent to a local {label} agent. It is checking readiness and will handle the merge.'):
@@ -186,7 +247,7 @@ def deliver_reserved(path, prompt=None):
         else:
             command = [cli, 'exec', '--cd', request['repo'], '--sandbox', 'danger-full-access', '-c', 'approval_policy="never"',
                        '--output-last-message', str(output), '-']
-        returncode = run_agent(provider, command, cwd=request['repo'], env=env, log_path=log_path, prompt=request['prompt'],
+        returncode = run_agent(provider, command, cwd=request['repo'], env=env, log_path=log_path, prompt=delivery_prompt(request),
                                wanted=lambda: still_pending(path, request_id))
         if returncode is None:
             return
@@ -239,42 +300,75 @@ def conversation_command(provider, cli, session, prompt, env):
 
 
 def deliver_merge_conversation(path, request, provider, label, cli, update):
-    """Keep the queue reserved while the originating conversation handles its approval."""
+    """Hand the approval to the conversation that wrote the change and follow it. A merge that stops without that
+    conversation noticing is brought back to it, so it never sits there unattended."""
     env = conversation_env(request['agent'])
-    command = conversation_command(provider, cli, request['agent'].get('sessionId'), request['prompt'], env)
+    session, prompt = request['agent'].get('sessionId'), request['prompt']
+    command = conversation_command(provider, cli, session, prompt, env)
     if not update(delivery='started', summary=f'Sending the merge request to the original {label} conversation. Follow its reply there.'):
         return
     log_path = path.with_name(request['id'] + '-agent.log')
     output = path.with_name(request['id'] + '-agent-response.txt')
-    returncode = run_agent(provider, command, cwd=request['repo'], env=env, log_path=log_path,
-                           prompt=request['prompt'] if provider == 'claude' else None,
-                           wanted=lambda: still_pending(path, request['id']))
-    if returncode is None:
+
+    def run(command, prompt, **options):
+        return run_agent(provider, command, cwd=request['repo'], env=env, log_path=log_path,
+                         prompt=prompt if provider == 'claude' else None, wanted=lambda: still_pending(path, request['id']), **options)
+
+    if provider == 'claude':
+        for notices in range(STOP_NOTICES + 1):
+            stalled = StalledMerge(path, log_path)
+            returncode = run(command, prompt, interrupt=stalled.unnoticed, fresh_log=not notices)
+            if returncode is None:
+                return
+            response = final_response(provider, log_path, output).strip()
+            # A turn can end, or fail, while its detached execution still waits for its turn or validates.
+            while (current := unfinished_merge(path)) and (process_alive(current.get('mergePid')) or command_left_running(current)):
+                time.sleep(.5)
+            if notices == STOP_NOTICES or not stalled.missed(current) or not (stopped := notice_stop(path, request['id'])):
+                break
+            prompt = stopped_prompt(stopped, interrupted=stalled.noticed)
+        failed = returncode and not stalled.noticed
+        update(status='blocked', delivery='failed' if failed else 'finished',
+               summary=response or (f'Could not send the merge request to {label}. Resume the saved request.' if failed else
+                                    'The agent stopped before merging. Resume the saved request in its conversation.'))
         return
+    returncode = run(command, prompt)
     if returncode:
         response = final_response(provider, log_path, output).strip()
         update(status='blocked', delivery='failed', summary=response or f'Could not send the merge request to {label}. Resume the saved request.')
         return
-    if provider == 'claude':
-        response = final_response(provider, log_path, output).strip()
-        # A turn can end while its detached execution still waits for the queue or validates.
-        while (current := read_json(path, None)) and process_alive(current.get('mergePid')):
-            time.sleep(.5)
-        record_landed_merge(path)
-        update(status='blocked', delivery='finished', summary=response or 'The agent stopped before merging. Resume the saved request in its conversation.')
-        return
     update(delivery='delivered', summary=f'Merge request queued in the original {label} conversation. Follow its progress and reply there.')
-    delivered = time.monotonic()
+    delivered, notices, again, failure = time.monotonic(), 0, 0, ''
     timeout = request.get('pickupTimeout') or 0
     # Queueing confirms delivery, not completion. The original chat executes the saved request.
-    # A withdrawal can land while the detached execution still validates its batch; the queue stays held until it exits.
+    # A withdrawal can land while the detached execution still validates its batch, so follow it until that exits.
     while current := unfinished_merge(path):
         if timeout and time.monotonic() - delivered > timeout and not current.get('pickedUpAt') and not current.get('mergePid'):
             minutes = round(timeout / 60)
             if update(lambda latest: not latest.get('pickedUpAt') and not latest.get('mergePid'), status='blocked',
-                      summary=f'The {label} conversation did not inspect this approval within {minutes} min, so the queue moved on. '
-                      'Resume the same request from that conversation with --resume-merge-request; it keeps its queue position.'):
+                      summary=f'The {label} conversation did not inspect this approval within {minutes} min, so it no longer counts as being prepared. '
+                      'Resume the same request from that conversation with --resume-merge-request.'):
                 return
+        after = current.get('stalledAfter') or 0
+        if after and unseen_stop(current) and time.time() * 1000 - epoch_ms(current['stoppedAt']) >= after * 1000 and time.monotonic() >= again:
+            if notices == STOP_NOTICES:
+                reason = f'the last message could not be sent ({failure})' if failure else f'the {label} conversation was told {notices} times'
+                if update(unseen_stop, status='blocked', delivery='failed' if failure else 'finished',
+                          summary=f'The merge stopped and {reason}. Resume the saved request in its conversation.\n\n{current.get("summary") or ""}'):
+                    return
+                continue
+            notices += 1
+            # A working conversation reads a queued message once its turn allows, so nothing has to be interrupted.
+            message = stopped_prompt(current, interrupted=False)
+            try:
+                failed = run(conversation_command(provider, cli, session, message, conversation_env(request['agent'])), message, fresh_log=False)
+                failure = failed and (final_response(provider, log_path, output).strip()[-500:] or f'exit status {failed}')
+            except (OSError, ValueError) as error:
+                failure = str(error)
+            if failure:
+                again = time.monotonic() + after
+            else:
+                notice_stop(path, request['id'])
         time.sleep(.5)
 
 

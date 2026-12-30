@@ -25,8 +25,10 @@ public struct MergeQueue: Decodable, Sendable, Equatable {
         /// The queue page's label for each phase.
         public var phaseLabel: String {
             switch phase {
-            case "waiting": "Waiting · #\(position ?? 0)"
+            case "waiting": "Waiting to be prepared"
             case "preparing": "Preparing"
+            case "ready": "Ready · #\(position ?? 0)"
+            case "stopped": "Merge stopped · agent fixing it"
             case "batching": "Validating batch"
             case "merging": "Validating & merging"
             case "merged": "Merged"

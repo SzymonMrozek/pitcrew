@@ -11,7 +11,10 @@ struct MergeQueueTests {
         "status": "working", "phase": "merging", "provider": "claude", "summary": "", "position": 1},
        {"id": "bb22", "branch": "agent/fix", "target": "main", "repo": "/work/app-fix",
         "requestedAt": "2026-12-03T07:30:00+00:00", "finishedAt": null, "title": null, "sessionId": null,
-        "status": "pending", "phase": "waiting", "provider": "codex", "summary": "", "position": 2}],
+        "status": "pending", "phase": "ready", "provider": "codex", "summary": "", "position": 2},
+       {"id": "dd44", "branch": "agent/later", "target": "main", "repo": "/work/app-later",
+        "requestedAt": "2026-12-03T07:20:00+00:00", "finishedAt": null, "title": null, "sessionId": null,
+        "status": "pending", "phase": "waiting", "provider": "claude", "summary": "", "position": 3}],
      "attention": [
        {"id": "cc33", "branch": "agent/stuck", "status": "blocked", "phase": "blocked", "title": "fix(login): retry",
         "summary": "Merge worker stopped."}],
@@ -25,9 +28,9 @@ struct MergeQueueTests {
 
     @Test func decodesTheQueueAndLabelsEachPhaseLikeTheQueuePage() throws {
         let queue = try MergeQueue.decode(Data(Self.json.utf8))
-        #expect(queue.pending.map(\.phaseLabel) == ["Validating & merging", "Waiting · #2"])
-        #expect(queue.pending.map(\.isActive) == [true, false])
-        #expect(queue.pending.map(\.displayTitle) == ["feat(feed): add filters", "agent/fix"])
+        #expect(queue.pending.map(\.phaseLabel) == ["Validating & merging", "Ready · #2", "Waiting to be prepared"])
+        #expect(queue.pending.map(\.isActive) == [true, true, false])
+        #expect(queue.pending.map(\.displayTitle) == ["feat(feed): add filters", "agent/fix", "agent/later"])
         #expect(queue.attention.first?.phaseLabel == "Needs attention")
         #expect(queue.push?.summary == "Pushes main to origin/main once the queue is empty")
         #expect(queue.tool?.title == "App")
